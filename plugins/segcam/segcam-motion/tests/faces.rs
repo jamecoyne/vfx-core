@@ -14,7 +14,7 @@ use segcam_motion::{
     ViewMut,
 };
 use vfx_core::cpu::{FrameSource, History, Image, ImageMut};
-use vfx_core::{Context, CpuEffect, FrameOut, ParamValue, ParamValues, Processor};
+use vfx_core::{Context, CpuEffect, FrameIn, FrameOut, ParamValue, ParamValues, Processor};
 use vfx_host::contract::{Clip, check};
 
 /// An effect drawing on the process's device, once it has opened: a live render shows the
@@ -130,6 +130,7 @@ fn live_faces_arrive_and_stay() {
             .render(
                 &mut history,
                 count,
+                FrameIn::Pixels,
                 FrameOut::Pixels(ImageMut::U8(view)),
                 &params,
                 &ctx,
@@ -197,6 +198,7 @@ fn kept_history_faces_match_fresh_render() {
                     .render(
                         &mut exact,
                         count,
+                        FrameIn::Pixels,
                         FrameOut::Pixels(ImageMut::U8(view)),
                         params,
                         &ctx,
@@ -216,6 +218,7 @@ fn kept_history_faces_match_fresh_render() {
             lean.render(
                 &mut exact,
                 count,
+                FrameIn::Pixels,
                 FrameOut::Pixels(ImageMut::U8(view)),
                 params,
                 &ctx,
@@ -262,6 +265,7 @@ fn readings_match_model_output() {
         .render(
             &mut exact,
             count,
+            FrameIn::Pixels,
             FrameOut::Pixels(ImageMut::U8(view)),
             &params,
             &ctx,

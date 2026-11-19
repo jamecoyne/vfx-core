@@ -234,6 +234,16 @@ fn to_u8<C: Channel>(c: C) -> u8 {
     }
 }
 
+/// How a CPU render gets the frame it renders, besides its pixels in the
+/// [`FrameSource`](crate::cpu::FrameSource).
+pub enum FrameIn<'a> {
+    /// The frame is only in the source, at the last index.
+    Pixels,
+    /// The frame is also this texture on the device the host shares, straight colour in RGBA
+    /// order. The host reads its pixels for the source only when the effect asks for them.
+    Texture(GpuFrame<'a>),
+}
+
 /// Where a CPU render draws its frame: straight colour, top row first.
 pub enum FrameOut<'a> {
     /// A frame the size of the render on the device the host shares. An effect

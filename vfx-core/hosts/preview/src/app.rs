@@ -1006,9 +1006,6 @@ impl Preview {
         let values = self
             .exprs
             .apply(c.effect, c.values(), &self.variables, dt as f32);
-        // Record reads the picture from RAM.
-        #[cfg(not(target_arch = "wasm32"))]
-        self.effects.keep_output_in_ram(self.recording.is_some());
         self.effects.render(&self.gpu, c, &values, frame_time);
         #[cfg(not(target_arch = "wasm32"))]
         self.record_frame();
@@ -1044,8 +1041,8 @@ impl Preview {
             Err(video::VideoError::FrameSizeChanged)
         } else {
             match self.effects.output(&self.gpu) {
-                Output::Cpu([]) => Ok(()), // no picture yet
-                Output::Cpu(pixels) => recording.encoder.write(pixels),
+                Output::Cpu(pixels) if pixels.is_empty() => Ok(()), // no picture yet
+                Output::Cpu(pixels) => recording.encoder.write(&pixels),
                 Output::Gpu(pixels) => recording.encoder.write_float(&pixels),
             }
         };
@@ -1341,7 +1338,6 @@ impl Preview {
         let stats = {
             let rendered = self.effects.last_outcome();
             self.counts.rendered += u64::from(rendered.finished);
-            self.counts.drawn += u64::from(rendered.finished && self.effects.output_drawn_on_gpu());
             self.counts.render_time += rendered.render_time.unwrap_or_default();
             self.picture_awaiting_present |= rendered.new_picture;
             let source = if self.has_video() {
@@ -1357,7 +1353,6 @@ impl Preview {
                 on_cpu: self.effects.on_cpu(),
                 source,
                 size: self.effects.size(),
-                screen_counts_drawn: self.effects.output_drawn_on_gpu(),
             };
             self.stats.sample(
                 self.counts,

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::cpu::FrameSource;
-use crate::{Frame, FrameOut, Gpu, ParamSpec, ParamValues, RenderError};
+use crate::{Frame, FrameIn, FrameOut, Gpu, ParamSpec, ParamValues, RenderError};
 
 /// What a render knows besides its pixels and parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,11 +148,17 @@ pub trait CpuEffect: Send {
     /// Renders the last of `count` frames into `out`. `frames` hands out the frames the effect asks
     /// for. The current frame is at `count - 1`, and a frame the host doesn't have comes back as
     /// `None`.
+    ///
+    /// A host that has the current frame on the shared device passes it as
+    /// [`FrameIn::Texture`]. The effect may then draw from the texture and skip asking `frames`
+    /// for the current frame's pixels, which the host would otherwise read back.
+    ///
     /// `ctx.frame` is the current frame's number; the one `k` before it is `frame - k`.
     fn render(
         &mut self,
         frames: &mut dyn FrameSource,
         count: usize,
+        input: FrameIn<'_>,
         out: FrameOut<'_>,
         params: &ParamValues,
         ctx: &Context,

@@ -619,7 +619,8 @@ unsafe fn process_cpu(
         Some(texture) => FrameOut::Texture(texture),
         None => FrameOut::Pixels(out),
     };
-    let rendered = (cpu.effect).render(&mut cpu.history, frame_count, out, &values, &ctx);
+    let input = vfx_core::FrameIn::Pixels;
+    let rendered = (cpu.effect).render(&mut cpu.history, frame_count, input, out, &values, &ctx);
     if let Err(e) = rendered {
         // The host's input is shown in place of the frame the effect couldn't draw, so a live
         // show never waits on the GPU. A failure inside the effect leaves the texture path in

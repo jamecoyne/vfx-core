@@ -22,16 +22,27 @@ use vfx_core::cpu::{FrameSource, Image};
 use vfx_core::{Reading, RenderError, Report};
 use vfx_plugin::vfx_host::by_rows;
 
+use crate::analysed_frame::AnalysedFrames;
 use crate::gpu::{self, AtlasAllocation, Drawer};
+use crate::grid_pass::GridError;
 use crate::motion::{self, LumaGrid, MotionSettings, Segmentation, ThresholdSettings};
 use crate::output_pass::Marks;
 use crate::pixel::{Argb, Channel, Depth, View, ViewMut};
 use crate::render::{
     AnalysisStep, DetectionMode, FaceParts, OutputMode, Pile, PileEntry, RenderSettings,
-    downsample, frame_tiles, history_frames,
+    SwarmBackground, downsample, frame_tiles, history_frames,
 };
 use crate::swarm::{self, SwarmMetrics, Tile};
-use crate::swarm_pass::{DrawError, Layers, Occlusion};
+use crate::swarm_pass::{DrawError, DrawFrame, Layers, Occlusion};
+
+/// The render error for a grid that couldn't be made or read back.
+fn grid_failure(error: GridError) -> RenderError {
+    match error {
+        GridError::Readback(vfx_core::ReadbackError::DeviceLost) => RenderError::DeviceLost,
+        GridError::Readback(vfx_core::ReadbackError::Timeout) => RenderError::Timeout,
+        error => RenderError::Internal(Box::new(error)),
+    }
+}
 
 /// What every cached frame shares; a change clears the whole history.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,6 +186,8 @@ pub struct IncrementalRenderer {
     /// Renders act as a browser's, which can't read the swarm back.
     #[cfg(test)]
     test_in_browser: bool,
+    /// The frames of a live source whose frames are textures, on the drawer's device.
+    analysed_frames: Option<AnalysedFrames>,
 }
 
 /// Holds a host's texture output ([`vfx_core::FrameOut::Texture`]) offered to one
@@ -316,6 +329,7 @@ impl IncrementalRenderer {
         self.drawer = drawer;
         self.atlas.frames.clear();
         self.atlas.cut.clear();
+        self.analysed_frames = None;
     }
 
     /// Offers the next render `texture` to draw into instead of its output. A swarm drawn on
@@ -358,6 +372,21 @@ impl IncrementalRenderer {
     pub fn render_frame<C: Depth>(
         &mut self,
         s: &RenderSettings,
+        source: &mut dyn FrameSource,
+        count: usize,
+        number: i64,
+        out: &mut ViewMut<C>,
+    ) -> Result<(), RenderError> {
+        self.render(s, None, source, count, number, out)
+    }
+
+    /// [`Self::render_frame`], with the current frame also as `texture` on the host's device.
+    /// A live swarm with faces off draws from it, its source backdrop and live windows too. It
+    /// asks `source` for no pixels then.
+    pub(crate) fn render<C: Depth>(
+        &mut self,
+        s: &RenderSettings,
+        texture: Option<vfx_core::GpuFrame<'_>>,
         source: &mut dyn FrameSource,
         count: usize,
         number: i64,
@@ -409,6 +438,28 @@ impl IncrementalRenderer {
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));
         let current_hash = self.check_for_restart(&plan, source);
+        // Faces and the outputs other than the swarm still read the frame's pixels.
+        let from_texture = s.mode == OutputMode::Swarm
+            && !s.faces.any()
+            && plan.live
+            && self
+                .drawer
+                .as_deref()
+                .is_some_and(|drawer| self.can_draw_into_texture::<C>(drawer, (w, h)));
+        if from_texture
+            && let Some(frame) = texture
+            && self
+                .drawer
+                .as_ref()
+                .is_some_and(|drawer| drawer.draws_on(&frame.gpu.faults()))
+        {
+            let drawn = self.render_from_texture::<C>(&plan, frame.frame, count);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(software) = software {
+                return drawn.and(software.finish());
+            }
+            return drawn;
+        }
         // Frames older than this can't be read from this source again.
         let held = i64::try_from(source.held()).unwrap_or(i64::MAX);
         let oldest_held_frame = if plan.fixed {
@@ -618,6 +669,109 @@ impl IncrementalRenderer {
         drawn
     }
 
+    /// Renders a live swarm from `frame`, the source's texture on the drawer's device, without
+    /// waiting for the GPU. It starts `frame`'s grid, analyses the newest frame whose grid is
+    /// back, cuts that frame's tiles from its copy, and draws into the offered texture.
+    fn render_from_texture<C: Depth>(
+        &mut self,
+        plan: &RenderPlan<'_>,
+        frame: &vfx_core::Frame,
+        count: usize,
+    ) -> Result<(), RenderError> {
+        let mut drawer = self.drawer.take().expect("from_texture checked the drawer");
+        let drawn = self.analyse_and_draw::<C>(&mut drawer, plan, frame, count);
+        self.drawer = Some(drawer);
+        self.note_draw_failure(&drawn);
+        // A device lost during the render drops the drawer, as `try_draw` does.
+        if self.drawer.as_ref().is_some_and(|d| d.loss().is_some()) {
+            self.device_lost();
+        }
+        drawn
+    }
+
+    fn analyse_and_draw<C: Depth>(
+        &mut self,
+        drawer: &mut Drawer,
+        plan: &RenderPlan<'_>,
+        frame: &vfx_core::Frame,
+        count: usize,
+    ) -> Result<(), RenderError> {
+        let (s, number, (w, h)) = (plan.s, plan.number, plan.canvas);
+        let analysed_frames = self
+            .analysed_frames
+            .get_or_insert_with(|| drawer.analysed_frames());
+        if plan.to_analyse.contains(&number) {
+            analysed_frames
+                .submit(frame, number, s.grid_width)
+                .map_err(grid_failure)?;
+        }
+        // The source backdrop and live windows show the newest frame.
+        let shows_frame = s.swarm_background == SwarmBackground::Source || s.live_windows;
+        let current = shows_frame.then(|| analysed_frames.current(frame, number));
+        if let Some(analysed) = analysed_frames.newest_finished().map_err(grid_failure)? {
+            let kept = self.kept.entry(analysed.number).or_default();
+            kept.record.grid = Some(analysed.grid);
+            kept.read = Some(PixelsRead::NotHashed);
+            let key = analysis_key(s, analysed.number, plan.window_start);
+            if plan.to_analyse.contains(&analysed.number)
+                && fresh_analysis(&self.kept, analysed.number, &key).is_none()
+            {
+                let frame_size = Some((frame.width as i32, frame.height as i32));
+                let parts = self.analyser.analyse::<C>(
+                    plan,
+                    &self.kept,
+                    analysed.number,
+                    key,
+                    None,
+                    frame_size,
+                    &BTreeSet::new(),
+                );
+                let kept = self.kept.entry(analysed.number).or_default();
+                if let Some(analysis) = parts.analysis {
+                    kept.record.analysis = Some(analysis);
+                    kept.stale = false;
+                }
+                if let Some(tiles) = parts.tiles {
+                    let tiles = &kept.record.tiles.insert(tiles).tiles;
+                    self.atlas.frames.remove(&analysed.number);
+                    let (copy, mirrored) = (&analysed.copy, s.mirror);
+                    let cut_tiles =
+                        |d: &mut Drawer| d.cut_tiles_from_texture(tiles, copy, mirrored, h);
+                    self.atlas.cut(analysed.number, cut_tiles, drawer, true);
+                }
+            }
+            if let Some(analysed_frames) = self.analysed_frames.as_mut() {
+                analysed_frames.release(analysed.number);
+            }
+        }
+        self.update_face_readings(s, number, plan.window_start);
+        let shadow = swarm::shadow_kernel(SwarmMetrics::new(h).scale);
+        let pile = build_pile(&self.kept, s, count, number, w, h);
+        let mut visible: Vec<PileEntry> = pile.visible_entries().collect();
+        self.atlas.remove_evicted(&mut visible);
+        self.atlas.retain_analysed(&plan.to_analyse);
+        let windows = visible.iter().filter_map(|p| {
+            let allocation = self.atlas.frames.get(&p.frame)?;
+            Some((p.tile, allocation.slots[p.index]))
+        });
+        let offer = self
+            .texture
+            .as_mut()
+            .expect("from_texture checked the offer");
+        let layers = Layers::Windows(windows, Occlusion::Depth);
+        let size = (frame.width as i32, frame.height as i32);
+        let shown = match &current {
+            Some(view) => DrawFrame::<C>::Texture(view, size),
+            None => DrawFrame::None,
+        };
+        drawer.draw_into(&offer.frame, layers, shown, s, &shadow)?;
+        offer.drawn_into = true;
+        self.drew_on_gpu = Some(true);
+        let retention_radius = plan.background + plan.trail_len + 2 * AnalysisStep::MAX_EVERY;
+        self.retain_frames(number - retention_radius..=number);
+        Ok(())
+    }
+
     /// A render fails while there is no device, as the first one opens or after a loss. A
     /// render that isn't live waits for the device first, up to [`next_device_wait`].
     fn open_drawer(&mut self) {
@@ -821,9 +975,9 @@ impl IncrementalRenderer {
         if !wanted || self.is_cached(frame, &key, s) {
             return false;
         }
-        let analysed = self
-            .analyser
-            .analyse(plan, &self.kept, frame, key, view, missing);
+        let frame_size = view.map(|v| (v.width, v.height));
+        let analysed =
+            (self.analyser).analyse(plan, &self.kept, frame, key, view, frame_size, missing);
         let kept = self.kept.entry(frame).or_default();
         if let Some(analysis) = analysed.analysis {
             kept.record.analysis = Some(analysis);
@@ -838,8 +992,9 @@ impl IncrementalRenderer {
             return false;
         };
         let faces = self.analyser.live_faces.found_in::<C>();
-        let sources = (view, faces.as_ref(), s.mirror, plan.canvas.1);
-        self.atlas.cut(frame, tiles, sources, drawer, plan.live);
+        let (mirrored, height) = (s.mirror, plan.canvas.1);
+        let cut_tiles = |d: &mut Drawer| d.cut_tiles(tiles, view, faces.as_ref(), mirrored, height);
+        self.atlas.cut(frame, cut_tiles, drawer, plan.live);
         true
     }
 
@@ -977,20 +1132,27 @@ impl IncrementalRenderer {
         self.drew_on_gpu = Some(false);
         self.update_face_readings(s, number, number - count as i64 + 1);
         let drawn = self.try_draw(s, count, number, frame, out);
-        // While there is no device, the report keeps why the slot has none.
-        if let Err(error) = &drawn
-            && !matches!(error, RenderError::DeviceOpening)
-        {
-            let message = error.to_string();
-            if self.last_reported_fault.as_ref() != Some(&message) {
-                eprintln!("segcam Motion: the GPU failed: {message}");
-                self.last_reported_fault = Some(message);
-            }
-            if matches!(error, RenderError::DeviceLost) {
-                self.device_lost();
-            }
-        }
+        self.note_draw_failure(&drawn);
         drawn
+    }
+
+    /// Logs a failed draw once for each message and drops the drawer after a lost device.
+    /// While there is no device, the report keeps why the slot has none.
+    fn note_draw_failure(&mut self, drawn: &Result<(), RenderError>) {
+        let Err(error) = drawn else {
+            return;
+        };
+        if matches!(error, RenderError::DeviceOpening) {
+            return;
+        }
+        let message = error.to_string();
+        if self.last_reported_fault.as_ref() != Some(&message) {
+            eprintln!("segcam Motion: the GPU failed: {message}");
+            self.last_reported_fault = Some(message);
+        }
+        if matches!(error, RenderError::DeviceLost) {
+            self.device_lost();
+        }
     }
 
     fn update_face_readings(&mut self, s: &RenderSettings, number: i64, window_start: i64) {
@@ -1134,7 +1296,7 @@ impl IncrementalRenderer {
             None => Layers::Windows(windows, Occlusion::Depth),
         };
         if into_texture && let Some(offer) = self.texture.as_mut() {
-            drawer.draw_into(&offer.frame, layers, frame.as_ref(), s, &shadow)?;
+            drawer.draw_into(&offer.frame, layers, frame.as_ref().into(), s, &shadow)?;
             offer.drawn_into = true;
             self.drew_on_gpu = Some(true);
             return Ok(());
@@ -1172,6 +1334,9 @@ impl IncrementalRenderer {
         self.kept.clear();
         self.atlas = AtlasPlacements::default();
         self.analyser.live_faces.forget();
+        if let Some(analysed_frames) = &mut self.analysed_frames {
+            analysed_frames.clear();
+        }
     }
 
     /// Whether `frame` has cached motion and, for the swarm, tiles cut on the current
@@ -1300,7 +1465,12 @@ impl Analyser {
     /// `kept`: the grids of `frame` and of `key`'s background frames, and of
     /// the face source `key` names its grid and, if that entry isn't `stale`,
     /// its analysis. `missing` frames have no grid. Gives an analysis unless a
-    /// fresh one is kept, and the swarm's tiles.
+    /// fresh one is kept, and the swarm's tiles for a frame of `frame_size`, which is
+    /// `view`'s where there are pixels.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a frame from a texture has a size and no pixels"
+    )]
     fn analyse<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
@@ -1308,6 +1478,7 @@ impl Analyser {
         frame: i64,
         key: AnalysisKey,
         view: Option<&View<C>>,
+        frame_size: Option<(i32, i32)>,
         missing: &BTreeSet<i64>,
     ) -> RecordParts {
         let analysis = fresh_analysis(kept, frame, &key)
@@ -1322,7 +1493,7 @@ impl Analyser {
         };
         let tiles = segments
             .filter(|_| plan.s.mode == OutputMode::Swarm)
-            .map(|segments| self.cut_tiles(plan, frame, key, segments, view));
+            .map(|segments| self.cut_tiles::<C>(plan, frame, key, segments, frame_size));
         RecordParts { analysis, tiles }
     }
 
@@ -1393,14 +1564,14 @@ impl Analyser {
         motion
     }
 
-    /// Lays out `frame`'s windows, to be cut from its pixels.
+    /// Lays out the windows of `frame`, of `frame_size`, to be cut from it.
     fn cut_tiles<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
         frame: i64,
         key: AnalysisKey,
         motion: &Segmentation,
-        view: Option<&View<C>>,
+        frame_size: Option<(i32, i32)>,
     ) -> CutTiles {
         let s = plan.s;
         // Reused faces need tiles here if the trail is at most `every` frames
@@ -1414,7 +1585,7 @@ impl Analyser {
         let size = |v: &View<'_, C>| (v.width, v.height);
         let tiles = frame_tiles(
             motion,
-            view.map(size),
+            frame_size,
             self.live_faces.found_in::<C>().as_ref().map(size),
             frame,
             plan.canvas,
@@ -1463,16 +1634,15 @@ impl AtlasPlacements {
         self.cut.retain(|f| analysed.contains(f));
     }
 
-    /// Cuts frame `frame`'s `tiles` into `drawer`'s atlas from `view`, or from `faces` for
-    /// tiles from faces, flipped when `mirrored`, with title bars for `canvas_height`.
-    /// With the atlas full it evicts the oldest frames, or this one if it is the oldest; a
-    /// browser's growing atlas leaves this frame out. A render that isn't `live` logs the
-    /// first eviction of the process.
-    fn cut<C: Channel>(
+    /// Cuts frame `frame`'s tiles into `drawer`'s atlas with `cut_tiles`, a call of
+    /// [`Drawer::cut_tiles`] or [`Drawer::cut_tiles_from_texture`]. With the atlas full it
+    /// evicts the oldest frames, or this one if it is the oldest; a browser's growing atlas
+    /// leaves this frame out. A render that isn't `live` logs the first eviction of the
+    /// process.
+    fn cut(
         &mut self,
         frame: i64,
-        tiles: &[Tile],
-        (view, faces, mirrored, canvas_height): (Option<&View<C>>, Option<&View<C>>, bool, i32),
+        mut cut_tiles: impl FnMut(&mut Drawer) -> Option<AtlasAllocation>,
         drawer: &mut Drawer,
         live: bool,
     ) {
@@ -1483,8 +1653,7 @@ impl AtlasPlacements {
             return;
         }
         loop {
-            if let Some(allocation) = drawer.cut_tiles(tiles, view, faces, mirrored, canvas_height)
-            {
+            if let Some(allocation) = cut_tiles(drawer) {
                 self.frames.insert(frame, allocation);
                 return;
             }

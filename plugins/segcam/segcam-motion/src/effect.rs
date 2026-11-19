@@ -3,7 +3,9 @@
 //! [`CpuEffect::frames_before`] asks for.
 
 use vfx_core::cpu::{Argb, FrameSource, Image, ImageMut, View, ViewMut};
-use vfx_core::{Context, CpuEffect, FrameOut, ParamSpec, ParamValues, RenderError, Report, Unit};
+use vfx_core::{
+    Context, CpuEffect, FrameIn, FrameOut, ParamSpec, ParamValues, RenderError, Report, Unit,
+};
 
 use crate::{
     AnalysisStep, Color, DetectionMode, FaceParts, IncrementalRenderer, MotionSettings, OutputMode,
@@ -224,10 +226,16 @@ impl CpuEffect for SegcamMotion {
         &mut self,
         frames: &mut dyn FrameSource,
         count: usize,
+        input: FrameIn<'_>,
         out: FrameOut<'_>,
         params: &ParamValues,
         ctx: &Context,
     ) -> Result<(), RenderError> {
+        // Only a draw into a texture output reads a texture input.
+        let input = match input {
+            FrameIn::Texture(texture) => Some(texture),
+            FrameIn::Pixels => None,
+        };
         let s = RenderSettings {
             analysis_step: AnalysisStep::for_frame_rate(ctx.frame_rate),
             ..settings_from_params(params, ctx.premultiplied)
@@ -250,7 +258,7 @@ impl CpuEffect for SegcamMotion {
                 self.canvas.resize(w as usize * h as usize, Argb::default());
                 renderer.offer_texture(texture);
                 let mut canvas = ViewMut::from_pixels(&mut self.canvas, w, h);
-                let drawn = renderer.render_frame(&s, frames, count, n, &mut canvas);
+                let drawn = renderer.render(&s, input, frames, count, n, &mut canvas);
                 self.drew_into_texture = renderer.took_texture();
                 drawn?;
                 if !self.drew_into_texture {
@@ -406,6 +414,7 @@ mod tests {
                     .render(
                         history,
                         count,
+                        FrameIn::Pixels,
                         FrameOut::Pixels(ImageMut::U8(view)),
                         &params,
                         &ctx,
@@ -476,6 +485,7 @@ mod tests {
                 .render(
                     &mut history,
                     count,
+                    FrameIn::Pixels,
                     FrameOut::Pixels(ImageMut::U8(view)),
                     &params,
                     &ctx,

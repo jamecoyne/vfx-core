@@ -10,7 +10,9 @@ use std::sync::OnceLock;
 use segcam_motion::{Argb, SegcamMotion, View};
 use vfx_core::cpu::{FrameSource, Image, ImageMut, ViewMut};
 use vfx_core::wgpu;
-use vfx_core::{Context, CpuEffect, Frame, FrameOut, Gpu, GpuFrame, ParamValue, ParamValues};
+use vfx_core::{
+    Context, CpuEffect, Frame, FrameIn, FrameOut, Gpu, GpuFrame, ParamValue, ParamValues,
+};
 
 const W: i32 = 320;
 const H: i32 = 180;
@@ -172,6 +174,7 @@ fn swarm_in_host_frame_matches_readback() {
                 .render(
                     source,
                     count,
+                    FrameIn::Pixels,
                     FrameOut::Pixels(ImageMut::U8(view)),
                     params,
                     &ctx,
@@ -182,7 +185,7 @@ fn swarm_in_host_frame_matches_readback() {
                 gpu,
                 frame: &target,
             });
-            let rendered = drawn_into.render(source, count, out, params, &ctx);
+            let rendered = drawn_into.render(source, count, FrameIn::Pixels, out, params, &ctx);
             rendered.expect("a render into the host's texture");
             let drew = drawn_into.drew_into_texture();
             assert!(drew, "{name}: frame {n} wasn't drawn into the texture");

@@ -12,7 +12,7 @@ use portrait::{H, W, drifting, portrait};
 use segcam_motion::{Argb, SegcamMotion, ViewMut};
 use segcam_motion::{faces, gpu};
 use vfx_core::cpu::{History, ImageMut};
-use vfx_core::{Context, CpuEffect, FrameOut, ParamValue, ParamValues};
+use vfx_core::{Context, CpuEffect, FrameIn, FrameOut, ParamValue, ParamValues};
 
 const TRAIL: i64 = 4;
 const LIMIT: Duration = Duration::from_secs(180);
@@ -44,6 +44,7 @@ fn render(
         .render(
             history,
             count,
+            FrameIn::Pixels,
             FrameOut::Pixels(ImageMut::U8(view)),
             params,
             &ctx,

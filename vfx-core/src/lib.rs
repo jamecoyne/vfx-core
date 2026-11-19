@@ -21,7 +21,7 @@ pub use chain::EffectChain;
 #[cfg(not(target_arch = "wasm32"))]
 pub use device::d3d12_device_lock;
 pub use effect::{Context, CpuEffect, Effect, Processor, Reading, Region, Report};
-pub use frame::{Frame, FrameOut, GpuFrame, Readback, RenderError};
+pub use frame::{Frame, FrameIn, FrameOut, GpuFrame, Readback, RenderError};
 pub use gpu::{DeviceFaults, Gpu, PollFailure, ReopenBackoff, poll_device};
 pub use param::{ParamError, ParamKind, ParamSpec, ParamValue, ParamValues, Requires, Unit};
 pub use readback::{ReadbackError, ReadbackRing};

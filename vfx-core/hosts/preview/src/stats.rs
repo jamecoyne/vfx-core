@@ -24,8 +24,6 @@ const ATLAS_FULL_HOLD: Duration = Duration::from_secs(5);
 pub struct Counts {
     /// Renders the effect finished.
     pub rendered: u64,
-    /// Those whose picture was drawn on the GPU rather than uploaded from RAM.
-    pub drawn: u64,
     /// The time those renders took, for a CPU effect.
     pub render_time: Duration,
     /// Pictures presented in the window that differ from the one before.
@@ -38,7 +36,6 @@ impl Counts {
     pub fn since(self, earlier: Self) -> Self {
         Self {
             rendered: self.rendered - earlier.rendered,
-            drawn: self.drawn - earlier.drawn,
             render_time: self.render_time - earlier.render_time,
             screen: self.screen - earlier.screen,
             arrived: self.arrived - earlier.arrived,
@@ -74,9 +71,6 @@ pub struct ShownEffect {
     pub source: SourceKind,
     /// The effect output's size, in pixels.
     pub size: (u32, u32),
-    /// The output is drawn on the GPU, so the screen rate counts drawn pictures, not ones
-    /// compared with the last.
-    pub screen_counts_drawn: bool,
 }
 
 /// What the bar shows, and on the desktop what `--stats` prints.
@@ -116,7 +110,6 @@ impl Default for Snapshot {
                 on_cpu: false,
                 source: SourceKind::default(),
                 size: (0, 0),
-                screen_counts_drawn: false,
             },
             report: Report::default(),
             device_fault: None,
@@ -366,12 +359,7 @@ pub fn bar(ui: &mut Ui, s: &Snapshot) {
         ui.separator();
         ui.monospace(effect_text(s));
         ui.separator();
-        let drawn = if s.shown.screen_counts_drawn {
-            " drawn"
-        } else {
-            ""
-        };
-        ui.monospace(format!("screen {:.0} fps{drawn}", s.screen));
+        ui.monospace(format!("screen {:.0} fps", s.screen));
         #[cfg(not(target_arch = "wasm32"))]
         machine_load(ui, s);
     });
@@ -403,7 +391,6 @@ mod tests {
             on_cpu: true,
             source: SourceKind::Video,
             size: (1, 1),
-            screen_counts_drawn: false,
         };
         let mut report = Report::default();
         let quiet = sampler.sample(Counts::default(), None, shown, &report);

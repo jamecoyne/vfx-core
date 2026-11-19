@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 
 use vfx_core::cpu::{Argb, FrameSource, Image, ImageMut, View, ViewMut};
 use vfx_core::{
-    Context, CpuEffect, Frame, FrameOut, Gpu, GpuFrame, ParamValues, Processor, RenderError,
+    Context, CpuEffect, Frame, FrameIn, FrameOut, Gpu, GpuFrame, ParamValues, Processor,
+    RenderError,
 };
 
 use crate::kept::cpu_effect;
@@ -202,6 +203,7 @@ fn render(
     let rendered = effect.render(
         &mut source,
         count as usize,
+        FrameIn::Pixels,
         FrameOut::Pixels(ImageMut::U8(view)),
         values,
         &ctx,
@@ -506,6 +508,7 @@ fn render_into(
     let rendered = effect.render(
         &mut source,
         count as usize,
+        FrameIn::Pixels,
         FrameOut::Texture(texture),
         values,
         &ctx,
@@ -585,6 +588,7 @@ mod tests {
             &mut self,
             frames: &mut dyn FrameSource,
             count: usize,
+            _: FrameIn<'_>,
             out: FrameOut<'_>,
             _: &ParamValues,
             ctx: &Context,
@@ -654,6 +658,7 @@ mod tests {
             &mut self,
             _: &mut dyn FrameSource,
             _: usize,
+            _: FrameIn<'_>,
             out: FrameOut<'_>,
             _: &ParamValues,
             _: &Context,

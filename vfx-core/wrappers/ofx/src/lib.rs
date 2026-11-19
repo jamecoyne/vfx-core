@@ -1242,7 +1242,9 @@ impl CpuRender<'_> {
                 output_pixels.resize(canvas.width() * canvas.height(), Argb::default());
                 let view = C::image_mut(ViewMut::from_pixels(output_pixels, w, h));
                 let out = FrameOut::Pixels(view);
-                (self.effect).render(frames, self.frame_count, out, self.values, self.ctx)
+                let input = vfx_core::FrameIn::Pixels;
+                let count = self.frame_count;
+                (self.effect).render(frames, count, input, out, self.values, self.ctx)
             };
             let mut rendered = render(&mut frames);
             let mut next_device = None;

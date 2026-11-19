@@ -422,4 +422,86 @@ mod tests {
             assert_cut_exact(&pixels, (160, 90, 160), (160, 90), false);
         }
     }
+
+    /// A host's RGBA8 frame copied by [`AnalysedFrames`](crate::analysed_frame::AnalysedFrames)
+    /// cuts the same texels as its pixels uploaded crop by crop.
+    #[test]
+    fn analysed_copy_cuts_like_rows() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let (w, h) = (97, 61);
+        let levels = Vec::from_fn(256, |v| v as u8);
+        let pixels = sweep(&levels, (w, h));
+        let rgba = Vec::from_iter(
+            pixels
+                .iter()
+                .flat_map(|p| [p.red, p.green, p.blue, p.alpha]),
+        );
+        let size = wgpu::Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w as u32 * 4),
+            rows_per_image: None,
+        };
+        queue.write_texture(texture.as_image_copy(), &rgba, layout, size);
+        let frame = vfx_core::Frame {
+            view: texture.create_view(&Default::default()),
+            texture,
+            width: w as u32,
+            height: h as u32,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+        };
+        let grids = crate::grid_pass::GridReadback::new(context.swarm.grid_pass());
+        let mut frames = crate::analysed_frame::AnalysedFrames::new(device, queue, grids);
+        frames.submit(&frame, 0, 32).expect("the grid starts");
+        vfx_core::poll_device(device, wgpu::PollType::wait_indefinitely()).expect("a device");
+        let analysed = frames
+            .newest_finished()
+            .expect("a grid")
+            .expect("frame 0's grid");
+
+        let view = View::<u8>::new(bytemuck::cast_slice(&pixels), w, h, w as usize * 4);
+        let tiles = Vec::from_iter(
+            (blobs().iter()).map(|blob| Tile::new(blob, Some((w, h)), String::new(), w, h, false)),
+        );
+        let mut from_rows = SwarmPass::new(context.swarm.clone());
+        let mut from_copy = SwarmPass::new(context.swarm.clone());
+        let rows = from_rows.cut_tiles(&tiles, Some(&view), None, false, h);
+        let copy = from_copy.cut_tiles_from_texture(&tiles, &analysed.copy, false, h);
+        let (rows, copy) = (rows.expect("room"), copy.expect("room"));
+        let mut compared = 0;
+        for (tile, (a, b)) in tiles.iter().zip(rows.slots.iter().zip(&copy.slots)) {
+            let (Some(a), Some(b)) = (a.tile_at(), b.tile_at()) else {
+                assert!(
+                    tile.crop.is_none(),
+                    "a tile with a crop got no slot: {tile:?}"
+                );
+                continue;
+            };
+            let c = tile.clipped_rect;
+            let size = (c.w as u32, c.h as u32);
+            assert_eq!(
+                from_rows.read_tile_texels(a, size),
+                from_copy.read_tile_texels(b, size),
+                "{tile:?}"
+            );
+            compared += 1;
+        }
+        assert!(compared > 0, "no tile was cut");
+    }
 }

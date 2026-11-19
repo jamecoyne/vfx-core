@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use segcam_motion::{Argb, SegcamMotion, View};
 use vfx_core::cpu::{FrameSource, Image};
 use vfx_core::wgpu;
-use vfx_core::{Context, CpuEffect, Frame, FrameOut, Gpu, GpuFrame, ParamValue, ParamValues};
+use vfx_core::{
+    Context, CpuEffect, Frame, FrameIn, FrameOut, Gpu, GpuFrame, ParamValue, ParamValues,
+};
 
 const W: i32 = 160;
 const H: i32 = 90;
@@ -75,6 +77,7 @@ fn render(
     let rendered = effect.render(
         &mut Moving { first },
         (number - first + 1) as usize,
+        FrameIn::Pixels,
         FrameOut::Texture(GpuFrame {
             gpu,
             frame: texture,

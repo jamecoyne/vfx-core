@@ -148,6 +148,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `CpuEffect::values_known` (the values a host holds, ahead of a render) | vfx-core |
 | `RenderError::needs_device`: true when the device was lost or the next one is still opening. Editors use it to wait and render the frame again | vfx-core |
 | `FrameOut::with_pixels` and `GpuFrame::write`: an effect that draws in RAM uses them to upload its pixels into a texture output | vfx-core |
+| `FrameIn`, the `input` of `CpuEffect::render`: `Pixels`, or `Texture` with the frame on the shared device, whose pixels the host then reads only when the effect asks | vfx-core |
 | `CpuEffect::report`, `Report`, `Reading` (where the last render's work ran and what it found; default empty) | vfx-core |
 | `CpuEffect::device_lost`, `CpuInstance::device_lost` (the host's shared device was lost: the effect lets go of everything on it, so the host can open a new one; default does nothing) | vfx-core |
 | `Context`: `time`, `frame`, `scale`, `premultiplied` | vfx-core |
@@ -433,8 +434,9 @@ conversions. Each host also has a harness that runs the effects:
 - A CPU effect that draws on the GPU can leave its output there. On Windows, the FFGL target shares
   the device of its Vulkan images (`Gpu::share`) before the effect's first render. It hands each
   render a texture on that device as its output (`FrameOut::Texture`), which is shown with no trip
-  through RAM. An effect that draws in RAM uploads into it. The input still comes through RAM, for
-  the effect's work on the CPU.
+  through RAM. An effect that draws in RAM uploads into it. FFGL passes `FrameIn::Pixels`. The
+  preview also hands over the input as a texture (`FrameIn::Texture`). It reads the frame back
+  only when the effect asks the source for pixels.
 - The OpenFX and FFGL bindings are bindgen's output, committed so a build needs neither
   bindgen nor libclang: `vfx-core/wrappers/ofx/src/sys.rs` from the OpenFX 1.5.1 headers, and
   `vfx-core/wrappers/ffgl-common/src/sys.rs` from `FFGL.h` in Resolume's SDK, with its licence.

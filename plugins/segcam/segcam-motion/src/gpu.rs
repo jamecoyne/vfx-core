@@ -25,7 +25,7 @@ use crate::pixel::{Channel, View};
 use crate::render::RenderSettings;
 use crate::swarm::{ShadowKernel, Tile};
 pub use crate::swarm_pass::{AtlasAllocation, Slot};
-use crate::swarm_pass::{DrawError, Layers, SwarmPass, SwarmPipelines};
+use crate::swarm_pass::{DrawError, DrawFrame, Layers, SwarmPass, SwarmPipelines};
 
 /// Holds segcam's pipelines on one device, along with that device's loss and error record.
 pub struct GpuContext {
@@ -498,6 +498,26 @@ impl Drawer {
             .cut_tiles(tiles, frame, faces, mirrored, canvas_height)
     }
 
+    /// [`Self::cut_tiles`] from a [`FinishedFrame`](crate::analysed_frame::FinishedFrame)'s
+    /// copy, with no face tiles.
+    pub(crate) fn cut_tiles_from_texture(
+        &mut self,
+        tiles: &[Tile],
+        frame: &wgpu::TextureView,
+        mirrored: bool,
+        canvas_height: i32,
+    ) -> Option<AtlasAllocation> {
+        self.pass
+            .cut_tiles_from_texture(tiles, frame, mirrored, canvas_height)
+    }
+
+    /// Starts the analysed frames of a live source on this drawer's device.
+    pub(crate) fn analysed_frames(&self) -> crate::analysed_frame::AnalysedFrames {
+        let swarm = &self.dev.swarm;
+        let grids = crate::grid_pass::GridReadback::new(swarm.grid_pass());
+        crate::analysed_frame::AnalysedFrames::new(swarm.device(), swarm.queue(), grids)
+    }
+
     /// Takes the process's software draw lock for one render, when this device is on a
     /// software adapter. Fails with [`RenderError::Timeout`] if other draws held it for
     /// [`READBACK_TIMEOUT`].
@@ -553,7 +573,7 @@ impl Drawer {
         &mut self,
         target: &vfx_core::Frame,
         layers: Layers<'_, impl IntoIterator<Item = (&'t Tile, Slot)>>,
-        frame: Option<&View<C>>,
+        frame: DrawFrame<'_, C>,
         s: &RenderSettings,
         shadow: &ShadowKernel,
     ) -> Result<(), RenderError> {
