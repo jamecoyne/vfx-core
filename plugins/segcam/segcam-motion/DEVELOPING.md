@@ -3,8 +3,9 @@
 segcam's motion segmenter as a vfx-core effect, ported from jamecoyne's C++ After Effects effect. It is one crate: a `CpuEffect`, exported to After Effects, OpenFX
 and FFGL with `vfx_plugin::export!(cpu: SegcamMotion)` and offered by the preview app.
 
-Its CPU path does the same arithmetic as the C++ core. The `f32` and `f64` operations run in the same
-order, with the same rounding. With the same settings, the two render byte identical frames. See
+Its detection does the same arithmetic as the C++ core. The `f32` and `f64` operations run in the same
+order, with the same rounding. Every output draws on the GPU. With the same settings, Overlay and
+Box matte match the C++ byte for byte, and Motion matte within one level. See
 [Checking it](#checking-it). The GPU draw, faces and the current defaults came after the port.
 
 | file | |
@@ -65,6 +66,9 @@ Faces run on every 2nd analysis: the even frame numbers, below 90 fps. The analy
 the previous one's faces and IDs, and runs its own detection only when the host doesn't hand that
 frame over.
 
+A live render on macOS finds faces on every analysis. A live Swarm there still makes face windows
+from every second answer. Renders that may be exported keep every 2nd analysis on every platform.
+
 On Windows the models load on their own thread and log the device they run on to stderr. A short
 trial at startup times DirectML against the CPU and picks DirectML when it is within 1.5x of the
 faster, because the CPU shares its cores with the render. `SEGCAM_FACE_DEVICE` (`cpu`, or a DXGI
@@ -106,8 +110,9 @@ web build:
 - After a start, Overlay doesn't draw boxes and the mattes are empty until the first analysis
   comes back. After a device loss, the analyses kept in RAM draw at once.
 
-The web build can't wait, so its Overlay and mattes sit a frame or two behind. The swarm's
-windows trail the backdrop in every build.
+The web build can't wait, so its Overlay and mattes sit a frame or two behind, and its swarm's
+windows trail the backdrop. In the other builds the swarm's windows trail the backdrop only when
+the wait runs out.
 
 Faces still need the pixels on macOS, in the web build and on a software adapter. With faces on,
 once the face models are loaded, segcam reads the frame's pixels from the texture and analyses
