@@ -124,8 +124,11 @@ Other cases:
   the core's software draw lock until the GPU is done, because two devices drawing at once on
   WARP crash it. The render waits at most 10 s for the lock and 10 s for the GPU. Past either,
   it fails with `RenderError::Timeout`.
-- An open holds the D3D12 device lock, so face models that load during a reset wait for it. Face
+- An open holds the D3D12 device lock. Each DirectML session holds it only while it is made or
+  dropped, so an open waits for one session at most, not for the whole face model load. Face
   models that keep failing to load are retried on the same delays.
+- Face models on the CPU are released when a D3D12 device is lost, if the CPU was picked while a
+  DirectML adapter was timed. The reload times the devices again, since the card may be free.
 - A Swarm render fails when no device opens at all, and with `RenderError::OutOfMemory` for a
   canvas larger than the device supports.
 - A full tile atlas gives up the oldest frames' windows, and the report says so. The first

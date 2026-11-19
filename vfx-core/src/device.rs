@@ -36,9 +36,9 @@ const REOPEN_AFTER_LOSS: Duration = Duration::from_secs(1);
 /// How long [`DeviceSlot::wait`] waits for an open. A healthy open takes far less.
 const OPEN_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Hold it while making or dropping a D3D12 device, including a DirectML session's.
-/// Making a device on one thread while another thread drops one can deadlock inside the
-/// driver.
+/// Hold it while making or dropping a D3D12 device. Making a device on one thread while
+/// another thread drops one can deadlock inside the driver. segcam-face takes it itself
+/// around each DirectML session, so a caller must not hold it around segcam-face.
 pub fn d3d12_device_lock() -> MutexGuard<'static, ()> {
     static D3D12_DEVICE_LOCK: Mutex<()> = Mutex::new(());
     D3D12_DEVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
