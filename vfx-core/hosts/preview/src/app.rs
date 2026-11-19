@@ -1334,14 +1334,15 @@ impl Preview {
             // Nothing paces a hidden window, so wait for the GPU before the next frame. A device
             // lost now is reported on the next draw.
             let _ = vfx_core::poll_device(&self.gpu.device, wgpu::PollType::wait_indefinitely());
-            if !self.effects.last_outcome().new_picture {
+            let rendered = self.effects.last_outcome();
+            if !rendered.new_picture || rendered.repeat {
                 std::thread::sleep(QUIET_IDLE_WAIT);
             }
         }
         let stats = {
             let rendered = self.effects.last_outcome();
-            self.counts.rendered += u64::from(rendered.finished);
-            self.counts.render_time += rendered.render_time.unwrap_or_default();
+            self.counts.rendered += u64::from(rendered.counts_as_rendered());
+            self.counts.render_time += rendered.counted_time().unwrap_or_default();
             self.picture_awaiting_present |= rendered.new_picture;
             let source = if self.has_video() {
                 stats::SourceKind::Video
@@ -1359,7 +1360,7 @@ impl Preview {
             };
             self.stats.sample(
                 self.counts,
-                rendered.render_time,
+                rendered.counted_time(),
                 shown,
                 &self.effect_report,
             )

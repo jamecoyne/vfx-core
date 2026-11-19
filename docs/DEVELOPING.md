@@ -150,12 +150,14 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `FrameOut::with_pixels` and `GpuFrame::write`: an effect that draws in RAM uses them to upload its pixels into a texture output | vfx-core |
 | `FrameIn`, the `input` of `CpuEffect::render`: `Pixels`, or `Texture` with the frame on the shared device, whose pixels the host then reads only when the effect asks | vfx-core |
 | `CpuEffect::report`, `Report`, `Reading` (where the last render's work ran and what it found; default empty) | vfx-core |
+| `Report::incomplete`: the last render drew less than its time and values ask for. Work it needs hasn't finished yet. A host that skips unchanged renders doesn't skip them after it, up to a bound | vfx-core |
 | `CpuEffect::device_lost`, `CpuInstance::device_lost` (the host's shared device was lost: the effect lets go of everything on it, so the host can open a new one; default does nothing) | vfx-core |
 | `Context`: `time`, `frame`, `scale`, `premultiplied` | vfx-core |
 | `Context::frame_rate` | vfx-core |
 | `Region`, `Processor`, `EffectChain`, `Frame`, `Readback` | vfx-core |
 | `ReadbackRing` reads small GPU results back through three mapped buffers. `newest_finished` is for live callers and never blocks. `wait` is for exports, native only. A result is at most two submissions old, and never older than one already returned. `ReadbackError`, `readback::Finished` | vfx-core |
 | `ReadbackRing<T, P>`: `submit_with` gives one submission a payload `P`, any value the caller picks. It comes back with the result, in the `payload` field of `readback::Finished` (and of segcam's `FinishedGrid`). A result that is never returned hands its payload to `take_expired`, and `forget_submitted` does that for every pending submission. `oldest_returnable` is gone | vfx-core |
+| `ReadbackRing::pending`: whether a submitted result may still be returned | vfx-core |
 | `FrameSource`: `with_frame`; `History` | vfx-core |
 | `FrameSource::held`; `History::push_slot(before, held)` | vfx-core |
 | `FrameSource::live` (true for `History`) | vfx-core |

@@ -330,9 +330,25 @@ impl EffectStage {
 pub struct RenderOutcome {
     pub finished: bool,
     pub new_picture: bool,
+    /// The render was of the same time and values again, for a held picture the effect
+    /// reported incomplete. The stats don't count it as a rendered frame.
+    pub repeat: bool,
     /// How long a CPU effect's finished render took. A GPU effect's work ends later, on
     /// the GPU, so it has none.
     pub render_time: Option<std::time::Duration>,
+}
+
+impl RenderOutcome {
+    /// Whether the stats count this render as a frame rendered: a finished render that isn't
+    /// a repeat.
+    pub fn counts_as_rendered(&self) -> bool {
+        self.finished && !self.repeat
+    }
+
+    /// The render time the stats take: none for a repeat.
+    pub fn counted_time(&self) -> Option<std::time::Duration> {
+        self.render_time.filter(|_| !self.repeat)
+    }
 }
 
 pub struct Effects {
@@ -935,6 +951,7 @@ impl Effects {
                 self.last_outcome = RenderOutcome {
                     finished: true,
                     new_picture,
+                    repeat: false,
                     render_time: None,
                 };
             }
@@ -997,6 +1014,25 @@ mod tests {
     use super::*;
     use crate::catalog::find;
     use vfx_core::ParamValue;
+
+    /// A repeat of an incomplete held picture adds neither a frame nor a time to the stats.
+    #[test]
+    fn repeat_counts_nothing() {
+        let render_time = Some(std::time::Duration::from_millis(5));
+        let first = RenderOutcome {
+            finished: true,
+            new_picture: true,
+            repeat: false,
+            render_time,
+        };
+        let repeat = RenderOutcome {
+            repeat: true,
+            ..first
+        };
+        assert!(first.counts_as_rendered() && first.counted_time() == render_time);
+        assert!(!repeat.counts_as_rendered());
+        assert_eq!(repeat.counted_time(), None);
+    }
 
     /// Turns off what would load segcam's face models. Their device trial runs on a thread of its
     /// own past the end of a test, where a turn can't cover it.

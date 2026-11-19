@@ -205,6 +205,12 @@ pub(crate) struct AnalysedFrames {
     grids: GridReadback<GridFrame>,
     /// The frame number and view of the copy the last accepted [`Self::submit`] made.
     submitted: Option<(i64, wgpu::TextureView)>,
+    /// The frame number, grid width and readback index of the last grid [`Self::submit`]
+    /// started.
+    last_grid: Option<(i64, i32, u64)>,
+    /// How many grids [`Self::submit`] has started.
+    #[cfg(test)]
+    grids_started: usize,
     /// Made on the first detection that asks for it.
     #[cfg(not(target_arch = "wasm32"))]
     face_inputs: Option<Arc<Mutex<FaceInputReadback>>>,
@@ -220,6 +226,9 @@ impl AnalysedFrames {
             pool: CopyPool::new(device, queue),
             grids,
             submitted: None,
+            last_grid: None,
+            #[cfg(test)]
+            grids_started: 0,
             #[cfg(not(target_arch = "wasm32"))]
             face_inputs: None,
         }
@@ -239,12 +248,21 @@ impl AnalysedFrames {
     /// frame for its cut. When every readback slot is busy, the frame gets neither. The copy
     /// is drawn after the grid's commands go on the queue, so the grid's readback doesn't wait
     /// behind it and can come back within the same render.
+    ///
+    /// While the grid of a held frame at this width is on its way, submitting the frame again
+    /// starts nothing: that grid serves it, since the other settings apply when the grid is
+    /// analysed. Once it came back, was forgotten or was lost, the next submit starts another.
     pub(crate) fn submit(
         &mut self,
         frame: &vfx_core::Frame,
         number: i64,
         grid_width: i32,
     ) -> Result<(), GridError> {
+        if self.last_grid.is_some_and(|(last, width, index)| {
+            last == number && width == grid_width && self.grids.pending(index)
+        }) {
+            return Ok(());
+        }
         let pool = &mut self.pool;
         let mut copy = None;
         let submitted = self.grids.submit_with(&frame.texture, grid_width, || {
@@ -260,7 +278,13 @@ impl AnalysedFrames {
             self.submitted = Some((number, copy.view.clone()));
         }
         self.recycle_expired();
-        submitted?;
+        if let Some(index) = submitted? {
+            self.last_grid = Some((number, grid_width, index));
+            #[cfg(test)]
+            {
+                self.grids_started += 1;
+            }
+        }
         Ok(())
     }
 
@@ -365,8 +389,9 @@ mod tests {
         assert!(made <= 4, "{made} copies made");
     }
 
-    /// A held frame's two submissions each carry a copy of their own, and both go back to
-    /// the pool: the older one when the newer comes back, the newer one when released.
+    /// A held frame's two submissions, at two grid widths, each carry a copy of their own,
+    /// and both go back to the pool: the older one when the newer comes back, the newer one
+    /// when released.
     #[test]
     fn held_frame_copies_return_to_pool() {
         let _lock = gpu::gpu_test_lock();
@@ -375,8 +400,10 @@ mod tests {
         let frame = small_frame(device);
         let grids = GridReadback::new(context.swarm.grid_pass());
         let mut frames = AnalysedFrames::new(device, queue, grids);
-        for _ in 0..2 {
-            frames.submit(&frame, 10, 16).expect("the grid starts");
+        for grid_width in [16, 32] {
+            frames
+                .submit(&frame, 10, grid_width)
+                .expect("the grid starts");
             vfx_core::poll_device(device, wgpu::PollType::wait_indefinitely()).expect("a device");
         }
         let finished = frames
@@ -391,6 +418,69 @@ mod tests {
             2,
             "a held frame's copy left the pool"
         );
+    }
+
+    /// When a held frame's submit starts a grid.
+    mod held_submit {
+        use super::*;
+
+        /// Frames on the test device, and a frame to submit.
+        fn frames() -> (AnalysedFrames, vfx_core::Frame, wgpu::Device) {
+            let context = gpu::test_context();
+            let (device, queue) = (context.swarm.device(), context.swarm.queue());
+            let frame = small_frame(device);
+            let grids = GridReadback::new(context.swarm.grid_pass());
+            let frames = AnalysedFrames::new(device, queue, grids);
+            (frames, frame, device.clone())
+        }
+
+        /// Submits of a held frame while its grid is on its way start one grid.
+        #[test]
+        fn starts_one_while_out() {
+            let _lock = gpu::gpu_test_lock();
+            let (mut frames, frame, _) = frames();
+            for _ in 0..3 {
+                frames.submit(&frame, 10, 16).expect("the grid starts");
+            }
+            assert_eq!(frames.grids_started, 1);
+        }
+
+        /// Once its grid came back, the held frame's next submit starts another.
+        #[test]
+        fn starts_after_return() {
+            let _lock = gpu::gpu_test_lock();
+            let (mut frames, frame, device) = frames();
+            frames.submit(&frame, 10, 16).expect("the grid starts");
+            vfx_core::poll_device(&device, wgpu::PollType::wait_indefinitely()).expect("a device");
+            let finished = frames
+                .newest_finished()
+                .expect("a grid")
+                .expect("its frame");
+            frames.release(finished);
+            frames.submit(&frame, 10, 16).expect("the grid starts");
+            assert_eq!(frames.grids_started, 2);
+        }
+
+        /// Once its grid was forgotten, as a rewind does, the next submit starts another.
+        #[test]
+        fn starts_after_forget() {
+            let _lock = gpu::gpu_test_lock();
+            let (mut frames, frame, _) = frames();
+            frames.submit(&frame, 10, 16).expect("the grid starts");
+            frames.clear();
+            frames.submit(&frame, 10, 16).expect("the grid starts");
+            assert_eq!(frames.grids_started, 2);
+        }
+
+        /// A new grid width needs a grid of its own.
+        #[test]
+        fn starts_for_new_width() {
+            let _lock = gpu::gpu_test_lock();
+            let (mut frames, frame, _) = frames();
+            frames.submit(&frame, 10, 16).expect("the grid starts");
+            frames.submit(&frame, 10, 32).expect("the grid starts");
+            assert_eq!(frames.grids_started, 2);
+        }
     }
 
     fn small_frame(device: &wgpu::Device) -> vfx_core::Frame {
