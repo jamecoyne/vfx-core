@@ -56,8 +56,8 @@ fn render_clip() -> Vec<Rendered> {
         .set("output", ParamValue::Int(3))
         .expect("segcam's output parameter");
     let texture = Frame::new(&host, W as u32, H as u32, wgpu::TextureFormat::Rgba32Float);
-    let mut into_texture = SegcamMotion::with_gpu(true);
-    let mut into_pixels = SegcamMotion::with_gpu(true);
+    let mut into_texture = SegcamMotion::default();
+    let mut into_pixels = SegcamMotion::default();
     let mut readback = Readback::new(&host, &texture);
     let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
     (0..12)

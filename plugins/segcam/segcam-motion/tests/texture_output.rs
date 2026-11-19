@@ -103,7 +103,7 @@ fn kept_texture_render_matches_fresh() {
     let gpu = shared().expect("a hardware GPU adapter");
     // segcam keeps its context on a host's device while an instance lives; this one
     // spans the test, as a host's layer would.
-    let _layer = SegcamMotion::with_gpu(true);
+    let _layer = SegcamMotion::default();
     segcam_motion::gpu::status().expect("segcam draws on the shared device");
     let params = values(&[
         ("output", ParamValue::Int(3)),
@@ -117,7 +117,7 @@ fn kept_texture_render_matches_fresh() {
         frames: clip(16),
         frame_rate: None,
     };
-    let make = || vfx_core::Processor::Cpu(Box::new(SegcamMotion::with_gpu(true)));
+    let make = || vfx_core::Processor::Cpu(Box::new(SegcamMotion::default()));
     let format = wgpu::TextureFormat::Rgba8Unorm;
     vfx_host::contract::check_texture(make, &clip, &params, gpu, format).unwrap();
 }
@@ -128,7 +128,7 @@ fn swarm_in_host_frame_matches_readback() {
     let gpu = shared().expect("a hardware GPU adapter");
     // segcam keeps its context on a host's device while an instance lives; this one
     // spans the test, as a host's layer would.
-    let _layer = SegcamMotion::with_gpu(true);
+    let _layer = SegcamMotion::default();
     segcam_motion::gpu::status().expect("segcam draws on the shared device");
     let frames = clip(24);
     let swarm = [
@@ -155,8 +155,8 @@ fn swarm_in_host_frame_matches_readback() {
     ];
     let target = Frame::new(gpu, W as u32, H as u32, wgpu::TextureFormat::Rgba32Float);
     for (name, params) in &sets {
-        let mut read_back = SegcamMotion::with_gpu(true);
-        let mut drawn_into = SegcamMotion::with_gpu(true);
+        let mut read_back = SegcamMotion::default();
+        let mut drawn_into = SegcamMotion::default();
         let needed = read_back.frames_before(params, None);
         let mut want = vec![Argb::default(); (W * H) as usize];
         for n in 0..frames.len() {

@@ -4,8 +4,6 @@
 mod motion_only;
 
 use motion_only::motion_only;
-use segcam_motion::motion::{self, LumaGrid};
-use segcam_motion::render::{copy_scaled, downsample, draw_overlay};
 use segcam_motion::{
     AnalysisStep, Argb, DetectionMode, OutputMode, RenderSettings, SegcamMotion, SwarmBackground,
     View, ViewMut, previous_frames_needed, render,
@@ -143,86 +141,6 @@ fn oldest_trail_frame_between_analyses_spawns_no_windows() {
     assert!(as_host(&trail(11, every), &frames, n) != as_host(&trail(10, every), &frames, n));
 }
 
-/// A frame between analyses is its own picture with the last analysis drawn over it, named
-/// after the frame that was analysed.
-#[test]
-fn overlay_shows_latest_analysis() {
-    let frames = crossing(24);
-    let s = RenderSettings {
-        background_frames: 6,
-        analysis_step: AnalysisStep::for_frame_rate(Some(119.88)),
-        ..RenderSettings::default()
-    };
-    let grids: Vec<LumaGrid> = frames
-        .iter()
-        .map(|f| downsample(&View::from_pixels(f, W, H), s.grid_width))
-        .collect();
-    let n = 15;
-    let analysis = n - 1;
-    // Background 6 counts analyses: every 2nd frame at this rate.
-    let background: Vec<LumaGrid> = (1..=6)
-        .rev()
-        .map(|k| grids[analysis - 2 * k].clone())
-        .collect();
-    let found = motion::detect_motion(&background, &grids[analysis], &s.motion);
-    assert!(!found.blobs.is_empty());
-    let mut want = vec![Argb::default(); (W * H) as usize];
-    let mut view = ViewMut::from_pixels(&mut want, W, H);
-    copy_scaled(&View::from_pixels(&frames[n], W, H), &mut view, false);
-    draw_overlay(&mut view, &found.blobs, analysis as i64, &s);
-    assert!(cold(&s, &frames, n) == want);
-}
-
-/// Hands out the frames, except `missing`.
-struct Gappy<'a> {
-    frames: &'a [Frame],
-    missing: usize,
-}
-
-impl FrameSource for Gappy<'_> {
-    fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
-        let frame = self.frames.get(index).filter(|_| index != self.missing);
-        f(frame.map(|p| Image::U8(View::from_pixels(p, W, H))))
-    }
-}
-
-/// A frame whose analysis the host can't hand over analyses itself, over the analyses before.
-#[test]
-fn missing_analysis_analyses_current_frame() {
-    let frames = crossing(24);
-    let n = 15;
-    let at = |analysis_step| RenderSettings {
-        background_frames: 6,
-        analysis_step,
-        ..RenderSettings::default()
-    };
-    let without_analysis = |s: &RenderSettings| {
-        let mut out = vec![Argb::default(); (W * H) as usize];
-        let view = &mut ViewMut::from_pixels(&mut out, W, H);
-        let mut source = Gappy {
-            frames: &frames[..=n],
-            missing: n - 1,
-        };
-        render(s, &mut source, n + 1, n as i64, view).expect("the render draws");
-        out
-    };
-    let at_120 = at(AnalysisStep::for_frame_rate(Some(120.0)));
-    let stood_in = without_analysis(&at_120);
-    let grids: Vec<LumaGrid> = frames
-        .iter()
-        .map(|f| downsample(&View::from_pixels(f, W, H), at_120.grid_width))
-        .collect();
-    // The analyses before it, without the missing one.
-    let background: Vec<LumaGrid> = (1..6).rev().map(|k| grids[n - 1 - 2 * k].clone()).collect();
-    let found = motion::detect_motion(&background, &grids[n], &at_120.motion);
-    let mut want = vec![Argb::default(); (W * H) as usize];
-    let mut view = ViewMut::from_pixels(&mut want, W, H);
-    copy_scaled(&View::from_pixels(&frames[n], W, H), &mut view, false);
-    draw_overlay(&mut view, &found.blobs, n as i64, &at_120);
-    assert!(stood_in == want);
-    assert!(stood_in != cold(&at_120, &frames, n));
-}
-
 /// Background counts analyses: every 2nd frame of a clip at 120 fps finds what the clip of those
 /// frames finds at 60.
 #[test]
@@ -258,7 +176,7 @@ fn background_counts_analyses_not_frames() {
 /// input until then.
 fn gpu_effect() -> SegcamMotion {
     segcam_motion::gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
-    SegcamMotion::with_gpu(true)
+    SegcamMotion::default()
 }
 
 /// Renders `frames` through `effect` one at a time, as Resolume and the preview hand them
@@ -304,8 +222,6 @@ fn stream(effect: &mut SegcamMotion, history: &mut History<u8>, frames: &[Frame]
 #[test]
 fn seek_back_restarts_analysis_cadence() {
     let frames = crossing(30);
-    // On the CPU, so the device opening between two renders can't put them on different
-    // paths.
     let mut effect = gpu_effect();
     let mut history = History::default();
     history.resize(W, H);

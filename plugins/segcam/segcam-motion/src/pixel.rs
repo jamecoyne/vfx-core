@@ -19,12 +19,3 @@ pub fn make_pixel<C: Channel>(c: Color, alpha: f32) -> Argb<C> {
         blue: C::from_unit(c.b * alpha),
     }
 }
-
-pub fn scale_pixel<C: Channel>(p: &Argb<C>, k: f32) -> Argb<C> {
-    Argb {
-        alpha: C::from_unit(p.alpha.to_unit() * k),
-        red: C::from_unit(p.red.to_unit() * k),
-        green: C::from_unit(p.green.to_unit() * k),
-        blue: C::from_unit(p.blue.to_unit() * k),
-    }
-}

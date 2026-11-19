@@ -20,11 +20,16 @@ struct Globals {
     offset_y: f32,
     opacity: f32,
     edge_shade: f32,
+    mask_size: vec2<i32>,
+    // WebGL2 binds uniforms in steps of 16 bytes.
+    _tail: vec2<i32>,
 }
 
 const STRAIGHT: u32 = 1u;
 const MIRRORED: u32 = 2u;
 const LIVE_WINDOWS: u32 = 4u;
+// The composite holds Overlay or a matte, as the host stores it.
+const MARKS: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> g: Globals;
 // Tile and frame texels hold ARGB bytes: `.gba` is the colour, `.r` alpha.
@@ -113,8 +118,8 @@ fn vs_fullscreen(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<
     return vec4(at, 0.0, 1.0);
 }
 
-// The frame under canvas pixel `p` as (red, green, blue, alpha), laid on the
-// canvas as `copy_scaled` lays it.
+// The frame under canvas pixel `p` as (red, green, blue, alpha): the nearest
+// frame pixel, mirrored if asked.
 fn frame_at(p: vec2<i32>) -> vec4<f32> {
     let x = select(p.x, g.canvas.x - 1 - p.x, has(MIRRORED));
     let at = vec2(x, p.y) * g.frame_size / g.canvas;
@@ -229,7 +234,7 @@ fn fs_backdrop(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
 fn host_pixel(position: vec4<f32>) -> vec4<f32> {
     let c = textureLoad(composed, vec2<i32>(position.xy), 0);
     var pixel = c.argb;
-    if has(STRAIGHT) && c.a > 0.0 && c.a < 1.0 {
+    if has(STRAIGHT) && !has(MARKS) && c.a > 0.0 && c.a < 1.0 {
         pixel = vec4(c.a, c.rgb / c.a);
     }
     if g.depth == 0u {

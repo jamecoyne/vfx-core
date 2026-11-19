@@ -25,7 +25,7 @@ fn make() -> Processor {
 
 fn gpu_effect() -> SegcamMotion {
     segcam_motion::gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
-    SegcamMotion::with_gpu(true)
+    SegcamMotion::default()
 }
 
 /// Face, eyes and mouth on, with `changes`.

@@ -83,8 +83,7 @@ exactly still counts as one frame (`History::drop_repeat`), and its windows stay
 
 In Resolume on Windows the swarm draws straight into the texture Resolume shows
 (`FrameOut::Texture`), on the device the plugin shares with Resolume. Nothing is read back. The
-output is byte identical to the swarm read back. Every other output is drawn on the CPU and
-uploaded into that texture.
+output is byte identical to the swarm read back. Overlay and the mattes draw into it the same way.
 
 ### Device loss
 
@@ -137,10 +136,11 @@ Other cases:
 ### Detection and drawing
 
 Detection runs on the CPU: a connected component labeller over a grid, 192 columns by default, fed
-one frame at a time. Swarm draws on the GPU every render
-([Swarm draw](../BENCHMARK.md#swarm-draw)). Each analysed frame's tiles are cut into the GPU's tile
-atlas while its pixels are at hand (`tile_cut.wgsl`). Without a device Swarm fails
-([Device loss](#device-loss)).
+one frame at a time. Every output draws on the GPU every render
+([Swarm draw](../BENCHMARK.md#swarm-draw)). Overlay and the mattes are laid out on the CPU in whole
+output pixels (`output_pass.rs`), and the GPU copies the frame and fills the rects. Each analysed
+frame's tiles are cut into the GPU's tile atlas while its pixels are at hand (`tile_cut.wgsl`).
+Without a device a render fails ([Device loss](#device-loss)).
 
 ## Building
 
@@ -202,19 +202,17 @@ ffmpeg -i in.mov -vf scale=960:540 -f rawvideo -pix_fmt argb - |
   ffmpeg -f rawvideo -pix_fmt argb -s 960x540 -r 30 -i - -pix_fmt yuv420p out.mp4
 ```
 
-Overlay and both mattes match byte for byte, at sizes up to 1920x1080 and with non default options,
-when the C++ is built with `-ffp-contract=off`. Swarm draws on the GPU, so it holds to the stored
-references (`tests/gpu.rs`) rather than to the C++. Clang's default fuses multiply adds into single FMA
-instructions that round once instead of twice. Rust never does that, and against the C++ CLI as
-normally built, a few soft edge pixels in Motion matte and Swarm are one level apart. The CLI's
-`--straight-alpha` selects the straight alpha convention and `--float` renders the same 8 bit stream
-with the float core, for the host comparisons.
+Overlay and Box matte match byte for byte, at sizes up to 1920x1080 and with non default options,
+when the C++ is built with `-ffp-contract=off`. Every output draws on the GPU and holds to the stored
+references (`tests/gpu.rs`). The GPU computes Motion matte's soft edges in 32-bit float, so a few of
+those pixels can be one level apart from the C++, and so can Swarm's. The CLI's `--straight-alpha`
+selects the straight alpha convention and `--float` renders the same 8 bit stream with the float
+core, for the host comparisons.
 
-Three options aren't in the C++ CLI. `--preset 1.1` renders segcam 1.1's look (the benchmark's "1.1
-look"), `--fps` gives the clip's frame rate, to analyse as often as the plugins do, and `--keep`
-keeps work between frames as Resolume does, with the same output. On the GPU the CLI always keeps
-it. Swarm needs a GPU. The other outputs still draw on the CPU. With `SEGCAM_GPU=0` and without
-`--keep`, each of their frames is rendered from scratch, as After Effects does.
+Two options aren't in the C++ CLI. `--preset 1.1` renders segcam 1.1's look (the benchmark's "1.1
+look"), and `--fps` gives the clip's frame rate, to analyse as often as the plugins do. The CLI keeps
+its work between frames as Resolume does, which gives the same output as rendering each frame from
+scratch.
 
 ### After Effects
 

@@ -1,5 +1,6 @@
-//! CPU rendering, generic over channel type so one implementation serves all host depths. Rows
-//! run top to bottom. Pixels are premultiplied unless [`RenderSettings::straight_alpha`].
+//! What a render is asked for and the layout it draws: the settings, the luma grid, boxes
+//! and labels in output pixels, and the swarm's tiles and pile. Rows run top to bottom.
+//! Pixels are premultiplied unless [`RenderSettings::straight_alpha`].
 
 use std::collections::VecDeque;
 
@@ -8,7 +9,7 @@ use crate::incremental::IncrementalRenderer;
 use crate::motion::{
     Blob, LumaGrid, MotionSettings, NormRect, SegmentKind, Segmentation, ThresholdSettings,
 };
-use crate::pixel::{Argb, Channel, Color, Depth, View, ViewMut, make_pixel, scale_pixel};
+use crate::pixel::{Argb, Channel, Color, Depth, View, ViewMut};
 use crate::swarm::{self, SwarmMetrics, Tile};
 use vfx_core::cpu::FrameSource;
 
@@ -259,9 +260,7 @@ pub fn downsample<C: Channel>(v: &View<C>, target_width: i32) -> LumaGrid {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Drawing, in output pixels with a top-left origin. Everything clips.
-
+/// A rect in output pixels with a top-left origin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PixelRect {
     pub x: i32,
@@ -309,24 +308,6 @@ pub fn norm_rect_to_pixels(r: &NormRect, width: i32, height: i32, mirrored: bool
     PixelRect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
 }
 
-pub fn fill_rect<C: Channel>(v: &mut ViewMut<C>, r: PixelRect, color: Argb<C>) {
-    let rows = v.rows();
-    let r = intersect(r, PixelRect::new(0, rows.start, v.width, rows.len() as i32));
-    if r.is_empty() {
-        return;
-    }
-    for y in r.y..r.y + r.h {
-        v.row_mut(y)[r.x as usize..(r.x + r.w) as usize].fill(color);
-    }
-}
-
-pub fn stroke_rect<C: Channel>(v: &mut ViewMut<C>, r: PixelRect, line: i32, color: Argb<C>) {
-    fill_rect(v, PixelRect::new(r.x, r.y, r.w, line), color);
-    fill_rect(v, PixelRect::new(r.x, r.y + r.h - line, r.w, line), color);
-    fill_rect(v, PixelRect::new(r.x, r.y, line, r.h), color);
-    fill_rect(v, PixelRect::new(r.x + r.w - line, r.y, line, r.h), color);
-}
-
 pub fn text_width(text: &str, scale: i32) -> i32 {
     if text.is_empty() {
         0
@@ -337,29 +318,6 @@ pub fn text_width(text: &str, scale: i32) -> i32 {
 
 pub fn text_height(scale: i32) -> i32 {
     font::GLYPH_HEIGHT * scale
-}
-
-/// Draws `text` with its top-left corner at (x, y), at `scale` output pixels per font pixel.
-pub fn draw_text<C: Channel>(
-    v: &mut ViewMut<C>,
-    mut x: i32,
-    y: i32,
-    text: &str,
-    scale: i32,
-    color: Argb<C>,
-) {
-    for c in text.chars() {
-        let rows = font::glyph(c);
-        for (r, bits) in (0..).zip(rows) {
-            for col in 0..font::GLYPH_WIDTH {
-                if bits & (1 << (font::GLYPH_WIDTH - 1 - col)) != 0 {
-                    let cell = PixelRect::new(x + col * scale, y + r * scale, scale, scale);
-                    fill_rect(v, cell, color);
-                }
-            }
-        }
-        x += font::ADVANCE * scale;
-    }
 }
 
 /// The longest prefix of `text` that fits in `width`, with ".." where it was cut.
@@ -374,30 +332,6 @@ pub fn fit_text(text: &str, width: i32, scale: i32) -> String {
         .find(|cut| text_width(cut, scale) <= width)
         .unwrap_or_default()
 }
-
-/// Nearest-neighbour copy of the whole of `src` onto the whole of `dst`, optionally mirrored.
-pub fn copy_scaled<C: Channel>(src: &View<C>, dst: &mut ViewMut<C>, mirrored: bool) {
-    if src.is_empty() || dst.is_empty() {
-        return;
-    }
-    let direct = src.width == dst.width && src.height == dst.height && !mirrored;
-    let (dw, dh) = (dst.width, dst.height);
-    for y in 0..dh {
-        let input = src.row((i64::from(y) * i64::from(src.height) / i64::from(dh)) as i32);
-        let out = dst.row_mut(y);
-        if direct {
-            out.copy_from_slice(input);
-            continue;
-        }
-        for (x, px) in (0..).zip(out.iter_mut()) {
-            let dx = if mirrored { dw - 1 - x } else { x };
-            *px = input[(i64::from(dx) * i64::from(src.width) / i64::from(dw)) as usize];
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// The overlay and the mattes
 
 /// The overlay's measures at a canvas height.
 pub(crate) struct OverlayLayout {
@@ -433,85 +367,6 @@ impl OverlayLayout {
         chip
     }
 }
-
-pub fn draw_overlay<C: Channel>(
-    out: &mut ViewMut<C>,
-    blobs: &[Blob],
-    frame: i64,
-    s: &RenderSettings,
-) {
-    let box_color = make_pixel::<C>(s.box_color, 1.0);
-    let black = make_pixel::<C>(Color::default(), 1.0);
-    let layout = OverlayLayout::new(out.height);
-    let pad = layout.chip_padding();
-
-    for (i, blob) in blobs.iter().enumerate() {
-        let r = norm_rect_to_pixels(&blob.bounds, out.width, out.height, s.mirror);
-        if s.boxes {
-            stroke_rect(out, r, layout.line, box_color);
-        }
-        if !s.labels {
-            continue;
-        }
-
-        let label = blob_label(blob, frame, i);
-        let chip = layout.chip(r, &label);
-        fill_rect(out, chip, box_color);
-        let scale = layout.text_scale;
-        draw_text(out, chip.x + pad, chip.y + pad, &label, scale, black);
-    }
-}
-
-/// Bilinear sample of the grid-sized mask at normalized (u, v) in source orientation.
-pub fn sample_mask(m: &Segmentation, u: f64, v: f64) -> f32 {
-    if m.width <= 0 || m.height <= 0 {
-        return 0.0;
-    }
-    let (gx, gy) = (u * f64::from(m.width) - 0.5, v * f64::from(m.height) - 0.5);
-    let (x0, y0) = (gx.floor() as i32, gy.floor() as i32);
-    let (fx, fy) = ((gx - f64::from(x0)) as f32, (gy - f64::from(y0)) as f32);
-    let at = |x: i32, y: i32| {
-        let (x, y) = (x.clamp(0, m.width - 1), y.clamp(0, m.height - 1));
-        f32::from(m.mask[(y * m.width + x) as usize])
-    };
-    let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx;
-    let bottom = at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx;
-    top * (1.0 - fy) + bottom * fy
-}
-
-pub fn apply_matte<C: Channel>(
-    out: &mut ViewMut<C>,
-    motion: &Segmentation,
-    boxes: bool,
-    mirrored: bool,
-    straight_alpha: bool,
-) {
-    let (w, h) = (out.width, out.height);
-    for y in 0..h {
-        let v = (f64::from(y) + 0.5) / f64::from(h);
-        for (x, px) in (0..).zip(out.row_mut(y).iter_mut()) {
-            let u = (f64::from(if mirrored { w - 1 - x } else { x }) + 0.5) / f64::from(w);
-            let coverage = if boxes {
-                let inside = motion.blobs.iter().any(|b| {
-                    let r = &b.bounds;
-                    u >= r.x && u < r.x + r.w && v >= r.y && v < r.y + r.h
-                });
-                if inside { 1.0 } else { 0.0 }
-            } else {
-                sample_mask(motion, u, v)
-            };
-            if coverage <= 0.0 {
-                *px = Argb::default();
-            } else if coverage < 1.0 && straight_alpha {
-                px.alpha = C::from_unit(px.alpha.to_unit() * coverage);
-            } else if coverage < 1.0 {
-                *px = scale_pixel(px, coverage);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------
 
 /// The tiles a frame's blobs become, titled with their labels, cut from a frame of
 /// `frame_size` or, for faces, `faces_size`. They go bottom to top as segcam 1.1 stacks
@@ -631,41 +486,10 @@ impl<'a> Pile<'a> {
     }
 }
 
-/// Draws the output for the current frame from its motion. For the swarm that is the
-/// backdrop alone: its windows draw on the GPU.
-pub fn draw_output<C: Channel>(
-    out: &mut ViewMut<C>,
-    s: &RenderSettings,
-    frame: Option<View<C>>,
-    motion: &Segmentation,
-    frame_number: i64,
-) {
-    let canvas = PixelRect::new(0, 0, out.width, out.height);
-    match (s.mode, frame) {
-        (OutputMode::Swarm, frame) => match (s.swarm_background, frame) {
-            (SwarmBackground::Source, Some(frame)) => copy_scaled(&frame, out, s.mirror),
-            (SwarmBackground::Black, _) => {
-                fill_rect(out, canvas, make_pixel::<C>(Color::default(), 1.0));
-            }
-            _ => fill_rect(out, canvas, Argb::default()),
-        },
-        (_, None) => fill_rect(out, canvas, Argb::default()),
-        (mode, Some(frame)) => {
-            copy_scaled(&frame, out, s.mirror);
-            if mode == OutputMode::Overlay {
-                draw_overlay(out, &motion.blobs, frame_number, s);
-            } else {
-                let boxes = mode == OutputMode::BoxMatte;
-                apply_matte(out, motion, boxes, s.mirror, s.straight_alpha);
-            }
-        }
-    }
-}
-
 /// Renders the last of `frame_count` frames into `out`. `frame_number` is that frame's
 /// number, used for the IDs; the frame `k` before it is `frame_number - k`. Frames at
-/// another depth than `out` count as missing. The swarm draws on the process's GPU, and
-/// fails while there is none.
+/// another depth than `out` count as missing. It draws on the process's GPU, and fails
+/// while there is none.
 pub fn render<C: Depth>(
     s: &RenderSettings,
     frames: &mut dyn FrameSource,
@@ -673,7 +497,5 @@ pub fn render<C: Depth>(
     frame_number: i64,
     out: &mut ViewMut<C>,
 ) -> Result<(), vfx_core::RenderError> {
-    let mut renderer = IncrementalRenderer::default();
-    renderer.use_gpu(true);
-    renderer.render_frame(s, frames, frame_count, frame_number, out)
+    IncrementalRenderer::default().render_frame(s, frames, frame_count, frame_number, out)
 }

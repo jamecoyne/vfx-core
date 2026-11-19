@@ -44,7 +44,7 @@ fn crossing() -> Clip {
 /// input until then.
 fn make() -> Processor {
     segcam_motion::gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
-    Processor::Cpu(Box::new(SegcamMotion::with_gpu(true)))
+    Processor::Cpu(Box::new(SegcamMotion::default()))
 }
 
 fn with(changes: &[(&str, ParamValue)]) -> ParamValues {

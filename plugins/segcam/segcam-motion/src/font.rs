@@ -8,8 +8,37 @@ pub const ADVANCE: i32 = 6;
 
 /// Seven rows, top first; bit 4 of each row is the leftmost column.
 pub fn glyph(c: char) -> &'static [u8; 7] {
+    &TABLE[index(c)]
+}
+
+fn index(c: char) -> usize {
     let i = c as usize;
-    &TABLE[if i < 128 { i } else { b'?' as usize }]
+    if i < TABLE.len() { i } else { FALLBACK }
+}
+
+/// The width of [`atlas`]: every glyph side by side.
+pub const ATLAS_WIDTH: i32 = TABLE.len() as i32 * GLYPH_WIDTH;
+
+/// Every glyph side by side in one row of glyphs, [`GLYPH_HEIGHT`] rows of
+/// [`ATLAS_WIDTH`] bytes, 255 where a glyph has a pixel and 0 elsewhere.
+pub fn atlas() -> Vec<u8> {
+    let mut texels = vec![0; (ATLAS_WIDTH * GLYPH_HEIGHT) as usize];
+    for (i, rows) in TABLE.iter().enumerate() {
+        for (y, bits) in (0..).zip(rows) {
+            for col in 0..GLYPH_WIDTH {
+                if bits & (1 << (GLYPH_WIDTH - 1 - col)) != 0 {
+                    let x = i as i32 * GLYPH_WIDTH + col;
+                    texels[(y * ATLAS_WIDTH + x) as usize] = 255;
+                }
+            }
+        }
+    }
+    texels
+}
+
+/// The column where `c`'s glyph starts in [`atlas`].
+pub fn atlas_x(c: char) -> i32 {
+    index(c) as i32 * GLYPH_WIDTH
 }
 
 // Written out as pictures so a wrong pixel is easy to see.

@@ -1,10 +1,11 @@
-//! Compares the swarm with stored references, within the [`Bound`] of each depth. Setting
-//! `WGPU_ADAPTER_NAME="Microsoft Basic Render Driver"` runs it on WARP, as CI does.
+//! Compares every output with stored references, within the [`Bound`] of each mode and
+//! depth. Setting `WGPU_ADAPTER_NAME="Microsoft Basic Render Driver"` runs it on WARP,
+//! as CI does.
 
 use segcam_motion::pixel::Depth;
 use segcam_motion::{
     AnalysisStep, Argb, Channel, DetectionMode, IncrementalRenderer, OutputMode, RenderSettings,
-    SwarmBackground, View, ViewMut,
+    SwarmBackground, ThresholdSettings, View, ViewMut,
 };
 use vfx_core::cpu::{FrameSource, Image};
 
@@ -19,6 +20,12 @@ struct Bound {
 }
 
 impl Bound {
+    const EXACT: Self = Self {
+        levels: 0.0,
+        over_half_in_10_000: 0,
+        over_one_in_10_000: 0,
+    };
+
     const ONE_LEVEL: Self = Self {
         levels: 1.0,
         over_half_in_10_000: 1,
@@ -34,10 +41,12 @@ impl Bound {
         over_one_in_10_000: 30,
     };
 
-    /// The bound for an adapter's draw at depth `C` against the stored reference.
-    fn of_reference<C>() -> Self {
-        match size_of::<C>() {
-            1 => Self::REFERENCE_AT_8_BITS,
+    /// The bound for an adapter's draw of `mode` at depth `C` against the stored reference.
+    /// Overlay copies the frame and fills rects, which every adapter does exactly.
+    fn of_reference<C>(mode: OutputMode) -> Self {
+        match (mode, size_of::<C>()) {
+            (OutputMode::Overlay, _) => Self::EXACT,
+            (OutputMode::Swarm, 1) => Self::REFERENCE_AT_8_BITS,
             _ => Self::ONE_LEVEL,
         }
     }
@@ -106,6 +115,28 @@ fn clip<C: Channel>(w: i32, h: i32, count: i32) -> Vec<Vec<Argb<C>>> {
         .collect()
 }
 
+/// The clip's frames at 60 % alpha, straight or premultiplied as `s` says the host's are.
+fn translucent<C: Channel>(frames: &mut [Vec<Argb<C>>], s: &RenderSettings) {
+    for p in frames.iter_mut().flatten() {
+        let colour = if s.straight_alpha { 1.0 } else { 0.6 };
+        let scale = |c: C| C::from_unit(c.to_unit() * colour);
+        *p = Argb {
+            alpha: C::from_unit(p.alpha.to_unit() * 0.6),
+            red: scale(p.red),
+            green: scale(p.green),
+            blue: scale(p.blue),
+        };
+    }
+}
+
+/// The cases drawn from [`translucent`] frames.
+const TRANSLUCENT_CASES: [&str; 4] = [
+    "overlay mirror straight translucent",
+    "motion matte translucent",
+    "motion matte mirror straight translucent",
+    "box matte threshold mirror straight translucent",
+];
+
 fn cases() -> Vec<(&'static str, RenderSettings)> {
     let swarm = RenderSettings {
         mode: OutputMode::Swarm,
@@ -114,8 +145,80 @@ fn cases() -> Vec<(&'static str, RenderSettings)> {
         max_tiles: 30,
         ..RenderSettings::default()
     };
+    let overlay = RenderSettings {
+        mode: OutputMode::Overlay,
+        background_frames: 4,
+        ..RenderSettings::default()
+    };
+    let matte = RenderSettings {
+        mode: OutputMode::Matte,
+        ..overlay
+    };
+    let box_matte = RenderSettings {
+        mode: OutputMode::BoxMatte,
+        ..overlay
+    };
     let threshold = DetectionMode::Threshold;
+    // At this level the clip's striped square passes whole, so it becomes a blob; at the
+    // default level each stripe is under the minimum size.
+    let whole_square = ThresholdSettings {
+        level: 140,
+        ..ThresholdSettings::default()
+    };
     vec![
+        ("overlay", overlay),
+        (
+            "overlay mirror straight translucent",
+            RenderSettings {
+                mirror: true,
+                straight_alpha: true,
+                ..overlay
+            },
+        ),
+        (
+            "overlay threshold labels only",
+            RenderSettings {
+                detection_mode: threshold,
+                threshold: whole_square,
+                boxes: false,
+                ..overlay
+            },
+        ),
+        (
+            "faces only overlay",
+            RenderSettings {
+                detection_mode: DetectionMode::FacesOnly,
+                ..overlay
+            },
+        ),
+        ("motion matte", matte),
+        ("motion matte translucent", matte),
+        (
+            "motion matte mirror straight translucent",
+            RenderSettings {
+                mirror: true,
+                straight_alpha: true,
+                ..matte
+            },
+        ),
+        (
+            "threshold motion matte",
+            RenderSettings {
+                detection_mode: threshold,
+                ..matte
+            },
+        ),
+        ("box matte", box_matte),
+        (
+            "box matte threshold mirror straight translucent",
+            RenderSettings {
+                detection_mode: threshold,
+                threshold: whole_square,
+                mirror: true,
+                straight_alpha: true,
+                ..box_matte
+            },
+        ),
         ("swarm", swarm),
         (
             "swarm black mirror",
@@ -162,7 +265,7 @@ fn cases() -> Vec<(&'static str, RenderSettings)> {
 }
 
 /// Blocks until segcam's device has opened. The device opens in the background, and renders
-/// before that draw on the CPU.
+/// before that fail.
 fn wait_for_device() {
     segcam_motion::gpu::status().expect("a GPU adapter");
 }
@@ -260,10 +363,14 @@ mod references {
 
     /// The cases that are also stored as float, the depth Resolve hands plugins, at the
     /// first size. Together they draw every option of [`cases`] except the black background.
-    const FLOAT_CASES: [&str; 3] = [
+    const FLOAT_CASES: [&str; 7] = [
         "swarm source live straight",
         "threshold swarm source mirror",
         "swarm every 2nd",
+        "overlay mirror straight translucent",
+        "motion matte translucent",
+        "motion matte mirror straight translucent",
+        "box matte threshold mirror straight translucent",
     ];
 
     /// A depth the references store, and the file format it uses. 8 bit is stored as an
@@ -357,20 +464,35 @@ mod references {
             .join(file)
     }
 
-    /// Renders the clip at `size` and returns its last frame and the adapter that drew it.
+    /// The cases of Overlay and the mattes that find nothing to mark, on purpose.
+    const UNMARKED_CASES: [&str; 1] = ["faces only overlay"];
+
+    /// Renders the clip of case `name` at `size` and returns its last frame and the adapter
+    /// that drew it. It panics if an Overlay or matte case left the frame as it came in, or
+    /// cut all of it away.
     fn last_frame<C: Depth>(
+        name: &str,
         s: &RenderSettings,
         size: (i32, i32),
-    ) -> (Vec<Argb<C>>, Option<wgpu::AdapterInfo>) {
-        let frames = clip::<C>(size.0, size.1, 24);
+    ) -> (Vec<Argb<C>>, wgpu::AdapterInfo) {
+        let mut frames = clip::<C>(size.0, size.1, 24);
+        if TRANSLUCENT_CASES.contains(&name) {
+            translucent(&mut frames, s);
+        }
         let mut renderer = IncrementalRenderer::default();
-        renderer.use_gpu(true);
         let mut out = vec![Argb::<C>::default(); (size.0 * size.1) as usize];
         for n in 0..frames.len() {
             render(&mut renderer, s, &frames, n, size, &mut out);
         }
         assert!(renderer.last_draw_on_gpu(), "the last frame left the GPU");
-        (out, renderer.drawer().map(|d| d.adapter().clone()))
+        if s.mode != OutputMode::Swarm && !UNMARKED_CASES.contains(&name) {
+            let plain = frames.last().expect("frames");
+            assert!(out != *plain, "{name}: nothing was marked");
+            let cut_away = out.iter().all(|p| *p == Argb::default());
+            assert!(!cut_away, "{name}: nothing was kept");
+        }
+        let adapter = renderer.drawer().expect("a drawer").adapter().clone();
+        (out, adapter)
     }
 
     /// Compares each of `cases` at each of `sizes` and depth `C` with its stored file,
@@ -380,8 +502,7 @@ mod references {
         for &size in sizes {
             for (name, s) in cases {
                 let path = reference_path::<C>(name, size);
-                let (drawn, adapter) = last_frame::<C>(s, size);
-                let adapter = adapter.expect("a drawer");
+                let (drawn, adapter) = last_frame::<C>(name, s, size);
                 let what = format!("{} on {}", path.display(), adapter.name);
                 if store {
                     assert_eq!(adapter.device_type, wgpu::DeviceType::Cpu, "{what}");
@@ -391,7 +512,7 @@ mod references {
                 } else {
                     let file = std::fs::read(&path).unwrap_or_else(|e| panic!("{what}: {e}"));
                     let expected = C::decode(&file, size.0 as u32, size.1 as u32);
-                    let bound = Bound::of_reference::<C>();
+                    let bound = Bound::of_reference::<C>(s.mode);
                     let d = assert_within_bound(&what, &bound, &expected, &drawn, size.0);
                     let pixels = expected.len();
                     // These margins are for measuring a new adapter. `--nocapture` shows them.

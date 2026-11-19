@@ -18,9 +18,10 @@ static void segcam_options(void *inst, int mode, int custom) {
     }
 }
 
-/* Swarm passes frames through until its pipelines are built. Returns an instance that has drawn,
-   to be kept until the run ends: the last instance to go releases the build on the host's device. */
-static void *segcam_swarm_ready(int w, int h) {
+/* segcam passes frames through until its pipelines are built, in every mode. Swarm shows when it
+   draws, as its backdrop is transparent. Returns an instance that has drawn, to be kept until the
+   run ends: the last instance to go releases the build on the host's device. */
+static void *segcam_ready(int w, int h) {
     void *inst = instantiate(w, h);
     segcam_options(inst, 3, 0);
     Frame f = frame(w, h, w, h);
@@ -51,7 +52,7 @@ static int segcam_stream(int argc, char **argv) {
     FILE *in = fopen(argv[6], "rb"), *out = fopen(argv[7], "wb");
     if (!in || !out) { fprintf(stderr, "cannot open sequence files\n"); return 2; }
     int custom = !strcmp(argv[9], "custom"), rewind = !strcmp(argv[9], "rewind");
-    void *ready = mode == 3 ? segcam_swarm_ready(w, h) : NULL;
+    void *ready = segcam_ready(w, h);
     void *inst = instantiate(w, h);
     segcam_options(inst, mode, custom);
     if (!strcmp(argv[9], "resize")) {
@@ -95,7 +96,7 @@ static int segcam_stream(int argc, char **argv) {
     printf("  %d frames %dx%d, mode %d, padded %d, %s: %.2f ms/frame (including host readback)\n",
            n, w, h, mode, pad, argv[9], elapsed * 1000 / (n ? n : 1));
     CHECK(call(DEINSTANTIATE_GL, u(0), inst).u == 0, "delete sequence instance");
-    if (ready) CHECK(call(DEINSTANTIATE_GL, u(0), ready).u == 0, "delete warm up instance");
+    CHECK(call(DEINSTANTIATE_GL, u(0), ready).u == 0, "delete warm up instance");
     check_context();
     CHECK(glGetError() == GL_NO_ERROR, "GL error after sequence");
     free_frame(&f); free(raw); free(texels);
