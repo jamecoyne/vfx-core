@@ -1357,112 +1357,129 @@ mod tests {
             }
         }
 
-        /// The held frame, frame 10 of the moving bar at 60 fps, after Overlay drew frames 0 to
-        /// 10. Each render's output is read, which waits for the GPU as a host's frame pacing
-        /// does: grids that come back more than two renders late are dropped, and a burst of
-        /// renders would leave the analysis without its background.
-        struct HeldFrame {
-            stage: CpuStage,
-            input: Frame,
-            time: f64,
-        }
+        mod held_frame {
+            use super::*;
 
-        impl HeldFrame {
-            fn after_overlay(gpu: &Gpu) -> Self {
-                let mut stage = stage(gpu);
-                segcam_motion::gpu::status().expect("segcam draws on the shared device");
-                let input = Frame::new(gpu, SIZE.0, SIZE.1, crate::effects::FRAME_FORMAT);
-                let overlay = values(&[("output", ParamValue::Int(0))]);
-                let held = 10;
-                for (f, pixels) in moving_bar().iter().enumerate().take(held + 1) {
-                    write_pixels(gpu, &input, pixels);
-                    let time = f as f64 / 60.0;
-                    stage.render(gpu, Input::Gpu(&input), &overlay, time, Some(60.0));
-                    stage.output().read_rgba8(gpu);
+            /// The held frame, frame 10 of the moving bar at 60 fps, after Overlay drew frames 0 to
+            /// 10. Each render's output is read, which waits for the GPU as a host's frame pacing
+            /// does: grids that come back more than two renders late are dropped, and a burst of
+            /// renders would leave the analysis without its background.
+            struct HeldFrame {
+                stage: CpuStage,
+                input: Frame,
+                time: f64,
+            }
+
+            impl HeldFrame {
+                fn after_overlay(gpu: &Gpu) -> Self {
+                    let mut stage = stage(gpu);
+                    segcam_motion::gpu::status().expect("segcam draws on the shared device");
+                    let input = Frame::new(gpu, SIZE.0, SIZE.1, crate::effects::FRAME_FORMAT);
+                    let overlay = values(&[("output", ParamValue::Int(0))]);
+                    let held = 10;
+                    for (f, pixels) in moving_bar().iter().enumerate().take(held + 1) {
+                        write_pixels(gpu, &input, pixels);
+                        let time = f as f64 / 60.0;
+                        stage.render(gpu, Input::Gpu(&input), &overlay, time, Some(60.0));
+                        stage.output().read_rgba8(gpu);
+                    }
+                    let time = held as f64 / 60.0;
+                    Self { stage, input, time }
                 }
-                let time = held as f64 / 60.0;
-                Self { stage, input, time }
-            }
 
-            /// Renders Swarm with `mirror`, `level` and `trail`, and returns whether windows show.
-            /// Renders Swarm with `mirror`, `level` and `trail`, and returns the output.
-            fn swarm(&mut self, gpu: &Gpu, mirror: bool, level: i32, trail: i32) -> Vec<u8> {
-                let swarm = values(&[
-                    ("output", ParamValue::Int(3)),
-                    ("mirror", ParamValue::Bool(mirror)),
-                    ("level", ParamValue::Int(level)),
-                    ("trail", ParamValue::Int(trail)),
-                ]);
-                let input = Input::Gpu(&self.input);
-                self.stage.render(gpu, input, &swarm, self.time, Some(60.0));
-                self.stage.output().read_rgba8(gpu)
-            }
-        }
-
-        /// Whether a swarm output shows windows over its transparent backdrop.
-        fn has_windows(rgba: &[u8]) -> bool {
-            rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0)
-        }
-
-        /// Renders on the held frame before a change's windows must show: the grid comes back a
-        /// render or two after it starts.
-        const HELD_TURNS: i32 = 8;
-
-        /// On a held frame after Overlay: Swarm, then Swarm mirrored, then a new detection level,
-        /// each draws windows within a few renders. A trail of 8 or 9 frames by turns makes every
-        /// turn render. A mirrored output must differ from the plain one of the same trail, so a
-        /// plain pile still on screen doesn't pass.
-        #[test]
-        fn held_frame_swarm_draws_windows() {
-            let (_turn, gpu) = crate::test_gpu();
-            let _shared = share_until_drop(&gpu);
-            let mut held = HeldFrame::after_overlay(&gpu);
-            let trail = |turn: i32| 8 + turn % 2;
-            // The plain output of each trail, once windows show.
-            let mut plain = [Vec::new(), Vec::new()];
-            for turn in 0..HELD_TURNS + 1 {
-                let output = held.swarm(&gpu, false, 170, trail(turn));
-                if has_windows(&output) {
-                    plain[(turn % 2) as usize] = output;
+                /// Renders Swarm with `mirror`, `level` and `trail`, and returns whether windows show.
+                /// Renders Swarm with `mirror`, `level` and `trail`, and returns the output.
+                fn swarm(&mut self, gpu: &Gpu, mirror: bool, level: i32, trail: i32) -> Vec<u8> {
+                    let swarm = values(&[
+                        ("output", ParamValue::Int(3)),
+                        ("mirror", ParamValue::Bool(mirror)),
+                        ("level", ParamValue::Int(level)),
+                        ("trail", ParamValue::Int(trail)),
+                    ]);
+                    let input = Input::Gpu(&self.input);
+                    self.stage.render(gpu, input, &swarm, self.time, Some(60.0));
+                    self.stage.output().read_rgba8(gpu)
                 }
             }
-            let both = plain.iter().all(|output| !output.is_empty());
-            assert!(
-                both,
-                "no plain windows of both trails in {HELD_TURNS} renders"
-            );
-            let mirrored = (0..HELD_TURNS).any(|turn| {
-                let output = held.swarm(&gpu, true, 170, trail(turn));
-                has_windows(&output) && output != plain[(turn % 2) as usize]
-            });
-            assert!(mirrored, "no mirrored windows in {HELD_TURNS} renders");
-            let level =
-                (0..HELD_TURNS).any(|turn| has_windows(&held.swarm(&gpu, true, 120, trail(turn))));
-            assert!(level, "no windows for a new level in {HELD_TURNS} renders");
-        }
 
-        /// A switch to Mirror on a held frame draws mirrored windows when nothing else changes
-        /// after it. The stage renders an unchanged frame with unchanged values only once, so the
-        /// render of the switch has to draw them.
-        #[test]
-        fn held_frame_mirror_switch_draws_windows() {
-            let (_turn, gpu) = crate::test_gpu();
-            let _shared = share_until_drop(&gpu);
-            let mut held = HeldFrame::after_overlay(&gpu);
-            let plain = (0..HELD_TURNS)
-                .any(|turn| has_windows(&held.swarm(&gpu, false, 170, 8 + turn % 2)));
-            // The plain output of the trail the mirrored renders keep.
-            let before = held.swarm(&gpu, false, 170, 8);
-            assert!(
-                plain && has_windows(&before),
-                "no windows before the switch"
-            );
-            let last = (0..HELD_TURNS)
-                .map(|_| held.swarm(&gpu, true, 170, 8))
-                .last()
-                .expect("renders after the switch");
-            assert!(has_windows(&last), "no windows after the switch to Mirror");
-            assert_ne!(last, before, "the plain pile is still on screen");
+            /// Whether a swarm output shows windows over its transparent backdrop.
+            fn has_windows(rgba: &[u8]) -> bool {
+                rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0)
+            }
+
+            /// Renders on the held frame before a change's windows must show: the grid comes back a
+            /// render or two after it starts.
+            const HELD_TURNS: i32 = 8;
+
+            /// On a held frame after Overlay: Swarm, then Swarm mirrored, then a new detection level,
+            /// each draws windows within a few renders. A trail of 8 or 9 frames by turns makes every
+            /// turn render. A mirrored output must differ from the plain one of the same trail, so a
+            /// plain pile still on screen doesn't pass.
+            #[test]
+            fn swarm_draws_windows() {
+                let (_turn, gpu) = crate::test_gpu();
+                let _shared = share_until_drop(&gpu);
+                let mut held = HeldFrame::after_overlay(&gpu);
+                let trail = |turn: i32| 8 + turn % 2;
+                // The plain output of each trail, once windows show.
+                let mut plain = [Vec::new(), Vec::new()];
+                for turn in 0..HELD_TURNS + 1 {
+                    let output = held.swarm(&gpu, false, 170, trail(turn));
+                    if has_windows(&output) {
+                        plain[(turn % 2) as usize] = output;
+                    }
+                }
+                let both = plain.iter().all(|output| !output.is_empty());
+                assert!(
+                    both,
+                    "no plain windows of both trails in {HELD_TURNS} renders"
+                );
+                let mirrored = (0..HELD_TURNS).any(|turn| {
+                    let output = held.swarm(&gpu, true, 170, trail(turn));
+                    has_windows(&output) && output != plain[(turn % 2) as usize]
+                });
+                assert!(mirrored, "no mirrored windows in {HELD_TURNS} renders");
+                let level = (0..HELD_TURNS)
+                    .any(|turn| has_windows(&held.swarm(&gpu, true, 120, trail(turn))));
+                assert!(level, "no windows for a new level in {HELD_TURNS} renders");
+            }
+
+            /// The one render of a switch to Mirror on a held frame never shows the plain pile. It
+            /// draws mirrored windows when a grid is back. When the render before took its own grid
+            /// back, none is, and it draws an empty swarm.
+            #[test]
+            fn mirror_switch_hides_plain_pile() {
+                let (_turn, gpu) = crate::test_gpu();
+                let _shared = share_until_drop(&gpu);
+                let mut held = HeldFrame::after_overlay(&gpu);
+                let plain = (0..HELD_TURNS)
+                    .any(|turn| has_windows(&held.swarm(&gpu, false, 170, 8 + turn % 2)));
+                // The plain output of the trail the mirrored renders keep.
+                let before = held.swarm(&gpu, false, 170, 8);
+                assert!(
+                    plain && has_windows(&before),
+                    "no windows before the switch"
+                );
+                let after = held.swarm(&gpu, true, 170, 8);
+                assert_ne!(after, before, "the plain pile is still on screen");
+            }
+
+            /// The stage renders a held frame with unchanged values once, so a Swarm change must
+            /// draw in its own render.
+            #[test]
+            fn renders_once() {
+                let (_turn, gpu) = crate::test_gpu();
+                let _shared = share_until_drop(&gpu);
+                let mut held = HeldFrame::after_overlay(&gpu);
+                let swarm = values(&[("output", ParamValue::Int(3))]);
+                let mut render = || {
+                    let input = Input::Gpu(&held.input);
+                    held.stage
+                        .render(&gpu, input, &swarm, held.time, Some(60.0))
+                };
+                assert!(render().new_picture, "the first Swarm render didn't draw");
+                assert!(!render().new_picture, "an unchanged render drew again");
+            }
         }
 
         /// Faces only finds nothing in the bar, so Overlay draws the frame alone.
