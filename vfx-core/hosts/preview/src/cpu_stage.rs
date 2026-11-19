@@ -1625,6 +1625,37 @@ mod tests {
             segcam_stage(gpu, SIZE)
         }
 
+        /// While the source plays, segcam with faces renders each frame once: a render of the
+        /// same time half a frame interval later isn't a repeat.
+        #[test]
+        fn playing_faces_skip_repeats() {
+            let (_turn, gpu) = crate::test_gpu();
+            let _shared = share_until_drop(&gpu);
+            let mut stage = stage(&gpu);
+            segcam_motion::gpu::status().expect("segcam draws on the shared device");
+            let input = Frame::new(&gpu, SIZE.0, SIZE.1, crate::effects::FRAME_FORMAT);
+            let faces = values(&[
+                ("output", ParamValue::Int(3)),
+                ("detect", ParamValue::Int(2)),
+            ]);
+            let start = Instant::now();
+            let interval = Duration::from_millis(16);
+            for f in 0..24 {
+                write_pixels(&gpu, &input, &bar(f));
+                let time = f as f64 / 60.0;
+                let arrived = start + interval * f as u32;
+                stage.clock = Some(arrived);
+                let first = stage.render(&gpu, Input::Gpu(&input), &faces, time, Some(60.0));
+                assert!(first.new_picture, "frame {f} wasn't drawn");
+                stage.clock = Some(arrived + interval / 2);
+                let again = stage.render(&gpu, Input::Gpu(&input), &faces, time, Some(60.0));
+                assert!(
+                    !again.new_picture,
+                    "frame {f} was drawn twice while playing"
+                );
+            }
+        }
+
         /// A bright bar over a flat background, 5 pixels further right each frame.
         fn bar(f: usize) -> Vec<Argb<u8>> {
             let (w, h) = (SIZE.0 as usize, SIZE.1 as usize);
