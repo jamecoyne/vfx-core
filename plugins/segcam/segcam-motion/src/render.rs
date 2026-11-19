@@ -79,13 +79,27 @@ pub enum SwarmBackground {
 
 /// Which frames are analysed: those whose number divides by `every`, the frame rate over
 /// [`Self::ANALYSIS_RATE`], rounded, at most 4. A frame between analyses shows the last one.
+/// `faces_every` is 1 or 2: faces are found on every analysis, or on every second one with the
+/// analysis between reusing the faces of the one before, as segcam does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnalysisStep {
     pub every: i64,
+    pub faces_every: i64,
 }
 
+/// How many analyses a live render's face finding covers. On macOS, where faces come from Vision,
+/// a live render asks for faces on every analysed picture, and an answer that comes back late is
+/// drawn when it arrives.
+#[cfg(target_os = "macos")]
+const LIVE_FACES_EVERY: i64 = 1;
+#[cfg(not(target_os = "macos"))]
+const LIVE_FACES_EVERY: i64 = 2;
+
 impl AnalysisStep {
-    pub const EVERY_FRAME: Self = Self { every: 1 };
+    pub const EVERY_FRAME: Self = Self {
+        every: 1,
+        faces_every: 2,
+    };
     /// The analyses a second a high frame rate comes down to, as segcam 1.1 plays a file.
     pub const ANALYSIS_RATE: f64 = 60.0;
     /// The largest `every`.
@@ -98,6 +112,16 @@ impl AnalysisStep {
             .map_or(1, |r| (r / Self::ANALYSIS_RATE).round() as i64);
         Self {
             every: every.clamp(1, Self::MAX_EVERY),
+            ..Self::EVERY_FRAME
+        }
+    }
+
+    /// This step for a live render, which finds faces on every [`LIVE_FACES_EVERY`]th analysis.
+    /// A render that may be exported keeps the step it was given.
+    pub fn live(self) -> Self {
+        Self {
+            faces_every: LIVE_FACES_EVERY,
+            ..self
         }
     }
 
@@ -372,8 +396,8 @@ impl OverlayLayout {
 /// `frame_size` or, for faces and bodies, `faces_size`. They go bottom to top as segcam 1.1 stacks
 /// one analysis: faces and their parts, bodies, then motion or threshold regions,
 /// biggest first.
-/// Reused faces already have windows from their own frame, so they get tiles only if
-/// `include_reused_faces` asks for them.
+/// Reused faces already have windows from their own frame, and faces whose window waits get one
+/// from the next answer, so they get tiles only if `include_reused_faces` asks for them.
 pub fn frame_tiles(
     motion: &Segmentation,
     frame_size: Option<(i32, i32)>,
@@ -390,8 +414,10 @@ pub fn frame_tiles(
             SegmentKind::Motion | SegmentKind::ThresholdRegion
         )
     };
-    let faces = (0..blobs.len())
-        .filter(|&b| !is_region(b) && (include_reused_faces || blobs[b].reused_from.is_none()));
+    let faces = (0..blobs.len()).filter(|&b| {
+        !is_region(b)
+            && (include_reused_faces || (blobs[b].reused_from.is_none() && !blobs[b].window_waits))
+    });
     let order = faces.chain((0..blobs.len()).filter(|&b| is_region(b)));
     order
         .map(|b| {

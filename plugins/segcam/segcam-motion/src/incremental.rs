@@ -63,6 +63,7 @@ struct DetectionSettings {
     motion: MotionSettings,
     background_frames: i32,
     every: i64,
+    faces_every: i64,
     threshold: ThresholdSettings,
     faces: FaceParts,
 }
@@ -455,6 +456,11 @@ impl IncrementalRenderer {
         if out.is_empty() {
             return Ok(());
         }
+        let live = RenderSettings {
+            analysis_step: s.analysis_step.live(),
+            ..*s
+        };
+        let s = if source.live() { &live } else { s };
         // Live renders can't block on model load, so they render without faces until ready.
         // Non-live renders may be exported and must block.
         let without_faces = RenderSettings {
@@ -2029,6 +2035,7 @@ fn analysis_key(s: &RenderSettings, frame: i64, window_start: i64) -> AnalysisKe
             motion: s.motion,
             background_frames: s.background_frames,
             every: s.analysis_step.every,
+            faces_every: s.analysis_step.faces_every,
             threshold: s.threshold,
             faces: s.faces,
         },
@@ -2090,12 +2097,18 @@ fn finds_own_faces(plan: &RenderPlan<'_>) -> bool {
         && face_source_frame(plan.s, plan.number, plan.window_start) == plan.number
 }
 
-/// The frame whose faces `frame` shows in a render whose frames start at `window_start`. As in
-/// segcam, faces run on every 2nd analysis; the analysis between reuses the one before's.
+/// The frame whose faces `frame` shows in a render whose frames start at `window_start`. With
+/// faces on every 2nd analysis ([`AnalysisStep::faces_every`]), as in segcam, the analysis
+/// between reuses the one before's; with faces on every analysis, each shows its own.
 fn face_source_frame(s: &RenderSettings, frame: i64, window_start: i64) -> i64 {
-    let every = s.analysis_step.every;
-    let before = frame - every;
-    if s.faces.any() && frame.rem_euclid(2 * every) == every && before >= window_start {
+    let step = s.analysis_step;
+    debug_assert!(
+        matches!(step.faces_every, 1 | 2),
+        "faces on every analysis or every second"
+    );
+    let before = frame - step.every;
+    let between = frame.rem_euclid(step.faces_every * step.every) == step.every;
+    if s.faces.any() && between && before >= window_start {
         before
     } else {
         frame
@@ -2359,8 +2372,8 @@ mod tests {
     }
 
     /// Consecutive frames of a stream that holds only the current one look for
-    /// faces on every second analysis, the others taking their face source's
-    /// (SPEC F7).
+    /// faces on every live face analysis ([`AnalysisStep::live`]), the others taking their
+    /// face source's (SPEC F7).
     #[test]
     fn stream_holding_one_frame_reuses_faces() {
         wait_for_models();
@@ -2379,8 +2392,9 @@ mod tests {
             calls += face_detection_calls_in(&mut state, &mut source, clip.len(), n as i64);
         }
         let renders = consecutive.len() as u32;
+        let stride = AnalysisStep::EVERY_FRAME.live().faces_every as u32;
         assert!(
-            calls <= renders.div_ceil(2) + 1,
+            calls <= renders.div_ceil(stride) + 1,
             "{calls} detections in {renders} renders"
         );
     }
@@ -2434,6 +2448,59 @@ mod tests {
         state.analyser.face_detection_calls - before
     }
 
+    mod live_stride {
+        use super::*;
+
+        /// A live render on macOS sends a face request on every frame: each frame is a face
+        /// frame, and the answer to the last request doesn't hold the next back.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn vision_asks_every_frame() {
+            wait_for_models();
+            let frames = crossing();
+            let s = with_faces(ALL_PARTS);
+            let mut state = renderer();
+            let mut history = vfx_core::cpu::History::<u8>::default();
+            history.resize(W, H);
+            let before = crate::previous_frames_needed(&s) as usize;
+            let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+            for (n, frame) in frames.iter().enumerate() {
+                history.push_slot(before, before).copy_from_slice(frame);
+                let count = history.len();
+                let sent = state.analyser.live_faces.requests_sent;
+                let view = &mut ViewMut::from_pixels(&mut out, W, H);
+                state
+                    .render_frame(&s, &mut history, count, n as i64, view)
+                    .unwrap();
+                let requests = state.analyser.live_faces.requests_sent - sent;
+                assert_eq!(requests, 1, "frame {n}");
+                state.analyser.live_faces.wait_for_answer();
+            }
+        }
+
+        /// A render that may be exported finds faces on every second analysis on every
+        /// platform; the analysis between reuses the faces of the one before.
+        #[test]
+        fn export_reuses_faces_between() {
+            wait_for_models();
+            let frames = crossing();
+            let mut state = renderer();
+            for n in 0..frames.len() {
+                let calls = face_detection_calls_in(
+                    &mut state,
+                    &mut Frames(&frames[..=n]),
+                    n + 1,
+                    n as i64,
+                );
+                assert_eq!(
+                    calls > 0,
+                    n % 2 == 0,
+                    "frame {n} looked for faces {calls} times"
+                );
+            }
+        }
+    }
+
     /// While the models load a live render doesn't look for faces, and looks once they are up.
     #[test]
     fn live_render_skips_faces_until_models_load() {
@@ -2446,6 +2513,7 @@ mod tests {
         let mut history = vfx_core::cpu::History::<u8>::default();
         history.resize(W, H);
         let before = crate::previous_frames_needed(&with_faces(ALL_PARTS)) as usize;
+        let stride = AnalysisStep::EVERY_FRAME.live().faces_every as usize;
         for (n, frame) in frames.iter().enumerate() {
             state.simulate_models_loading = n < 7;
             history.push_slot(before, before).copy_from_slice(frame);
@@ -2454,7 +2522,7 @@ mod tests {
                 face_detection_calls_in(&mut state, &mut history, count, n as i64);
             assert_eq!(
                 face_detection_calls > 0,
-                n == 7 || n > 7 && n % 2 == 0,
+                n == 7 || n > 7 && n % stride == 0,
                 "frame {n}"
             );
         }
@@ -2490,6 +2558,7 @@ mod tests {
 
     /// A picture that holds still takes what detection found in it, on a frame with faces of its
     /// own and on one that reuses the frame before's, and doesn't change again until there's more.
+    /// On macOS the second answer's faces are held with their window waiting for the next answer.
     #[test]
     fn held_picture_keeps_found_faces() {
         wait_for_models();
@@ -2522,7 +2591,8 @@ mod tests {
             kind: motion::SegmentKind::Face,
             ..motion::Blob::default()
         };
-        for (at, red) in [(0, 201), (1, 202)] {
+        let second_makes_windows = !cfg!(target_os = "macos");
+        for (at, red, makes_windows) in [(0, 201, true), (1, 202, second_makes_windows)] {
             let found_in = Argb {
                 alpha: 255,
                 red,
@@ -2538,7 +2608,12 @@ mod tests {
                 .live_faces
                 .answer_with(ALL_PARTS, vec![face], found_in, (W, H), true);
             let with_faces = show(&mut state, &frames[at]);
-            assert!(with_faces.contains(&found_in), "no window at frame {at}");
+            assert_eq!(
+                with_faces.contains(&found_in),
+                makes_windows,
+                "window at frame {at}"
+            );
+            assert!(state.analyser.live_faces.holds_faces());
             assert!(!state.analyser.live_faces.answer_waiting());
             assert!(show(&mut state, &frames[at]) == with_faces);
             assert_eq!(state.analyser.live_faces.requests_sent, requests);
@@ -2778,6 +2853,55 @@ mod tests {
         );
     }
 
+    /// A picture whose frame the host renders again cuts its face windows from the answer to
+    /// that frame's own request, which replaces the answer it stopped on.
+    #[test]
+    fn stopped_picture_keeps_face_windows() {
+        wait_for_models();
+        // The worker waits behind this, so the only answers are the ones left here.
+        let models = crate::faces::lock_models();
+        let frames = crossing();
+        let s = with_faces(ALL_PARTS);
+        let before = crate::previous_frames_needed(&s) as usize;
+        let mut state = renderer();
+        let mut history = vfx_core::cpu::History::<u8>::default();
+        history.resize(W, H);
+        let mut show = |state: &mut IncrementalRenderer, frame: &[Argb<u8>]| {
+            history.push_slot(before, before).copy_from_slice(frame);
+            history.drop_repeat();
+            let (count, number) = (history.len(), history.frame_number());
+            let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+            let view = &mut ViewMut::from_pixels(&mut out, W, H);
+            state
+                .render_frame(&s, &mut history, count, number, view)
+                .unwrap();
+            out
+        };
+        let face = motion::Blob {
+            bounds: crate::NormRect {
+                x: 0.25,
+                y: 0.25,
+                w: 0.5,
+                h: 0.5,
+            },
+            kind: motion::SegmentKind::Face,
+            ..motion::Blob::default()
+        };
+        let found_in = |red| Argb {
+            alpha: 255,
+            red,
+            green: 7,
+            blue: 9,
+        };
+        show(&mut state, &frames[0]);
+        (state.analyser.live_faces).answer_with(ALL_PARTS, vec![face], found_in(201), (W, H), true);
+        show(&mut state, &frames[1]);
+        (state.analyser.live_faces).answer_with(ALL_PARTS, vec![face], found_in(202), (W, H), true);
+        let stopped = show(&mut state, &frames[1]);
+        assert!(stopped.contains(&found_in(202)));
+        drop(models);
+    }
+
     /// A picture that holds still is asked about once, however long it holds.
     #[test]
     fn held_picture_stops_asking_for_faces() {
@@ -2992,7 +3116,10 @@ mod tests {
     fn faces_read_fixed_frames_once() {
         wait_for_models();
         let s = RenderSettings {
-            analysis_step: AnalysisStep { every: 2 },
+            analysis_step: AnalysisStep {
+                every: 2,
+                ..AnalysisStep::EVERY_FRAME
+            },
             ..with_faces(ALL_PARTS)
         };
         let frames = crossing();
@@ -5047,7 +5174,10 @@ mod tests {
         let s = RenderSettings {
             mode: OutputMode::Overlay,
             background_frames: 4,
-            analysis_step: AnalysisStep { every: 2 },
+            analysis_step: AnalysisStep {
+                every: 2,
+                ..AnalysisStep::EVERY_FRAME
+            },
             ..RenderSettings::default()
         };
         let plan = |number: i64| {

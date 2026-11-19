@@ -257,7 +257,10 @@ fn cases() -> Vec<(&'static str, RenderSettings)> {
         (
             "swarm every 2nd",
             RenderSettings {
-                analysis_step: AnalysisStep { every: 2 },
+                analysis_step: AnalysisStep {
+                    every: 2,
+                    ..AnalysisStep::EVERY_FRAME
+                },
                 ..swarm
             },
         ),
