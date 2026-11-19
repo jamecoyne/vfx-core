@@ -879,7 +879,15 @@ fn render_at_depth<C: CpuDepth>(
     let mut render = |frames: &mut LayerFrames<'_, C>| {
         let out = ViewMut::<C>::new(output.buffer_mut(), width, height, stride);
         let out = FrameOut::Pixels(C::image_mut(out));
-        effect.render(frames, plan.frame_count, out, &plan.values, &plan.ctx)
+        let input = vfx_core::FrameIn::Pixels;
+        effect.render(
+            frames,
+            plan.frame_count,
+            input,
+            out,
+            &plan.values,
+            &plan.ctx,
+        )
     };
     let mut rendered = render(&mut frames);
     // If a render failed because there was no device, it waits for the slot's next device
@@ -956,6 +964,7 @@ pub fn render_legacy(
                         .render(
                             &mut one,
                             1,
+                            vfx_core::FrameIn::Pixels,
                             FrameOut::Pixels(u8::image_mut(out)),
                             &values,
                             &ctx,
@@ -969,6 +978,7 @@ pub fn render_legacy(
                         .render(
                             &mut one,
                             1,
+                            vfx_core::FrameIn::Pixels,
                             FrameOut::Pixels(u16::image_mut(out)),
                             &values,
                             &ctx,

@@ -7,6 +7,7 @@
 //! (After Effects, OpenFX, FFGL, the preview app) are vfx-core's; `src/bin` runs the render
 //! path on raw frames from the command line.
 
+mod analysed_frame;
 #[rustfmt::skip]
 mod chrome;
 pub mod effect;

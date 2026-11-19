@@ -53,6 +53,9 @@ pub enum DrawError {
         height: u32,
         limit: u32,
     },
+    /// A frame given as a texture ([`DrawFrame::Texture`]) holds 8 bits, and the canvas
+    /// doesn't.
+    FrameTextureDepth,
 }
 
 impl fmt::Display for DrawError {
@@ -68,6 +71,7 @@ impl fmt::Display for DrawError {
                 f,
                 "a browser can't read a draw back; segcam draws only into the host's texture"
             ),
+            Self::FrameTextureDepth => write!(f, "a frame texture draws only an 8-bit canvas"),
             Self::CanvasTooLarge {
                 width,
                 height,
@@ -629,6 +633,8 @@ pub struct SwarmPipelines {
     cut: TileCut,
     /// [`font::atlas`], which Overlay's labels read.
     glyphs: wgpu::TextureView,
+    /// The luma grid pass on this device, which live sources whose frames are textures use.
+    grid: std::sync::OnceLock<Arc<crate::grid_pass::GridPass>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -709,6 +715,22 @@ fn host_output(depth: u32) -> (wgpu::TextureFormat, &'static str) {
 }
 
 impl SwarmPipelines {
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// The luma grid pass on this device.
+    pub(crate) fn grid_pass(&self) -> Arc<crate::grid_pass::GridPass> {
+        let pass = self
+            .grid
+            .get_or_init(|| crate::grid_pass::GridPass::new(&self.device, &self.queue));
+        pass.clone()
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Arc<Self> {
         let source = concat!(
             include_str!("swarm_pass.wgsl"),
@@ -769,6 +791,7 @@ impl SwarmPipelines {
             outputs: Mutex::new(Vec::new()),
             cut: TileCut::new(device),
             glyphs: glyph_atlas(device, queue),
+            grid: std::sync::OnceLock::new(),
         })
     }
 
@@ -981,6 +1004,55 @@ impl Readback {
         copied
     }
 }
+
+/// The frame a draw reads for the source backdrop, live windows and the marks' backdrop.
+pub enum DrawFrame<'a, C> {
+    None,
+    /// Rows in RAM, staged into the frame texture.
+    Rows(&'a View<'a, C>),
+    /// An RGBA8 texture on this device holding the frame's ARGB bytes, of this width and
+    /// height. An 8-bit canvas only.
+    Texture(&'a wgpu::TextureView, (i32, i32)),
+}
+
+impl<C> Clone for DrawFrame<'_, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C> Copy for DrawFrame<'_, C> {}
+
+impl<'a, C> From<Option<&'a View<'a, C>>> for DrawFrame<'a, C> {
+    fn from(frame: Option<&'a View<'a, C>>) -> Self {
+        frame.map_or(Self::None, Self::Rows)
+    }
+}
+
+impl<C> DrawFrame<'_, C> {
+    fn size(&self) -> Option<(i32, i32)> {
+        match self {
+            Self::None => None,
+            Self::Rows(view) => Some((view.width, view.height)),
+            Self::Texture(_, size) => Some(*size),
+        }
+    }
+}
+
+/// Where a tile cut reads its frame: rows in RAM, uploaded crop by crop, or an RGBA8 texture
+/// holding the frame's ARGB bytes.
+enum CutSource<'a, C> {
+    Rows(&'a View<'a, C>),
+    Texture(&'a wgpu::TextureView),
+}
+
+impl<C> Clone for CutSource<'_, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C> Copy for CutSource<'_, C> {}
 
 /// The frame as a texture, for the source backdrop and live windows.
 struct FrameTexture {
@@ -1196,6 +1268,32 @@ impl SwarmPass {
         mirrored: bool,
         canvas_height: i32,
     ) -> Option<AtlasAllocation> {
+        let frame = frame.map(CutSource::Rows);
+        let faces = faces.map(CutSource::Rows);
+        self.cut(tiles, frame, faces, mirrored, canvas_height)
+    }
+
+    /// [`Self::cut_tiles`] from `frame`, an RGBA8 texture on this device holding a frame's
+    /// ARGB bytes, with no face tiles.
+    pub fn cut_tiles_from_texture(
+        &mut self,
+        tiles: &[Tile],
+        frame: &wgpu::TextureView,
+        mirrored: bool,
+        canvas_height: i32,
+    ) -> Option<AtlasAllocation> {
+        let frame = Some(CutSource::<u8>::Texture(frame));
+        self.cut(tiles, frame, None, mirrored, canvas_height)
+    }
+
+    fn cut<C: Channel>(
+        &mut self,
+        tiles: &[Tile],
+        frame: Option<CutSource<'_, C>>,
+        faces: Option<CutSource<'_, C>>,
+        mirrored: bool,
+        canvas_height: i32,
+    ) -> Option<AtlasAllocation> {
         let shared = self.shared.clone();
         let (device, queue) = (&shared.device, &shared.queue);
         let m = SwarmMetrics::new(canvas_height);
@@ -1249,8 +1347,8 @@ impl SwarmPass {
                 bytemuck::bytes_of(&[size.0, size.1, 0, 0]),
             );
             let mut encoder = device.create_command_encoder(&Default::default());
-            for (from_faces, view) in [(false, frame), (true, faces)] {
-                let Some(view) = view else { continue };
+            for (from_faces, source) in [(false, frame), (true, faces)] {
+                let Some(source) = source else { continue };
                 let cuts: Vec<(u32, CutInstance)> = tiles
                     .iter()
                     .zip(&slots)
@@ -1274,23 +1372,29 @@ impl SwarmPass {
                         .finish(),
                     ));
                 }
-                let texture = self.frame_texture::<C>((view.width as u32, view.height as u32));
-                for (_, cut) in &cuts {
-                    let [x, y, w, h] = cut.crop;
-                    let crop = crate::render::PixelRect::new(x, y, w, h);
-                    tile_cut::write_crop(queue, &texture.texture, view, crop);
-                }
-                let depth = FrameDepth::of::<C>();
+                let (frame_view, depth) = match source {
+                    CutSource::Rows(view) => {
+                        let size = (view.width as u32, view.height as u32);
+                        let texture = self.frame_texture::<C>(size);
+                        for (_, cut) in &cuts {
+                            let [x, y, w, h] = cut.crop;
+                            let crop = crate::render::PixelRect::new(x, y, w, h);
+                            tile_cut::write_crop(queue, &texture.texture, view, crop);
+                        }
+                        let texture = self.frame.as_ref().expect("made above");
+                        (&texture.view, FrameDepth::of::<C>())
+                    }
+                    CutSource::Texture(view) => (view, FrameDepth::Eight),
+                };
                 let placeholder = match depth {
                     FrameDepth::Sixteen => &self.no_frame,
                     FrameDepth::Eight | FrameDepth::Float => &self.no_frame_16,
                 };
-                let texture = self.frame.as_ref().expect("made above");
                 CutPass {
                     cut: &shared.cut,
                     layer_size: &self.cut_layer_size,
                     atlas: &atlases.tiles.texture,
-                    frame: &texture.view,
+                    frame: frame_view,
                     placeholder,
                     depth,
                 }
@@ -1460,7 +1564,7 @@ impl SwarmPass {
         let shared = self.shared.clone();
         let (format, entry) = host_output(depth);
         let output = shared.output(format, entry);
-        let draw = self.prepare_draw((w, h), layers, frame, s, shadow)?;
+        let draw = self.prepare_draw((w, h), layers, frame.into(), s, shadow)?;
         let composite = self.composite_format(depth, &draw.content);
         let size = (w as u32, h as u32);
         self.ensure_targets(size, composite);
@@ -1511,7 +1615,7 @@ impl SwarmPass {
         &mut self,
         target: &vfx_core::Frame,
         layers: Layers<'_, impl IntoIterator<Item = (&'t Tile, Slot)>>,
-        frame: Option<&View<C>>,
+        frame: DrawFrame<'_, C>,
         s: &RenderSettings,
         shadow: &ShadowKernel,
     ) -> Result<wgpu::SubmissionIndex, DrawError> {
@@ -1564,7 +1668,7 @@ impl SwarmPass {
         &mut self,
         (w, h): (i32, i32),
         layers: Layers<'_, impl IntoIterator<Item = (&'t Tile, Slot)>>,
-        frame: Option<&View<C>>,
+        frame: DrawFrame<'_, C>,
         s: &RenderSettings,
         shadow: &ShadowKernel,
     ) -> Result<Draw, DrawError> {
@@ -1579,7 +1683,14 @@ impl SwarmPass {
         }
         let depth = depth_index::<C>();
         let m = SwarmMetrics::new(h);
-        let frame = frame.filter(|f| !f.is_empty());
+        let frame = match frame {
+            DrawFrame::Rows(view) if view.is_empty() => DrawFrame::None,
+            frame => frame,
+        };
+        let has_frame = frame.size().is_some();
+        if matches!(frame, DrawFrame::Texture(..)) && depth != 0 {
+            return Err(DrawError::FrameTextureDepth);
+        }
         let mut flags = if s.straight_alpha { STRAIGHT } else { 0 };
         if s.mirror {
             flags |= MIRRORED;
@@ -1590,9 +1701,8 @@ impl SwarmPass {
                 let count = instances.len() as u32;
                 instances.extend_from_within(..);
                 instances[count as usize..].reverse();
-                let source_backdrop =
-                    s.swarm_background == SwarmBackground::Source && frame.is_some();
-                let live = s.live_windows && frame.is_some();
+                let source_backdrop = s.swarm_background == SwarmBackground::Source && has_frame;
+                let live = s.live_windows && has_frame;
                 if live {
                     flags |= LIVE_WINDOWS;
                 }
@@ -1609,9 +1719,9 @@ impl SwarmPass {
             // Without the frame, Overlay and the mattes leave the canvas transparent.
             Layers::Marks(marks) => {
                 flags |= MARKS;
-                let (backdrop, instances) = match frame {
-                    Some(_) => (marks.backdrop, &marks.instances[..]),
-                    None => (Backdrop::Clear, &[][..]),
+                let (backdrop, instances) = match has_frame {
+                    true => (marks.backdrop, &marks.instances[..]),
+                    false => (Backdrop::Clear, &[][..]),
                 };
                 if backdrop == Backdrop::Masked {
                     flags |= MASKED;
@@ -1619,7 +1729,7 @@ impl SwarmPass {
                 self.upload_mask(marks);
                 let bytes = bytemuck::cast_slice(instances).to_vec();
                 let count = instances.len() as u32;
-                let reads_frame = frame.is_some();
+                let reads_frame = has_frame;
                 let source_backdrop = backdrop != Backdrop::Clear;
                 (
                     Content::Marks(backdrop),
@@ -1633,9 +1743,15 @@ impl SwarmPass {
         let instance_buffer = self.instance_buffer(instance_bytes.len() as u64);
         let queue = &self.shared.queue;
         queue.write_buffer(&instance_buffer, 0, &instance_bytes);
-        if let Some(frame) = frame.filter(|_| reads_frame) {
-            self.stage_frame(frame)?;
-        }
+        // Only rows are staged; a frame texture is bound as it is.
+        let (staged, frame_texture) = match frame {
+            DrawFrame::Rows(view) if reads_frame => {
+                self.stage_frame(view)?;
+                (true, None)
+            }
+            DrawFrame::Texture(view, _) if reads_frame => (false, Some(view)),
+            _ => (false, None),
+        };
         let radius = f64::from(chrome::CORNER_RADIUS) * m.scale;
         let mask_size = match (&content, &self.mask) {
             (Content::Marks(Backdrop::Masked), Some(mask)) => mask.size,
@@ -1644,7 +1760,7 @@ impl SwarmPass {
         let mask_size = [mask_size.0 as i32, mask_size.1 as i32];
         let globals = Globals {
             canvas: [w, h],
-            frame_size: frame.map_or([1, 1], |f| [f.width, f.height]),
+            frame_size: frame.size().map_or([1, 1], |(w, h)| [w, h]),
             flags,
             depth,
             window_count: count,
@@ -1669,12 +1785,12 @@ impl SwarmPass {
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         let masked = matches!(content, Content::Marks(Backdrop::Masked));
         Ok(Draw {
-            bind: self.draw_bind(shadow, m.scale, depth, masked),
+            bind: self.draw_bind(shadow, m.scale, depth, masked, frame_texture),
             content,
             instances: instance_buffer,
             count,
             source_backdrop,
-            reads_frame,
+            reads_frame: staged,
             clear: match s.swarm_background {
                 SwarmBackground::Black if flags & MARKS == 0 => wgpu::Color::BLACK,
                 _ => wgpu::Color::TRANSPARENT,
@@ -1780,6 +1896,7 @@ impl SwarmPass {
         scale: f64,
         depth: u32,
         masked: bool,
+        frame_texture: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         let device = &self.shared.device;
         if !matches!(&self.corner, Some((made_for, _)) if *made_for == scale) {
@@ -1820,7 +1937,7 @@ impl SwarmPass {
             &atlases.tiles.view,
             &atlases.bars.view,
             corner,
-            float_frame.map_or(&self.no_frame, |f| &f.view),
+            frame_texture.unwrap_or(float_frame.map_or(&self.no_frame, |f| &f.view)),
             frame_16.map_or(&self.no_frame_16, |f| &f.view),
             match &self.mask {
                 Some(mask) if masked => &mask.view,
@@ -2729,7 +2846,7 @@ mod tests {
             pass.submit_into(
                 &target,
                 Layers::Windows(slots(), Occlusion::Depth),
-                Some(&frame),
+                DrawFrame::Rows(&frame),
                 &s,
                 &shadow,
             )
@@ -2747,6 +2864,70 @@ mod tests {
             assert!(
                 apart <= tolerance,
                 "{bits} bit {name} into {format:?}, composite {composite:?}: {apart} units apart"
+            );
+        }
+    }
+
+    /// A frame given as an RGBA8 texture of its ARGB bytes draws the same picture as its rows,
+    /// the source backdrop and live windows included.
+    #[test]
+    fn frame_texture_draws_like_rows() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let gpu = vfx_core::Gpu::from_parts(device.clone(), queue.clone());
+        let (w, h) = (320, 180);
+        let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
+        let pixels = frame_pixels::<u8>(w, h, 12);
+        let frame = View::from_pixels(&pixels, w, h);
+        let size = wgpu::Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w as u32 * 4),
+            rows_per_image: None,
+        };
+        queue.write_texture(
+            texture.as_image_copy(),
+            bytemuck::cast_slice(&pixels),
+            layout,
+            size,
+        );
+        let view = texture.create_view(&Default::default());
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let from_rows = vfx_core::Frame::new(&gpu, w as u32, h as u32, format);
+        let from_texture = vfx_core::Frame::new(&gpu, w as u32, h as u32, format);
+        for (name, mut s) in cases() {
+            s.swarm_background = SwarmBackground::Source;
+            s.live_windows = true;
+            let tiles = trail_tiles((w, h), 12, 3, s.mirror);
+            let windows = visible(&tiles, (w, h), s.max_tiles);
+            let mut pass = SwarmPass::new(context.swarm.clone());
+            let placed = cut_tiles(&mut pass, &tiles, (w, h)).expect("the atlas holds the tiles");
+            let slots = || windows.iter().map(|&(i, tile)| (tile, placed.slots[i]));
+            let layers = || Layers::Windows(slots(), Occlusion::Depth);
+            let rows = DrawFrame::Rows(&frame);
+            pass.submit_into(&from_rows, layers(), rows, &s, &shadow)
+                .expect("the draw is accepted");
+            let texture = DrawFrame::<u8>::Texture(&view, (w, h));
+            pass.submit_into(&from_texture, layers(), texture, &s, &shadow)
+                .expect("the draw is accepted");
+            assert!(
+                read_frame(device, queue, &from_rows) == read_frame(device, queue, &from_texture),
+                "{name}"
             );
         }
     }
@@ -2953,7 +3134,7 @@ mod tests {
                         shown.iter().zip(placed.slots.iter().copied()),
                         Occlusion::Depth,
                     ),
-                    None,
+                    DrawFrame::None,
                     &s,
                     &shadow,
                 )

@@ -9,7 +9,7 @@ use segcam_motion::{
     View, ViewMut, previous_frames_needed, render,
 };
 use vfx_core::cpu::{FrameSource, History, Image, ImageMut};
-use vfx_core::{Context, CpuEffect, FrameOut, ParamValue, ParamValues};
+use vfx_core::{Context, CpuEffect, FrameIn, FrameOut, ParamValue, ParamValues};
 
 const W: i32 = 320;
 const H: i32 = 180;
@@ -207,6 +207,7 @@ fn stream(effect: &mut SegcamMotion, history: &mut History<u8>, frames: &[Frame]
                 .render(
                     history,
                     count,
+                    FrameIn::Pixels,
                     FrameOut::Pixels(ImageMut::U8(view)),
                     &values,
                     &ctx,
@@ -269,6 +270,7 @@ fn live(
                 .render(
                     &mut history,
                     count,
+                    FrameIn::Pixels,
                     FrameOut::Pixels(ImageMut::U8(view)),
                     values,
                     &ctx,
@@ -344,6 +346,7 @@ fn live_setting_change_keeps_windows() {
             .render(
                 &mut history,
                 count,
+                FrameIn::Pixels,
                 FrameOut::Pixels(ImageMut::U8(view)),
                 &values,
                 &ctx,

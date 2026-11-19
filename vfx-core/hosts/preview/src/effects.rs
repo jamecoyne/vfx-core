@@ -225,8 +225,8 @@ struct VideoFrame {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub enum Output<'a> {
-    Cpu(&'a [Argb<u8>]),
+pub enum Output {
+    Cpu(Vec<Argb<u8>>),
     Gpu(Vec<f32>),
 }
 
@@ -347,6 +347,10 @@ pub struct Effects {
     /// A still source's pixels, since a lost device takes `loaded_source`'s with it.
     #[cfg(not(target_arch = "wasm32"))]
     still_pixels: Vec<f32>,
+    /// The time a CPU effect sees for the still, set by the first render after its write: a
+    /// write carries no time, so the clock of the render that first shows it names the frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    still_time: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
     layer_pixels: Vec<Argb<u8>>,
     /// A decoded frame as float, kept for the next.
@@ -365,8 +369,6 @@ pub struct Effects {
     stage: EffectStage,
     /// The size generated patterns render at.
     pattern_size: (u32, u32),
-    /// A CPU effect's picture has to stay readable in RAM ([`Effects::output`]).
-    keep_output_in_ram: bool,
 }
 
 /// What [`Effects::release`] keeps in RAM while there is no device.
@@ -384,7 +386,6 @@ pub struct Released {
     layer_name: Option<String>,
     frame_rate: Option<f64>,
     pattern_size: (u32, u32),
-    keep_output_in_ram: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -460,6 +461,8 @@ impl Effects {
             #[cfg(not(target_arch = "wasm32"))]
             still_pixels: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            still_time: None,
+            #[cfg(not(target_arch = "wasm32"))]
             layer_pixels: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             float_scratch: Vec::new(),
@@ -472,7 +475,6 @@ impl Effects {
             last_outcome: RenderOutcome::default(),
             stage: EffectStage::new(gpu, 0, PATTERN_SIZE),
             pattern_size: PATTERN_SIZE,
-            keep_output_in_ram: false,
         }
     }
 
@@ -496,6 +498,7 @@ impl Effects {
             loaded_source,
             video,
             still_pixels,
+            still_time: _,
             layer_pixels,
             float_scratch: _,
             layer_name,
@@ -505,7 +508,6 @@ impl Effects {
             display_pass,
             stage,
             pattern_size,
-            keep_output_in_ram,
         } = self;
         let size = frames.size;
         let (source_name, source) = loaded_source.unzip();
@@ -538,7 +540,6 @@ impl Effects {
             layer_name,
             frame_rate,
             pattern_size,
-            keep_output_in_ram,
         };
         let on_device = OnDevice {
             _frames: frames,
@@ -565,7 +566,6 @@ impl Effects {
             layer_name,
             frame_rate,
             pattern_size,
-            keep_output_in_ram,
         } = released;
         let loaded_source = source_name.map(|name| {
             let frame = Frame::new(gpu, size.0, size.1, FRAME_FORMAT);
@@ -584,6 +584,7 @@ impl Effects {
                 ..frame
             }),
             still_pixels,
+            still_time: None,
             layer_pixels,
             float_scratch: Vec::new(),
             layer_name,
@@ -600,7 +601,6 @@ impl Effects {
                 None => EffectStage::new(gpu, effect, size),
             },
             pattern_size,
-            keep_output_in_ram,
         }
     }
 
@@ -652,13 +652,6 @@ impl Effects {
         self.frames.size
     }
 
-    /// Whether later renders keep a CPU effect's picture in RAM, for [`Effects::output`], instead
-    /// of letting the effect draw it straight into the output frame.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn keep_output_in_ram(&mut self, keep: bool) {
-        self.keep_output_in_ram = keep;
-    }
-
     /// Makes the shown effect forget earlier frames, as a new source would, and leaves the source
     /// playing. A motion effect also forgets its background, so motion takes a moment to come
     /// back.
@@ -669,14 +662,6 @@ impl Effects {
             EffectRun::Gpu { .. } => {
                 self.stage = EffectStage::new(gpu, self.stage.effect, self.frames.size);
             }
-        }
-    }
-
-    /// Whether the last output was drawn on the GPU, not uploaded from RAM.
-    pub fn output_drawn_on_gpu(&self) -> bool {
-        match &self.stage.run {
-            EffectRun::Gpu { .. } => true,
-            EffectRun::Cpu(stage) => stage.output_drawn_on_gpu(),
         }
     }
 
@@ -758,6 +743,7 @@ impl Effects {
         let frame = Frame::new(gpu, size.0, size.1, FRAME_FORMAT);
         frame.write(gpu, bytemuck::cast_slice(rgba.as_raw()));
         self.still_pixels = rgba.into_raw();
+        self.still_time = None;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -815,6 +801,7 @@ impl Effects {
         if let Some((_, frame)) = &self.loaded_source {
             frame.write(gpu, bytemuck::cast_slice(pixels));
             self.still_pixels = pixels.to_vec();
+            self.still_time = None;
         }
     }
 
@@ -957,11 +944,15 @@ impl Effects {
                     Some(video) => cpu_stage::Input::Ram(&video.pixels),
                     None => cpu_stage::Input::Gpu(source),
                 };
+                // A still is one frame until the next write, whatever the clock says.
+                #[cfg(not(target_arch = "wasm32"))]
+                let time = match self.still_pixels.is_empty() {
+                    true => time,
+                    false => *self.still_time.get_or_insert(time),
+                };
                 #[cfg(target_arch = "wasm32")]
                 let input = cpu_stage::Input::Gpu(source);
-                let texture_output = !self.keep_output_in_ram;
-                self.last_outcome =
-                    stage.render(gpu, input, values, time, self.frame_rate, texture_output);
+                self.last_outcome = stage.render(gpu, input, values, time, self.frame_rate);
             }
         }
 
@@ -983,10 +974,10 @@ impl Effects {
         gpu.queue.submit(Some(encoder.finish()));
     }
 
-    /// The last render's output: a CPU effect's from RAM, which needs
-    /// [`Effects::keep_output_in_ram`] before that render, a GPU effect's read back, blocking.
+    /// The last render's output read back, blocking: a CPU effect's as 8 bit pixels, empty
+    /// before its first picture, a GPU effect's as float.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn output(&mut self, gpu: &Gpu) -> Output<'_> {
+    pub fn output(&mut self, gpu: &Gpu) -> Output {
         match &self.stage.run {
             EffectRun::Gpu { .. } => {
                 let result = &self.frames.output;
@@ -996,7 +987,7 @@ impl Effects {
                     .read_f32(gpu, result);
                 Output::Gpu(pixels)
             }
-            EffectRun::Cpu(stage) => Output::Cpu(stage.shown()),
+            EffectRun::Cpu(stage) => Output::Cpu(stage.read_output(gpu)),
         }
     }
 }
@@ -1060,7 +1051,6 @@ mod tests {
     fn flip_x_mirrors_output() {
         let (_turn, gpu) = crate::test_gpu();
         let mut effects = Effects::new(&gpu);
-        effects.keep_output_in_ram(true);
         let (controls, mut values) = shown("Flip");
         let plain = render_to_float(&mut effects, &gpu, &controls, &values, 0.0);
         values.set("flip_x", ParamValue::Float(1.0)).unwrap();
@@ -1090,7 +1080,6 @@ mod tests {
         // segcam's default, Swarm, draws nothing in a live render while its device opens.
         segcam_motion::gpu::status().expect("a device for segcam");
         let mut effects = Effects::new(&gpu);
-        effects.keep_output_in_ram(true);
         for (i, entry) in catalog::entries().iter().enumerate() {
             let mut controls = Controls::default();
             controls.effect = i;
@@ -1108,7 +1097,6 @@ mod tests {
     fn segcam_matte_separates_moving_disc() {
         let (_turn, gpu) = crate::test_gpu();
         let mut effects = Effects::new(&gpu);
-        effects.keep_output_in_ram(true);
         let (controls, mut values) = shown("segcam");
         values.set("output", ParamValue::Int(1)).unwrap();
         values.set("detect", ParamValue::Int(0)).unwrap();
@@ -1127,8 +1115,8 @@ mod tests {
     #[test]
     fn clear_history_restarts_next_frame() {
         let (_turn, gpu) = crate::test_gpu();
+        segcam_motion::gpu::status().expect("an adapter for segcam");
         let mut effects = Effects::new(&gpu);
-        effects.keep_output_in_ram(true);
         let (controls, values) = segcam_overlay();
         effects.start_stream(&gpu, "clip".into(), (64, 64), None);
         for (f, shade) in [0.25, 0.75, 0.25].into_iter().enumerate() {
@@ -1147,8 +1135,8 @@ mod tests {
     #[test]
     fn new_device_keeps_source_and_history() {
         let (_turn, lost) = crate::test_gpu();
+        segcam_motion::gpu::status().expect("an adapter for segcam");
         let mut effects = Effects::new(&lost);
-        effects.keep_output_in_ram(true);
         let (controls, values) = segcam_overlay();
         effects.start_stream(&lost, "still".into(), (64, 64), None);
         effects.write_source(&lost, &vec![0.25; 64 * 64 * 4]);
@@ -1160,6 +1148,7 @@ mod tests {
 
         let gpu = vfx_core::device::open(&vfx_core::device::DeviceRequest::from_env()).unwrap();
         let mut effects = Effects::restore(&gpu, released);
+        segcam_motion::gpu::status().expect("segcam's next device");
         assert_eq!(effects.source_name(), Some("still"));
         assert_eq!(effects.size(), (64, 64));
         // The same time, so no new frame: this draws what the history holds on the new device.
@@ -1212,39 +1201,41 @@ mod tests {
         assert_eq!(picture, same);
     }
 
-    /// A render that draws the same picture again is finished but not new, and a new one
-    /// still reaches the output.
-    #[test]
-    fn repeated_picture_is_not_new() {
-        let (_turn, gpu) = crate::test_gpu();
-        let mut effects = Effects::new(&gpu);
-        effects.keep_output_in_ram(true);
+    /// segcam Overlay on a 64 x 64 still of grey `shade`, rendered once at time 0, with the
+    /// picture it gave.
+    fn rendered_still(gpu: &Gpu, shade: f32) -> (Effects, Controls, ParamValues, Vec<f32>) {
+        let mut effects = Effects::new(gpu);
         let (controls, values) = segcam_overlay();
-        let size = (64, 64);
-        effects.start_stream(&gpu, "still".into(), size, None);
-        let render = |effects: &mut Effects, time| {
-            let frame = render_to_float(effects, &gpu, &controls, &values, time);
-            (effects.last_outcome(), frame)
-        };
+        effects.start_stream(gpu, "still".into(), (64, 64), None);
+        effects.write_source(gpu, &vec![shade; 64 * 64 * 4]);
+        let picture = render_to_float(&mut effects, gpu, &controls, &values, 0.0);
+        assert!(effects.last_outcome().finished && effects.last_outcome().new_picture);
+        (effects, controls, values, picture)
+    }
 
-        effects.write_source(&gpu, &vec![0.25; 64 * 64 * 4]);
-        let (first, picture) = render(&mut effects, 0.0);
-        assert!(first.finished && first.new_picture);
+    /// A still stays one frame for a CPU effect while the clock runs.
+    #[test]
+    fn still_holds_while_clock_runs() {
+        let (_turn, gpu) = crate::test_gpu();
+        let (mut effects, controls, values, picture) = rendered_still(&gpu, 0.25);
+        for time in [0.0, 2.0] {
+            let same = render_to_float(&mut effects, &gpu, &controls, &values, time);
+            let outcome = effects.last_outcome();
+            assert!(!outcome.finished && !outcome.new_picture, "at {time}");
+            assert_eq!(picture, same);
+        }
+    }
 
-        let (again, same) = render(&mut effects, 0.0);
-        assert!(!again.finished && !again.new_picture);
-        assert_eq!(picture, same);
-
-        // A host handing over the same input again adds no frame, and no new picture.
-        let (settled, before) = render(&mut effects, 1.0);
-        let (repeat, same) = render(&mut effects, 2.0);
-        assert!(settled.finished && repeat.finished && !repeat.new_picture);
-        assert_eq!(before, same);
-
+    /// The next write to a still is the next frame.
+    #[test]
+    fn still_write_starts_next_frame() {
+        let (_turn, gpu) = crate::test_gpu();
+        let (mut effects, controls, values, picture) = rendered_still(&gpu, 0.25);
         effects.write_source(&gpu, &vec![0.75; 64 * 64 * 4]);
-        let (changed, after) = render(&mut effects, 4.0);
-        assert!(changed.finished && changed.new_picture);
-        assert_ne!(before, after);
+        let after = render_to_float(&mut effects, &gpu, &controls, &values, 4.0);
+        let outcome = effects.last_outcome();
+        assert!(outcome.finished && outcome.new_picture);
+        assert_ne!(picture, after);
     }
 
     /// segcam's first render shows its input, so a frame in RAM comes out unchanged.
@@ -1252,7 +1243,6 @@ mod tests {
     fn video_frame_passes_unchanged() {
         let (_turn, gpu) = crate::test_gpu();
         let mut effects = Effects::new(&gpu);
-        effects.keep_output_in_ram(true);
         let (controls, values) = segcam_overlay();
         let pixels: Vec<Argb<u8>> = (0..64 * 64)
             .map(|i: usize| Argb {
@@ -1295,7 +1285,6 @@ mod tests {
     fn new_video_replaces_picture() {
         let (_turn, gpu) = crate::test_gpu();
         let mut effects = Effects::new(&gpu);
-        effects.keep_output_in_ram(true);
         let (controls, values) = segcam_overlay();
         for shade in [64, 192] {
             let grey = Argb {

@@ -8,7 +8,7 @@ mod motion_only;
 use segcam_motion::{Argb, SegcamMotion, View};
 use vfx_core::cpu::{FrameSource, Image, ImageMut, ViewMut};
 use vfx_core::wgpu;
-use vfx_core::{Context, CpuEffect, Frame, FrameOut, GpuFrame, ParamValue, Readback};
+use vfx_core::{Context, CpuEffect, Frame, FrameIn, FrameOut, GpuFrame, ParamValue, Readback};
 
 const W: i32 = 320;
 const H: i32 = 180;
@@ -71,11 +71,13 @@ fn render_clip() -> Vec<Rendered> {
                 frame: &texture,
             });
             let count = n as usize + 1;
-            let rendered = into_texture.render(&mut MovingSquare, count, out, &params, &ctx);
+            let input = FrameIn::Pixels;
+            let rendered = into_texture.render(&mut MovingSquare, count, input, out, &params, &ctx);
             rendered.expect("a render into the host's texture");
             let view = ViewMut::from_pixels(&mut pixels, W, H);
             let out = FrameOut::Pixels(ImageMut::U8(view));
-            let rendered = into_pixels.render(&mut MovingSquare, count, out, &params, &ctx);
+            let input = FrameIn::Pixels;
+            let rendered = into_pixels.render(&mut MovingSquare, count, input, out, &params, &ctx);
             rendered.expect("a render into pixels");
             Rendered {
                 drew_into_texture: into_texture.drew_into_texture(),

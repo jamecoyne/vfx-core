@@ -11,7 +11,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 
 use vfx_core::cpu::FrameSource;
-use vfx_core::{Context, CpuEffect, FrameOut, ParamValues, Processor, RenderError, Report};
+use vfx_core::{
+    Context, CpuEffect, FrameIn, FrameOut, ParamValues, Processor, RenderError, Report,
+};
 
 /// A CPU effect as a host instance holds it.
 pub struct CpuInstance {
@@ -85,12 +87,13 @@ impl CpuInstance {
         &self,
         frames: &mut dyn FrameSource,
         count: usize,
+        input: FrameIn<'_>,
         out: FrameOut<'_>,
         values: &ParamValues,
         ctx: &Context,
     ) -> Result<(), CpuRenderError> {
         let rendered = catch_unwind(AssertUnwindSafe(|| {
-            self.with(|e| e.render(frames, count, out, values, ctx))
+            self.with(|e| e.render(frames, count, input, out, values, ctx))
         }));
         match rendered {
             Ok(rendered) => Ok(rendered?),
@@ -174,6 +177,7 @@ mod tests {
             &mut self,
             _frames: &mut dyn FrameSource,
             _count: usize,
+            _input: FrameIn<'_>,
             out: FrameOut<'_>,
             _values: &ParamValues,
             _ctx: &Context,
@@ -207,6 +211,7 @@ mod tests {
         let rendered = instance.render(
             &mut NoFrames,
             1,
+            FrameIn::Pixels,
             out,
             &ParamValues::new(&[]),
             &Context::at(0.0),
@@ -272,6 +277,7 @@ mod tests {
             &mut self,
             _frames: &mut dyn FrameSource,
             _count: usize,
+            _input: FrameIn<'_>,
             out: FrameOut<'_>,
             _values: &ParamValues,
             _ctx: &Context,

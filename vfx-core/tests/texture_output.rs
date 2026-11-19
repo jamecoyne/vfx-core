@@ -4,7 +4,7 @@
 
 use vfx_core::cpu::{Argb, FrameSource, Image, ImageMut};
 use vfx_core::{
-    Context, CpuEffect, Frame, FrameOut, Gpu, GpuFrame, ParamSpec, ParamValues, Readback,
+    Context, CpuEffect, Frame, FrameIn, FrameOut, Gpu, GpuFrame, ParamSpec, ParamValues, Readback,
     RenderError,
 };
 
@@ -40,6 +40,7 @@ impl CpuEffect for Fill {
         &mut self,
         _frames: &mut dyn FrameSource,
         _count: usize,
+        _input: FrameIn<'_>,
         out: FrameOut<'_>,
         _params: &ParamValues,
         _ctx: &Context,
@@ -67,7 +68,8 @@ fn fill_texture(gpu: &Gpu, format: wgpu::TextureFormat) -> Frame {
     let frame = Frame::new(gpu, 2, 2, format);
     let out = FrameOut::Texture(GpuFrame { gpu, frame: &frame });
     let params = ParamValues::new(&[]);
-    let rendered = Fill.render(&mut NoFrames, 1, out, &params, &Context::at(0.0));
+    let input = FrameIn::Pixels;
+    let rendered = Fill.render(&mut NoFrames, 1, input, out, &params, &Context::at(0.0));
     rendered.expect("a render on a live device");
     frame
 }

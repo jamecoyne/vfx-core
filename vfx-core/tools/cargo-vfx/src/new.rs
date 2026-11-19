@@ -146,7 +146,7 @@ vfx-build = {{ path = "../../vfx-core/wrappers/build" }}
 //! amount, on the CPU, at whatever depth the host works in.
 
 use vfx_core::cpu::{{Argb, Depth, FrameSource, ImageMut, ViewMut}};
-use vfx_core::{{Context, CpuEffect, FrameOut, ParamSpec, ParamValues, RenderError}};
+use vfx_core::{{Context, CpuEffect, FrameIn, FrameOut, ParamSpec, ParamValues, RenderError}};
 
 vfx_plugin::export!(cpu: {file});
 
@@ -164,6 +164,7 @@ impl CpuEffect for {file} {{
         &mut self,
         frames: &mut dyn FrameSource,
         count: usize,
+        _input: FrameIn<'_>,
         out: FrameOut<'_>,
         params: &ParamValues,
         _ctx: &Context,
