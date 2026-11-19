@@ -82,12 +82,12 @@ Machines:
 
 | Machine | Host | Preset | Depth | Path | First 40 median | Past 40 median | p95 | fps or renders/s | Matches |
 |---|---|---|---|---|---|---|---|---|---|
-| i7-12700K | CLI | show | 8 bit | GPU (NVIDIA GeForce RTX 4070), 598 of 600 frames, CPU 2 frames | 15.5 ms | 15.6 ms | 18.3 ms | 64.0 fps | no reference |
-| same | CLI | show | float | GPU (NVIDIA GeForce RTX 4070), 598 of 600 frames, CPU 2 frames | 22.1 ms | 23.6 ms | 31.6 ms | 42.4 fps | no reference |
+| i7-12700K | CLI | show | 8 bit | GPU (NVIDIA GeForce RTX 4070), 598 of 600 frames. The other 2 drew on a CPU path that is gone: to measure again | 15.5 ms | 15.6 ms | 18.3 ms | 64.0 fps | no reference |
+| same | CLI | show | float | GPU (NVIDIA GeForce RTX 4070), 598 of 600 frames. The other 2 drew on a CPU path that is gone: to measure again | 22.1 ms | 23.6 ms | 31.6 ms | 42.4 fps | no reference |
 | same | CLI | show faces | 8 bit | GPU (NVIDIA GeForce RTX 4070), 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 20.9 ms | 21.8 ms | 36.9 ms | 45.9 fps | no reference |
 | same | CLI | show faces | float | GPU (NVIDIA GeForce RTX 4070), 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 30.1 ms | 34.4 ms | 58.3 ms | 29.1 fps | no reference |
-| same | CLI | show | 8 bit | GPU (Intel UHD Graphics 770), 598 of 600 frames, CPU 2 frames | 17.6 ms | 19.1 ms | 21.4 ms | 52.3 fps | no reference |
-| same | CLI | show | float | GPU (Intel UHD Graphics 770), 598 of 600 frames, CPU 2 frames | 24.9 ms | 27.9 ms | 35.5 ms | 35.9 fps | no reference |
+| same | CLI | show | 8 bit | GPU (Intel UHD Graphics 770), 598 of 600 frames. The other 2 drew on a CPU path that is gone: to measure again | 17.6 ms | 19.1 ms | 21.4 ms | 52.3 fps | no reference |
+| same | CLI | show | float | GPU (Intel UHD Graphics 770), 598 of 600 frames. The other 2 drew on a CPU path that is gone: to measure again | 24.9 ms | 27.9 ms | 35.5 ms | 35.9 fps | no reference |
 | same | CLI | show faces | 8 bit | GPU (Intel UHD Graphics 770), 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 23.9 ms | 24.7 ms | 42.9 ms | 40.5 fps | no reference |
 | same | CLI | show faces | float | GPU (Intel UHD Graphics 770), 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 36.0 ms | 38.2 ms | 69.2 ms | 26.2 fps | no reference |
 | Apple M4 | CLI | show | 8 bit | GPU (Apple M4), 600 of 600 frames | 8.2 ms | 8.6 ms | 11.9 ms | 116.2 fps | no reference |

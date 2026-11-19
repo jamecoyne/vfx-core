@@ -158,6 +158,8 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `ReadbackRing` reads small GPU results back through three mapped buffers. `newest_finished` is for live callers and never blocks. `wait` is for exports, native only. A result is at most two submissions old, and never older than one already returned. `ReadbackError`, `readback::Finished` | vfx-core |
 | `ReadbackRing<T, P>`: `submit_with` gives one submission a payload `P`, any value the caller picks. It comes back with the result, in the `payload` field of `readback::Finished` (and of segcam's `FinishedGrid`). A result that is never returned hands its payload to `take_expired`, and `forget_submitted` does that for every pending submission. `oldest_returnable` is gone | vfx-core |
 | `ReadbackRing::pending`: whether a submitted result may still be returned | vfx-core |
+| Native only: `ReadbackRing::wait_for` waits up to a timeout for the result of one submission, named by the index `submit` returned. Older results are freed | vfx-core |
+| `CpuEffect::prepare`: gets ready what the first render would otherwise wait for, such as a device. A host calls it off the render path, on an instance that doesn't render. Default does nothing | vfx-core |
 | `FrameSource`: `with_frame`; `History` | vfx-core |
 | `FrameSource::held`; `History::push_slot(before, held)` | vfx-core |
 | `FrameSource::live` (true for `History`) | vfx-core |
@@ -170,6 +172,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | Native only: `Device`, `NoDevice`, and `device::open`, which opens a device for a `DeviceRequest` and blocks. A request names backends in order (`Backend`) and an adapter (`AdapterChoice`: high performance, low power, LUID or name). `with_env` applies `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` | vfx-core |
 | Native only: `device::adapters`, the adapters in the order `open` tries them, for a host with its own instance. `device::d3d12_instance` keeps the D3D12 adapters for the life of the process, so opening a device never releases one. `device::luid`, `adapter_name_from_env` | vfx-core |
 | Native only: `device::DeviceBuild`, what an effect builds once per device (its pipelines and shaders), on a thread of its own. `try_wait` never blocks and returns `NoDevice::Opening` while it builds. `wait` is for exports. `NoDevice::Unusable` holds a failed build's error | vfx-core |
+| Native only: `DeviceBuild::built`, the value built on the slot's device if the build is done. It starts no open and no build | vfx-core |
 | Native only: `device::software_draw_lock`, one lock per process for drawing on a software adapter. Hold the guard from the submit until the GPU finishes. After the timeout it returns `LockTimeout`. A hardware adapter gets `Ok(None)` | vfx-core |
 | Native only: `device::BuildUser`, one instance's handle on a `DeviceBuild`. `DeviceBuild::user` makes one; when the last one drops, a value built on a host's device is released. `DeviceBuild::user_with` also stores the instance's state, reached with `BuildUser::lock`, and releases it when the slot loses the device, without waiting for a render | vfx-core |
 | `d3d12_device_lock`: hold it while making or dropping a D3D12 device. segcam-face re-exports it and takes it around each DirectML session, so don't hold it around a call into segcam-face | vfx-core |
@@ -188,6 +191,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `CpuInstance::frames_held` | vfx-host |
 | `CpuInstance::values_known` | vfx-host |
 | `CpuInstance::report` | vfx-host |
+| `pin_module`: keeps the plugin binary loaded for the life of the process, so a thread an effect started never returns into unloaded code. Repeat calls do nothing | vfx-host |
 | `plugin::register`, `plugin`, `gpu` | vfx-host |
 | `controls::layout` | vfx-host |
 | `by_rows` (a frame in row bands over a work queue) | vfx-host |
@@ -437,7 +441,11 @@ conversions. Each host also has a harness that runs the effects:
 - A CPU effect that draws on the GPU can leave its output there. On Windows, the FFGL target shares
   the device of its Vulkan images (`Gpu::share`) before the effect's first render. It hands each
   render a texture on that device as its output (`FrameOut::Texture`), which is shown with no trip
-  through RAM. An effect that draws in RAM uploads into it. FFGL passes `FrameIn::Pixels`. The
+  through RAM. An effect that draws in RAM uploads into it. On Windows FFGL passes `FrameIn::Pixels`. On macOS
+  it passes `FrameIn::Texture`, the frame on an IOSurface, to an effect whose `frames_held` is 0,
+  once the IOSurface frames are ready. Before that, and to any other effect, it passes
+  `FrameIn::Pixels`. For a texture frame it reads a sample of rows on every frame to detect a
+  repeated frame, and the whole frame only when the effect asks for pixels. The
   preview also hands over the input as a texture (`FrameIn::Texture`). It reads the frame back
   only when the effect asks the source for pixels.
 - The OpenFX and FFGL bindings are bindgen's output, committed so a build needs neither

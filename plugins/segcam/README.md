@@ -114,7 +114,8 @@ cargo vfx preview -p segcam-motion -- clip.mp4
 
 Integrated graphics from 2020 or later (Intel UHD 770 or Iris Xe, AMD Radeon 680M, any Apple M1 or
 newer) with a 6 core CPU. A discrete GPU from 2019 or later (AMD RX 5700 XT, NVIDIA RTX 2060) or an
-Apple M1 Pro and up runs it comfortably. segcam draws on the GPU when there is one.
+Apple M1 Pro and up runs it comfortably. segcam always draws on the GPU. A machine
+without one draws in software, which is much slower.
 
 ## Known limits
 
