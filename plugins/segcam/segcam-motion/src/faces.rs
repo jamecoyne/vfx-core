@@ -479,6 +479,10 @@ mod live {
     /// detections on a GPU that also draws the renders leave the renders waiting behind them.
     const DETECTION_PACE: u32 = 2;
 
+    /// The least time after a request whose read failed before the next one goes, so reads that
+    /// fail at once, as on a lost device, don't ask on every render.
+    const FAILED_READ_PACE: Duration = Duration::from_millis(100);
+
     /// [`DETECTION_PACE`] for bodies: on an integrated GPU body detection costs more than faces.
     /// The detections between keep the last bodies, which move less than faces.
     const BODY_PACE: u32 = 4;
@@ -520,8 +524,8 @@ mod live {
     /// The faces found in one frame, and that frame.
     struct Detection {
         blobs: Vec<Blob>,
-        /// The parts the render asked for, also when [`BODY_PACE`] left bodies out of this one.
-        parts: FaceParts,
+        /// The [`LiveFaces::generation`] its request was sent under.
+        generation: u64,
         /// Whether this detection looked for bodies, or keeps the ones held.
         looked_for_bodies: bool,
         /// When the detection started on the worker, how long it took and how long its bodies
@@ -549,16 +553,26 @@ mod live {
 
     #[derive(Default)]
     pub struct LiveFaces {
-        /// Where the worker leaves the answer to this instance's request. A request whose answer
-        /// nobody can read any more, after [`LiveFaces::forget`], is skipped.
+        /// Where the worker leaves the answer to this instance's request. [`LiveFaces::forget`]
+        /// gives the instance a new one, so a request it forgot, or one of an instance that was
+        /// dropped, is the last to hold the old one: the worker skips it if it hasn't started,
+        /// and its answer and frame go with the job.
         answer: Arc<Mutex<Option<Detection>>>,
+        /// Counts the parts changes. A request carries the generation it was sent under, and
+        /// [`LiveFaces::exchange`] takes only an answer of the current one, whatever order the
+        /// renders and the worker run in.
+        generation: u64,
         /// Whether a request of this instance is queued or running, forgotten or not, which keeps
         /// it to one queued whatever the renders do.
         requested: Arc<AtomicBool>,
+        /// When a request whose read failed lets the next one go, until the next
+        /// [`LiveFaces::exchange`] takes it. Its frame counts as unasked, since the failed read
+        /// returned nothing to take.
+        failed_read: Arc<Mutex<Option<Instant>>>,
         /// A frame no longer held or asked about, whose allocation the next copy reuses.
         spare_frame: Option<Arc<dyn Any + Send + Sync>>,
         /// An analysed frame's copy no longer held, for the renderer to put back in its pool.
-        released_copy: Option<Arc<FrameCopy>>,
+        released_copies: Vec<Arc<FrameCopy>>,
         held: Option<HeldFaces>,
         /// The parts last asked for.
         parts: FaceParts,
@@ -589,17 +603,23 @@ mod live {
             if self.parts != parts {
                 // Faces found for other parts stop showing.
                 self.parts = parts;
+                self.generation += 1;
                 self.held = None;
                 self.asked_about = None;
                 self.next_bodies = None;
             }
             let finished = self.answer.lock().ok().and_then(|mut a| a.take());
-            if let Some(mut found) = finished.filter(|found| found.parts == parts) {
+            // An older generation's answer is dropped with its frame, which may be on a device
+            // lost since.
+            if let Some(mut found) = finished.filter(|found| found.generation == self.generation) {
                 self.next_request = Some(found.started + found.took * DETECTION_PACE);
                 if let Some(body_time) = found.body_time {
                     self.next_bodies = Some(found.started + body_time * BODY_PACE);
                 }
                 if let Some(replaced) = self.held.take() {
+                    // A detection that left bodies out carries the held bodies over. Their
+                    // windows are cut from this answer's frame at the boxes they were found
+                    // with, so a box can trail a moving body until bodies are looked for again.
                     if !found.looked_for_bodies {
                         let bodies = replaced
                             .blobs
@@ -607,10 +627,7 @@ mod live {
                             .filter(|b| b.kind == SegmentKind::Body);
                         found.blobs.extend(bodies);
                     }
-                    match replaced.found_in {
-                        DetectionFrame::Pixels { pixels, .. } => self.spare_frame = Some(pixels),
-                        DetectionFrame::Texture(copy) => self.released_copy = Some(copy),
-                    }
+                    self.release(replaced.found_in);
                 }
                 self.held = Some(HeldFaces {
                     frame,
@@ -620,16 +637,21 @@ mod live {
                     windows_on: frame,
                 });
             }
+            if let Some(retry_at) = self.failed_read.lock().ok().and_then(|mut at| at.take()) {
+                self.asked_about = None;
+                self.next_request = Some(retry_at);
+            }
             if self.unasked(frame) && self.may_request() {
                 self.asked_about = Some(frame);
                 self.request(image, parts, cells);
             }
         }
 
-        /// Whether no request was sent for `frame`'s picture: one out for an earlier frame, or
-        /// the pace, held it back.
+        /// Whether no request was sent for `frame`'s picture, or the one sent failed to read: one
+        /// out for an earlier frame, or the pace, held it back.
         pub fn unasked(&self, frame: i64) -> bool {
-            self.asked_about != Some(frame)
+            let failed = self.failed_read.lock().is_ok_and(|at| at.is_some());
+            failed || self.asked_about != Some(frame)
         }
 
         /// Whether a request may go out now: none is out and the pace has passed.
@@ -638,9 +660,19 @@ mod live {
             !paced && !self.requested.load(Ordering::Acquire)
         }
 
-        /// The analysed frame's copy whose faces were last replaced, to go back in the pool.
-        pub(crate) fn take_released_copy(&mut self) -> Option<Arc<FrameCopy>> {
-            self.released_copy.take()
+        /// Lets go of `frame`, which no held face is cut from any more: pixels for the next
+        /// copy to reuse, an analysed frame's copy for the renderer's pool.
+        fn release(&mut self, frame: DetectionFrame) {
+            match frame {
+                DetectionFrame::Pixels { pixels, .. } => self.spare_frame = Some(pixels),
+                DetectionFrame::Texture(copy) => self.released_copies.push(copy),
+            }
+        }
+
+        /// Takes the analysed frames' copies that held faces were cut from, to go back in the
+        /// pool.
+        pub(crate) fn take_released_copies(&mut self) -> impl Iterator<Item = Arc<FrameCopy>> + '_ {
+            self.released_copies.drain(..)
         }
 
         /// Whether a finished detection waits for the next [`LiveFaces::exchange`].
@@ -661,14 +693,13 @@ mod live {
             })
         }
 
-        /// The frame the held faces were found in, if that was pixels at depth `C`.
+        /// The frame the held faces and bodies were found in, if that was pixels at depth `C`.
         pub fn found_in<C: Channel>(&self) -> Option<View<'_, C>> {
-            let held = self.held.as_ref()?;
             let DetectionFrame::Pixels {
                 pixels,
                 width,
                 height,
-            } = &held.found_in
+            } = &self.held.as_ref()?.found_in
             else {
                 return None;
             };
@@ -676,8 +707,8 @@ mod live {
             Some(View::from_pixels(pixels, *width, *height))
         }
 
-        /// The analysed frame's copy the held faces were found in, if they were found on the
-        /// GPU.
+        /// The analysed frame's copy the held faces and bodies were found in, if they were
+        /// found on the GPU.
         pub(crate) fn found_in_copy(&self) -> Option<&wgpu::TextureView> {
             match &self.held.as_ref()?.found_in {
                 DetectionFrame::Texture(copy) => Some(&copy.view),
@@ -685,8 +716,8 @@ mod live {
             }
         }
 
-        /// The size of the frame the held faces were found in, if that was a copy on the GPU
-        /// or pixels at depth `C`.
+        /// The size of the frame the held faces and bodies were found in, if that was a copy
+        /// on the GPU or pixels at depth `C`.
         pub(crate) fn found_in_size<C: Channel>(&self) -> Option<(i32, i32)> {
             let found_in = &self.held.as_ref()?.found_in;
             match found_in {
@@ -776,15 +807,24 @@ mod live {
                 };
             let answer = Arc::clone(&self.answer);
             let requested = Arc::clone(&self.requested);
+            let failed_read = Arc::clone(&self.failed_read);
+            let generation = self.generation;
             let job = move || {
                 if Arc::strong_count(&answer) > 1 {
                     let started = Instant::now();
-                    if let Some((found, found_in)) = find()
+                    let found = find();
+                    if found.is_none()
+                        && let Ok(mut retry_at) = failed_read.lock()
+                    {
+                        let wait = (started.elapsed() * DETECTION_PACE).max(FAILED_READ_PACE);
+                        *retry_at = Some(started + wait);
+                    }
+                    if let Some((found, found_in)) = found
                         && let Ok(mut answer) = answer.lock()
                     {
                         *answer = Some(Detection {
                             blobs: found.blobs,
-                            parts,
+                            generation,
                             looked_for_bodies,
                             started,
                             took: started.elapsed(),
@@ -816,9 +856,11 @@ mod live {
                 *answer = None;
             }
             self.held = None;
-            self.released_copy = None;
+            self.released_copies.clear();
             self.asked_about = None;
             self.next_bodies = None;
+            // A read still running marks the old one.
+            self.failed_read = Arc::default();
         }
 
         pub fn holds_faces(&self) -> bool {
@@ -848,7 +890,9 @@ mod live {
             };
         }
 
-        /// Leaves an answer as the worker would, with its frame all `found_in`.
+        /// Leaves an answer as the worker would, with its frame all `found_in`, by a detection
+        /// that looked for bodies or not. This and the other test answers count as asked for
+        /// `parts` in the current generation.
         #[cfg(test)]
         pub fn answer_with(
             &mut self,
@@ -856,12 +900,14 @@ mod live {
             blobs: Vec<Blob>,
             found_in: Argb<u8>,
             (width, height): (i32, i32),
+            looked_for_bodies: bool,
         ) {
             let pixels = Arc::new(vec![found_in; (width * height) as usize]);
+            self.parts = parts;
             *self.answer.lock().unwrap() = Some(Detection {
                 blobs,
-                parts,
-                looked_for_bodies: true,
+                generation: self.generation,
+                looked_for_bodies,
                 started: Instant::now(),
                 took: Duration::ZERO,
                 body_time: None,
@@ -882,9 +928,10 @@ mod live {
             took: Duration,
             looked_for_bodies: bool,
         ) {
+            self.parts = parts;
             *self.answer.lock().unwrap() = Some(Detection {
                 blobs,
-                parts,
+                generation: self.generation,
                 looked_for_bodies,
                 started: Instant::now(),
                 took,
@@ -893,18 +940,21 @@ mod live {
             });
         }
 
-        /// Leaves an answer found in `copy`, an analysed frame's copy, as the worker would.
+        /// Leaves an answer found in `copy`, an analysed frame's copy, as the worker would, by
+        /// a detection that looked for bodies or not.
         #[cfg(test)]
         pub(crate) fn answer_in_copy(
             &mut self,
             parts: FaceParts,
             blobs: Vec<Blob>,
             copy: Arc<FrameCopy>,
+            looked_for_bodies: bool,
         ) {
+            self.parts = parts;
             *self.answer.lock().unwrap() = Some(Detection {
                 blobs,
-                parts,
-                looked_for_bodies: true,
+                generation: self.generation,
+                looked_for_bodies,
                 started: Instant::now(),
                 took: Duration::ZERO,
                 body_time: None,
@@ -1214,10 +1264,10 @@ impl LiveFaces {
         None
     }
 
-    pub(crate) fn take_released_copy(
+    pub(crate) fn take_released_copies(
         &mut self,
-    ) -> Option<std::sync::Arc<crate::analysed_frame::FrameCopy>> {
-        None
+    ) -> impl Iterator<Item = std::sync::Arc<crate::analysed_frame::FrameCopy>> {
+        std::iter::empty()
     }
 
     pub fn windows_leave_before(&self, _next: i64, _trail_len: i64) -> bool {
@@ -1371,6 +1421,304 @@ mod tests {
         assert_eq!(live.faces_on(2).count(), 1, "the held face went");
     }
 
+    /// Two detections in a row that leave bodies out carry the bodies over to their own copy,
+    /// and hand back each copy they replace.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn body_skips_release_copies() {
+        use std::sync::Arc;
+
+        use crate::face_inputs::tests::{frame_copy, noise};
+
+        let _gpu_lock = crate::gpu::gpu_test_lock();
+        let context = crate::gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let size = (4, 4);
+        let copy = || Arc::new(frame_copy(device, queue, &noise(size), size));
+        let parts = FaceParts {
+            face: true,
+            body: true,
+            ..FaceParts::default()
+        };
+        let blob = |kind| Blob {
+            kind,
+            ..Blob::default()
+        };
+        let pixels = vec![crate::pixel::Argb::<u8>::default(); 16];
+        let view = View::from_pixels(&pixels, 4, 4);
+        // A request these renders send waits until the end, so only these answers arrive.
+        let _stuck = hold_worker();
+        let mut live = LiveFaces::default();
+        let (bodies, first_skip, second_skip) = (copy(), copy(), copy());
+        let answers = [
+            (SegmentKind::Body, Arc::clone(&bodies), true),
+            (SegmentKind::Face, Arc::clone(&first_skip), false),
+            (SegmentKind::Face, Arc::clone(&second_skip), false),
+        ];
+        for (frame, (kind, found_in, looked_for_bodies)) in (1..).zip(answers) {
+            live.answer_in_copy(parts, vec![blob(kind)], found_in, looked_for_bodies);
+            live.exchange(AnalysedImage::Pixels(&view), parts, 1, frame, 0);
+        }
+        let released: Vec<_> = live.take_released_copies().collect();
+        for (copy, name) in [(&bodies, "the bodies'"), (&first_skip, "the first skip's")] {
+            let back = released.iter().any(|c| Arc::ptr_eq(c, copy));
+            assert!(back, "{name} copy didn't come back");
+        }
+        let kinds: Vec<_> = live.faces_on(3).map(|b| b.kind).collect();
+        assert_eq!(kinds, [SegmentKind::Face, SegmentKind::Body]);
+        let held = live.found_in_copy();
+        assert!(held.is_some_and(|view| *view == second_skip.view));
+    }
+
+    /// A detection that left bodies out cuts the held body's window from its own frame, at
+    /// the box the body was found with.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn body_skip_cuts_from_answer_frame() {
+        use crate::motion::{NormRect, Segmentation};
+
+        let _gpu_lock = crate::gpu::gpu_test_lock();
+        let context = crate::gpu::test_context();
+        let (w, h) = (32, 32);
+        let parts = FaceParts {
+            face: true,
+            body: true,
+            ..FaceParts::default()
+        };
+        let red = |red| Argb::<u8> {
+            alpha: 255,
+            red,
+            green: 0,
+            blue: 0,
+        };
+        let filled = |r| vec![red(r); (w * h) as usize];
+        let blob = |kind, x| Blob {
+            bounds: NormRect {
+                x,
+                y: 0.25,
+                w: 0.25,
+                h: 0.5,
+            },
+            kind,
+            ..Blob::default()
+        };
+        let _stuck = hold_worker();
+        let mut live = LiveFaces::default();
+        live.hold(parts, vec![blob(SegmentKind::Body, 0.5)], 0, 0);
+        live.hold_pixels(filled(120), w, h);
+        let skip = vec![blob(SegmentKind::Face, 0.1)];
+        live.answer_with(parts, skip, red(200), (w, h), false);
+        let current = filled(50);
+        let view = View::from_pixels(&current, w, h);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 1, 0);
+        let motion = Segmentation {
+            blobs: live.faces_on(1).collect(),
+            ..Segmentation::default()
+        };
+        let faces_size = live.found_in_size::<u8>();
+        let tiles =
+            crate::render::frame_tiles(&motion, Some((w, h)), faces_size, 1, (w, h), false, false);
+        let mut pass = crate::swarm_pass::SwarmPass::new(context.swarm.clone());
+        let faces = live.found_in::<u8>();
+        let placed = pass
+            .cut_tiles(&tiles, Some(&view), faces.as_ref(), false, h)
+            .expect("the atlas has room");
+        let reds = Vec::from_iter(placed.slots.iter().map(|slot| {
+            let at = slot.tile_at().expect("a tile with pixels");
+            pass.read_tile_texels(at, (1, 1))[0][1]
+        }));
+        assert_eq!(reds, [200, 200], "the face, then the body");
+    }
+
+    /// What a forget does to a request that is out.
+    #[cfg(not(target_os = "macos"))]
+    mod forget {
+        use super::*;
+
+        /// A read that fails after a forget doesn't pace the requests that follow it.
+        #[test]
+        fn drops_failed_read() {
+            use std::sync::{Arc, Mutex};
+
+            use crate::face_inputs::tests::{frame_copy, noise};
+            use crate::face_inputs::{FaceInputPass, FaceInputReadback};
+
+            let _gpu_lock = crate::gpu::gpu_test_lock();
+            let context = crate::gpu::test_context();
+            let (device, queue) = (context.swarm.device(), context.swarm.queue());
+            let size = (64, 36);
+            let copy = Arc::new(frame_copy(device, queue, &noise(size), size));
+            let mut readback = FaceInputReadback::new(FaceInputPass::new(device, queue));
+            readback.times_out = true;
+            let inputs = Arc::new(Mutex::new(readback));
+            let parts = FaceParts {
+                face: true,
+                ..FaceParts::default()
+            };
+            let image = AnalysedImage::<u8>::Texture {
+                copy: &copy,
+                face_inputs: Some(&inputs),
+            };
+            let mut live = LiveFaces::default();
+            // The job waits for the readback inside its read, past the check that its answer is
+            // still wanted.
+            let reading = lock_readback(&inputs);
+            live.exchange(image, parts, 1, 0, 0);
+            std::thread::sleep(Duration::from_millis(500));
+            live.forget();
+            drop(reading);
+            // The worker starts this job once the forgotten one has ended.
+            drop(hold_worker());
+            live.exchange(image, parts, 1, 1, 0);
+            assert_eq!(
+                live.requests_sent, 2,
+                "the forgotten read paced the next request"
+            );
+        }
+
+        /// A request forgotten while its job runs leaves the instance without its answer, and once
+        /// the job ends nothing holds the frame copy it was asked about.
+        #[test]
+        fn cuts_off_running_request() {
+            use std::sync::{Arc, Mutex};
+
+            use crate::face_inputs::tests::{frame_copy, noise};
+            use crate::face_inputs::{FaceInputPass, FaceInputReadback};
+
+            let _gpu_lock = crate::gpu::gpu_test_lock();
+            // The job reads its inputs, then waits here for the models.
+            let models = lock_models();
+            let context = crate::gpu::test_context();
+            let (device, queue) = (context.swarm.device(), context.swarm.queue());
+            let size = (64, 36);
+            let copy = Arc::new(frame_copy(device, queue, &noise(size), size));
+            let copy_alive = Arc::downgrade(&copy);
+            let readback = FaceInputReadback::new(FaceInputPass::new(device, queue));
+            let inputs = Arc::new(Mutex::new(readback));
+            let parts = FaceParts {
+                face: true,
+                ..FaceParts::default()
+            };
+            let mut live = LiveFaces::default();
+            let image = AnalysedImage::<u8>::Texture {
+                copy: &copy,
+                face_inputs: Some(&inputs),
+            };
+            live.exchange(image, parts, 1, 0, 0);
+            drop(copy);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while lock_readback(&inputs).reads == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the job never started"
+                );
+                std::thread::yield_now();
+            }
+            live.forget();
+            drop(models);
+            // The worker starts this job once the forgotten one has ended.
+            drop(hold_worker());
+            assert!(
+                copy_alive.upgrade().is_none(),
+                "a forgotten request's copy is held"
+            );
+            assert!(!live.answer_waiting(), "a forgotten request's answer waits");
+        }
+
+        /// A request forgotten while it waits for the worker doesn't run the models, and once its
+        /// job ends nothing holds the frame copy it was asked about.
+        #[test]
+        fn cuts_off_queued_request() {
+            use std::sync::{Arc, Mutex};
+
+            use crate::face_inputs::tests::{frame_copy, noise};
+            use crate::face_inputs::{FaceInputPass, FaceInputReadback};
+
+            let _gpu_lock = crate::gpu::gpu_test_lock();
+            wait();
+            assert!(runs_on().is_some(), "no face models");
+            let context = crate::gpu::test_context();
+            let (device, queue) = (context.swarm.device(), context.swarm.queue());
+            let size = (64, 36);
+            let copy = Arc::new(frame_copy(device, queue, &noise(size), size));
+            let copy_alive = Arc::downgrade(&copy);
+            let readback = FaceInputReadback::new(FaceInputPass::new(device, queue));
+            let inputs = Arc::new(Mutex::new(readback));
+            let parts = FaceParts {
+                face: true,
+                ..FaceParts::default()
+            };
+            let mut live = LiveFaces::default();
+            let stuck = hold_worker();
+            let image = AnalysedImage::<u8>::Texture {
+                copy: &copy,
+                face_inputs: Some(&inputs),
+            };
+            live.exchange(image, parts, 1, 0, 0);
+            assert_eq!(live.requests_sent, 1);
+            drop(copy);
+            live.forget();
+            drop(stuck);
+            // The worker starts this job once the forgotten one has ended.
+            drop(hold_worker());
+            assert!(
+                copy_alive.upgrade().is_none(),
+                "a forgotten request's copy is held"
+            );
+            assert_eq!(
+                lock_readback(&inputs).reads,
+                0,
+                "a forgotten request ran the models"
+            );
+        }
+    }
+
+    /// A held frame whose detection on the GPU failed to read is asked about again.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn failed_read_repeats_request() {
+        use crate::face_inputs::tests::{frame_copy, noise};
+        use crate::face_inputs::{FaceInputPass, FaceInputReadback};
+
+        let _gpu_lock = crate::gpu::gpu_test_lock();
+        wait();
+        assert!(runs_on().is_some(), "no face models");
+        let context = crate::gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let size = (64, 36);
+        let copy = std::sync::Arc::new(frame_copy(device, queue, &noise(size), size));
+        let mut readback = FaceInputReadback::new(FaceInputPass::new(device, queue));
+        readback.times_out = true;
+        let inputs = std::sync::Arc::new(std::sync::Mutex::new(readback));
+        let image = AnalysedImage::<u8>::Texture {
+            copy: &copy,
+            face_inputs: Some(&inputs),
+        };
+        let parts = FaceParts {
+            face: true,
+            ..FaceParts::default()
+        };
+        let mut live = LiveFaces::default();
+        live.exchange(image, parts, 1, 1, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while live.request_out() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the request never ended"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(live.unasked(1), "the failed frame counts as asked");
+        while live.requests_sent < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the held frame wasn't asked about after the pace"
+            );
+            live.exchange(image, parts, 1, 1, 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Gives the face worker a job that runs until the returned sender drops, so a request sent
     /// meanwhile waits in the queue. It returns once the worker has started that job.
     fn hold_worker() -> std::sync::mpsc::Sender<()> {
@@ -1409,6 +1757,73 @@ mod tests {
         }
         assert_eq!(live.requests_sent, 1);
         drop(stuck);
+    }
+
+    /// Returns the faces of a held frame after this: a request for `asked`, a switch to each of
+    /// `switches` while it is out, and once it has ended, an exchange with the last parts.
+    fn after_switches(asked: FaceParts, switches: &[FaceParts]) -> LiveFaces {
+        let _gpu_lock = crate::gpu::gpu_test_lock();
+        wait();
+        assert!(runs_on().is_some(), "no face models");
+        let stuck = hold_worker();
+        let pixels = vec![crate::pixel::Argb::<u8>::default(); 16];
+        let view = View::from_pixels(&pixels, 4, 4);
+        let mut live = LiveFaces::default();
+        live.exchange(AnalysedImage::Pixels(&view), asked, 1, 0, 0);
+        for &parts in switches {
+            live.exchange(AnalysedImage::Pixels(&view), parts, 1, 0, 0);
+        }
+        assert_eq!(live.requests_sent, 1);
+        drop(stuck);
+        // The worker takes this job once the request's has ended.
+        let answered = hold_worker();
+        let last = switches.last().copied().unwrap_or(asked);
+        live.exchange(AnalysedImage::Pixels(&view), last, 1, 0, 0);
+        drop(answered);
+        live
+    }
+
+    fn face_and_eyes() -> (FaceParts, FaceParts) {
+        let face = FaceParts {
+            face: true,
+            ..FaceParts::default()
+        };
+        (face, FaceParts { eyes: true, ..face })
+    }
+
+    /// Which answers a parts change lets through.
+    mod generation {
+        use super::*;
+
+        /// Eyes switched off and on again while a request is out: its answer never shows, and
+        /// the frame is asked about again.
+        #[test]
+        fn switch_back_drops_answer() {
+            let (face, eyes) = face_and_eyes();
+            let live = after_switches(eyes, &[face, eyes]);
+            assert!(
+                !live.holds_faces(),
+                "the answer from before the switch shows"
+            );
+            assert_eq!(live.requests_sent, 2, "the frame wasn't asked about again");
+        }
+
+        /// Eyes switched off while a request is out: its answer never shows.
+        #[test]
+        fn change_drops_answer() {
+            let (face, eyes) = face_and_eyes();
+            let live = after_switches(eyes, &[face]);
+            assert!(!live.holds_faces(), "the answer for other parts shows");
+            assert_eq!(live.requests_sent, 2, "the frame wasn't asked about again");
+        }
+
+        /// The answer to a request with no switch while it was out shows.
+        #[test]
+        fn unchanged_takes_answer() {
+            let (_, eyes) = face_and_eyes();
+            let live = after_switches(eyes, &[]);
+            assert!(live.holds_faces(), "the answer was dropped");
+        }
     }
 
     /// A slow detection holds the next request back, and a quick one doesn't.

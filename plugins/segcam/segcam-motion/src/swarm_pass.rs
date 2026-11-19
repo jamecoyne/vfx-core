@@ -21,7 +21,7 @@ use crate::font;
 use crate::output_pass::{Backdrop, MARK_ATTRIBUTES, MarkInstance, Marks};
 use crate::pixel::{Argb, Channel, View, ViewMut};
 use crate::render::{RenderSettings, SwarmBackground};
-use crate::swarm::{ShadowKernel, SwarmMetrics, Tile, TitleBar, window_rect};
+use crate::swarm::{ShadowKernel, SwarmMetrics, Tile, TileFrame, TitleBar, window_rect};
 use crate::tile_cut::{self, CutInstance, CutPass, FrameDepth, TileCut};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
@@ -1257,7 +1257,7 @@ impl SwarmPass {
     }
 
     /// Puts a frame's tiles in the atlases: their pixels cut from `frame`, or from `faces`
-    /// for a tile [`Tile::from_faces`], and their title bars for a canvas `canvas_height`
+    /// where [`Tile::cut_from`] says so, and their title bars for a canvas `canvas_height`
     /// high. Each source frame is the size the tiles' crops were made for. `None` if an
     /// atlas is full, or is waiting for the GPU's answer on growing.
     pub fn cut_tiles<C: Channel>(
@@ -1300,7 +1300,10 @@ impl SwarmPass {
         let (device, queue) = (&shared.device, &shared.queue);
         let m = SwarmMetrics::new(canvas_height);
         let bar_height = chrome::TITLE_BAR_HEIGHT as u32;
-        let source = |tile: &Tile| if tile.from_faces { faces } else { frame };
+        let source = |tile: &Tile| match tile.cut_from {
+            TileFrame::Analysed => frame,
+            TileFrame::Faces => faces,
+        };
         let held = self.atlases.clone();
         let mut atlases = lock(&held);
         let mut slots = Vec::with_capacity(tiles.len());
@@ -1349,12 +1352,12 @@ impl SwarmPass {
                 bytemuck::bytes_of(&[size.0, size.1, 0, 0]),
             );
             let mut encoder = device.create_command_encoder(&Default::default());
-            for (from_faces, source) in [(false, frame), (true, faces)] {
+            for (cut_from, source) in [(TileFrame::Analysed, frame), (TileFrame::Faces, faces)] {
                 let Some(source) = source else { continue };
                 let cuts: Vec<(u32, CutInstance)> = tiles
                     .iter()
                     .zip(&slots)
-                    .filter(|(tile, _)| tile.from_faces == from_faces)
+                    .filter(|(tile, _)| tile.cut_from == cut_from)
                     .filter_map(|(tile, slot)| Some((tile, tile.crop?, slot.tile_at?)))
                     .map(|(tile, crop, [x, y, layer])| {
                         (layer, CutInstance::new(tile, crop, [x, y], mirrored))
@@ -1365,7 +1368,7 @@ impl SwarmPass {
                 }
                 // Both sources share the frame texture, so the first cut is submitted before
                 // the second one's crops overwrite it.
-                if from_faces {
+                if cut_from == TileFrame::Faces {
                     queue.submit(Some(
                         std::mem::replace(
                             &mut encoder,
@@ -3022,7 +3025,7 @@ mod tests {
                 content_rect: rect,
                 clipped_rect: rect,
                 crop: Some(rect),
-                from_faces: false,
+                cut_from: TileFrame::Analysed,
                 title: "LO.FI.SCI.FI motion#412.1".into(),
                 hidden: false,
             })

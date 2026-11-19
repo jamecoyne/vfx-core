@@ -483,9 +483,10 @@ impl Drawer {
         }
     }
 
-    /// Cuts a frame's tiles into the atlases from `frame`, or from `faces` for a tile
-    /// [`Tile::from_faces`], with their title bars for a canvas `canvas_height` high. `None`
-    /// if an atlas is full or still growing. [`Self::check_device_faults`] reports a fault.
+    /// Cuts a frame's tiles into the atlases from `frame`, or from `faces` where
+    /// [`Tile::cut_from`] says so, with their title bars for a canvas `canvas_height` high.
+    /// `None` if an atlas is full or still growing. [`Self::check_device_faults`] reports a
+    /// fault.
     pub fn cut_tiles<C: Channel>(
         &mut self,
         tiles: &[Tile],

@@ -11,6 +11,16 @@ use crate::motion::Blob;
 use crate::pixel::Color;
 use crate::render::{PixelRect, fit_text, intersect, norm_rect_to_pixels, text_height, text_width};
 
+/// The frame a [`Tile`] is cut from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TileFrame {
+    /// The analysed frame.
+    #[default]
+    Analysed,
+    /// The frame a live render's held faces and bodies were found in.
+    Faces,
+}
+
 /// One frozen tile of the collage: where it sits on the canvas and what of the frame it
 /// was cut from it shows. Its pixels are cut into the GPU's tile atlas, at the size it is
 /// drawn, clipped to the canvas. Its title bar is made where it is drawn.
@@ -23,8 +33,7 @@ pub struct Tile {
     /// The segment's box in the frame the tile is cut from, in that frame's pixels. `None`
     /// where there is no frame, or where nothing of the tile or the box is left to cut.
     pub crop: Option<PixelRect>,
-    /// Cut from the frame a live render found its faces in, rather than the analysed frame.
-    pub from_faces: bool,
+    pub cut_from: TileFrame,
     pub title: String,
     /// Buried under a later tile or past the pile's end: still counted, never drawn.
     pub hidden: bool,
@@ -106,7 +115,7 @@ impl Tile {
             content_rect: r,
             clipped_rect,
             crop,
-            from_faces: false,
+            cut_from: TileFrame::Analysed,
             title,
             hidden: false,
         }
