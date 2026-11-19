@@ -477,11 +477,32 @@ mod live {
     /// The worker runs the models at most one part in this many of the time: a detection that took
     /// `d` is followed by the next no sooner than `d` times this after it started. Back to back
     /// detections on a GPU that also draws the renders leave the renders waiting behind them.
+    /// On macOS, where a Vision detection answers within a frame, the next follows the last at
+    /// once.
+    #[cfg(target_os = "macos")]
+    const DETECTION_PACE: u32 = 1;
+    #[cfg(not(target_os = "macos"))]
     const DETECTION_PACE: u32 = 2;
 
     /// The least time after a request whose read failed before the next one goes, so reads that
     /// fail at once, as on a lost device, don't ask on every render.
     const FAILED_READ_PACE: Duration = Duration::from_millis(100);
+
+    /// Whether a live Swarm makes face windows from every second answer only, as segcam does: it
+    /// makes a window only for a segment it hasn't seen, and the pictures between its face
+    /// detections reuse the saved segments. On macOS faces are found on every analysis, so this
+    /// keeps that rhythm; elsewhere they are found on every second one. The alternation goes by
+    /// frames: an answer on the frame the held faces are on replaces them and makes windows. A
+    /// face first seen on an answer whose windows wait gets its window from the next answer,
+    /// which makes windows for every face it finds. When a picture stops, its own answer can be
+    /// the one that waits, and a held picture isn't asked about again: the windows made before
+    /// stay, and a face first seen in the stopped picture gets no window until the picture
+    /// moves. Each instance alternates on its own answers, however many share the worker, and
+    /// the first answer after the held faces are dropped makes windows.
+    #[cfg(target_os = "macos")]
+    const WINDOWS_FROM_EVERY_SECOND_ANSWER: bool = true;
+    #[cfg(not(target_os = "macos"))]
+    const WINDOWS_FROM_EVERY_SECOND_ANSWER: bool = false;
 
     /// [`DETECTION_PACE`] for bodies: on an integrated GPU body detection costs more than faces.
     /// The detections between keep the last bodies, which move less than faces.
@@ -549,6 +570,9 @@ mod live {
         found_in: DetectionFrame,
         /// The newest frame with windows cut for them.
         windows_on: i64,
+        /// Whether their windows wait for the next answer, by
+        /// [`WINDOWS_FROM_EVERY_SECOND_ANSWER`].
+        window_waits: bool,
     }
 
     #[derive(Default)]
@@ -616,7 +640,19 @@ mod live {
                 if let Some(body_time) = found.body_time {
                     self.next_bodies = Some(found.started + body_time * BODY_PACE);
                 }
-                if let Some(replaced) = self.held.take() {
+                let replaced = self.held.take();
+                // With nothing held, or on the frame the held faces are on, which a picture that
+                // holds still renders again, the answer makes windows.
+                let window_waits = WINDOWS_FROM_EVERY_SECOND_ANSWER
+                    && (replaced.as_ref())
+                        .is_some_and(|held| held.frame != frame && !held.window_waits);
+                // Waiting faces keep the held faces' last cut, so a trail too short to hold those
+                // windows cuts them new ones.
+                let windows_on = match &replaced {
+                    Some(held) if window_waits => held.windows_on,
+                    _ => frame,
+                };
+                if let Some(replaced) = replaced {
                     // A detection that left bodies out carries the held bodies over. Their
                     // windows are cut from this answer's frame at the boxes they were found
                     // with, so a box can trail a moving body until bodies are looked for again.
@@ -634,7 +670,8 @@ mod live {
                     first_index,
                     blobs: found.blobs,
                     found_in: found.found_in,
-                    windows_on: frame,
+                    windows_on,
+                    window_waits,
                 });
             }
             if let Some(retry_at) = self.failed_read.lock().ok().and_then(|mut at| at.take()) {
@@ -688,6 +725,7 @@ mod live {
                 held.blobs.iter().enumerate().map(move |(i, blob)| Blob {
                     reused_from: (held.frame != frame)
                         .then_some((held.frame, held.first_index + i)),
+                    window_waits: held.window_waits,
                     ..*blob
                 })
             })
@@ -876,6 +914,7 @@ mod live {
                 blobs,
                 found_in: no_pixels(),
                 windows_on: frame,
+                window_waits: false,
             });
         }
 
@@ -940,6 +979,20 @@ mod live {
             });
         }
 
+        /// Leaves an answer as a request sent before the last change of parts would.
+        #[cfg(test)]
+        pub fn answer_from_earlier_generation(&mut self, blobs: Vec<Blob>) {
+            *self.answer.lock().unwrap() = Some(Detection {
+                blobs,
+                generation: self.generation.wrapping_sub(1),
+                looked_for_bodies: true,
+                started: Instant::now(),
+                took: Duration::ZERO,
+                body_time: None,
+                found_in: no_pixels(),
+            });
+        }
+
         /// Leaves an answer found in `copy`, an analysed frame's copy, as the worker would, by
         /// a detection that looked for bodies or not.
         #[cfg(test)]
@@ -965,6 +1018,16 @@ mod live {
         /// Whether a request of this instance is queued or running.
         pub fn request_out(&self) -> bool {
             self.requested.load(Ordering::Acquire)
+        }
+
+        /// Returns once the worker has answered the request out, if any. Panics after 10 s.
+        #[cfg(test)]
+        pub fn wait_for_answer(&self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.requested.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "the face worker didn't answer");
+                std::thread::yield_now();
+            }
         }
     }
 }
@@ -1211,6 +1274,7 @@ fn find_in(frame: &dyn segcam_face::ModelInputs, parts: FaceParts, cells: usize)
                 Kind::Body => SegmentKind::Body,
             },
             reused_from: None,
+            window_waits: false,
             detected_bounds: s.detected.map(|r| NormRect {
                 x: r.x,
                 y: r.y,
@@ -1896,6 +1960,136 @@ mod tests {
         }
         live.exchange(AnalysedImage::Pixels(&view), parts, 1, 1, 0);
         assert!(!live.holds_faces());
+    }
+
+    /// Takes one answer per frame from frame 1 on, the faces at each answer's `x`es, and returns
+    /// each frame's faces as `faces_on` gives them.
+    #[cfg(target_os = "macos")]
+    fn faces_by_answer(answers: &[&[f64]]) -> Vec<Vec<Blob>> {
+        let pixels = vec![crate::pixel::Argb::<u8>::default(); 16];
+        let view = View::from_pixels(&pixels, 4, 4);
+        let parts = FaceParts {
+            face: true,
+            ..FaceParts::default()
+        };
+        let face = |x| Blob {
+            bounds: NormRect {
+                x,
+                y: 0.2,
+                w: 0.2,
+                h: 0.2,
+            },
+            kind: SegmentKind::Face,
+            ..Blob::default()
+        };
+        let busy = Duration::from_secs(3600);
+        let mut live = LiveFaces::default();
+        (1..)
+            .zip(answers)
+            .map(|(frame, xs)| {
+                live.answer_after(parts, xs.iter().copied().map(face).collect(), busy, true);
+                live.exchange(AnalysedImage::Pixels(&view), parts, 1, frame, 0);
+                live.faces_on(frame).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn windows_every_second_answer() {
+        let one_face: &[f64] = &[0.1];
+        let faces = faces_by_answer(&[one_face; 4]);
+        let waits: Vec<_> = faces.iter().map(|f| f[0].window_waits).collect();
+        assert_eq!(waits, [false, true, false, true]);
+    }
+
+    /// After the held faces are dropped, the next answer makes windows.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn forget_lets_next_answer_make_windows() {
+        let pixels = vec![crate::pixel::Argb::<u8>::default(); 16];
+        let view = View::from_pixels(&pixels, 4, 4);
+        let parts = FaceParts {
+            face: true,
+            ..FaceParts::default()
+        };
+        let face = Blob {
+            kind: SegmentKind::Face,
+            ..Blob::default()
+        };
+        let busy = Duration::from_secs(3600);
+        let mut live = LiveFaces::default();
+        live.answer_after(parts, vec![face], busy, true);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 1, 0);
+        live.forget();
+        live.answer_after(parts, vec![face], busy, true);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 2, 0);
+        assert!(!live.faces_on(2).next().unwrap().window_waits);
+    }
+
+    /// After a change of parts, an answer for the parts before is dropped and the first one for
+    /// the new parts makes windows; the one after waits.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn parts_change_lets_next_answer_make_windows() {
+        let pixels = vec![crate::pixel::Argb::<u8>::default(); 16];
+        let view = View::from_pixels(&pixels, 4, 4);
+        let faces = FaceParts {
+            face: true,
+            ..FaceParts::default()
+        };
+        let eyes = FaceParts {
+            eyes: true,
+            ..FaceParts::default()
+        };
+        let face = Blob {
+            kind: SegmentKind::Face,
+            ..Blob::default()
+        };
+        let busy = Duration::from_secs(3600);
+        let mut live = LiveFaces::default();
+        live.answer_after(faces, vec![face], busy, true);
+        live.exchange(AnalysedImage::Pixels(&view), faces, 1, 1, 0);
+        assert!(!live.faces_on(1).next().unwrap().window_waits);
+        live.exchange(AnalysedImage::Pixels(&view), eyes, 1, 2, 0);
+        live.answer_from_earlier_generation(vec![face]);
+        live.exchange(AnalysedImage::Pixels(&view), eyes, 1, 3, 0);
+        assert!(live.faces_on(3).next().is_none());
+        let waits: Vec<_> = (4..6)
+            .map(|frame| {
+                live.answer_after(eyes, vec![face], busy, true);
+                live.exchange(AnalysedImage::Pixels(&view), eyes, 1, frame, 0);
+                live.faces_on(frame).next().unwrap().window_waits
+            })
+            .collect();
+        assert_eq!(waits, [false, true]);
+    }
+
+    /// A face first seen on an answer whose windows wait gets its window from the next answer.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn window_of_face_seen_between_comes_next_answer() {
+        let faces = faces_by_answer(&[&[0.1], &[0.1, 0.6], &[0.1, 0.6]]);
+        let windows = |frame: usize| {
+            let motion = crate::motion::Segmentation {
+                blobs: faces[frame].clone(),
+                ..crate::motion::Segmentation::default()
+            };
+            crate::render::frame_tiles(&motion, Some((4, 4)), None, 1, (4, 4), false, false).len()
+        };
+        assert_eq!([windows(0), windows(1), windows(2)], [1, 0, 2]);
+    }
+
+    /// The boxes Overlay and the mattes draw follow every answer, windows or not.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn faces_on_bounds_follow_every_answer() {
+        let answers: [&[f64]; 4] = [&[0.1], &[0.3], &[0.5, 0.7], &[0.2]];
+        let faces = faces_by_answer(&answers);
+        for (shown, xs) in faces.iter().zip(answers) {
+            let shown: Vec<_> = shown.iter().map(|b| b.bounds.x).collect();
+            assert_eq!(shown, xs);
+        }
     }
 
     #[test]

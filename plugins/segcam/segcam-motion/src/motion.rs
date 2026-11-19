@@ -66,6 +66,9 @@ pub struct Blob {
     pub kind: SegmentKind,
     /// A face reused from an earlier frame keeps its ID: that frame and its index there.
     pub reused_from: Option<(i64, usize)>,
+    /// On a face, face part or body box held from a live answer: its Swarm window waits for the
+    /// next answer.
+    pub window_waits: bool,
     /// On a face: the box the model found, which `bounds` sizes for drawing.
     pub detected_bounds: Option<NormRect>,
     /// On a face from YuNet: its eyes, nose and mouth corners, normalized like `bounds`.
@@ -140,6 +143,7 @@ pub fn label_components(
             cell_count: count,
             kind: SegmentKind::Motion,
             reused_from: None,
+            window_waits: false,
             detected_bounds: None,
             landmarks: None,
         });

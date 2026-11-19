@@ -245,6 +245,7 @@ mod tests {
             cell_count: 1,
             kind: SegmentKind::Motion,
             reused_from: None,
+            window_waits: false,
             detected_bounds: None,
             landmarks: None,
         }

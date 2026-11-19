@@ -2587,6 +2587,7 @@ mod tests {
             cell_count: 12,
             kind: SegmentKind::Motion,
             reused_from: None,
+            window_waits: false,
             detected_bounds: None,
             landmarks: None,
         };

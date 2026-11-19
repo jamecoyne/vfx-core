@@ -365,7 +365,10 @@ fn step_2_faces_run_every_other_analysis() {
     let p = portrait();
     let (left, right) = (frame(&p, 90, 80, None), frame(&p, 230, 80, None));
     let shown = |out: &[Argb<u8>], x: i32| out[(80 * W + x) as usize].alpha == 255;
-    let every_2nd = AnalysisStep { every: 2 };
+    let every_2nd = AnalysisStep {
+        every: 2,
+        ..AnalysisStep::EVERY_FRAME
+    };
     let (l, r) = (Some(left.as_slice()), Some(right.as_slice()));
 
     let own = boxes_every(every_2nd, vec![l, l, r], 8);
