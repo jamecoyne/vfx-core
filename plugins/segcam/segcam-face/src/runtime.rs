@@ -1,7 +1,9 @@
 //! The models on ONNX Runtime: its CPU kernels everywhere, and DirectML on a GPU on Windows.
 
 use std::fmt;
-use std::sync::OnceLock;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ort::environment::Environment;
@@ -10,7 +12,7 @@ use ort::value::TensorRef;
 
 use crate::{
     Body, BodyDetector, Detector, FACE_MESH_MODEL, Face, FaceSegmenter, Image, Landmarker,
-    PICODET_MODEL, Pixels, Rect, YUNET_MODEL, mesh, picodet, yunet,
+    PICODET_MODEL, Pixels, Rect, YUNET_MODEL, d3d12_device_lock, mesh, picodet, yunet,
 };
 
 /// Where the models run.
@@ -20,6 +22,13 @@ pub enum Device {
     /// DirectML on the DXGI adapter with this index; 0 is the display adapter.
     #[cfg(windows)]
     DirectMl(u32),
+}
+
+impl Device {
+    /// Whether a session on this device holds a D3D12 device.
+    fn has_d3d12_device(self) -> bool {
+        self != Self::Cpu
+    }
 }
 
 impl fmt::Display for Device {
@@ -52,21 +61,52 @@ fn adapter_name(adapter: u32) -> Option<String> {
 /// The bundled models on ONNX Runtime.
 pub type OrtSegmenter = FaceSegmenter<OrtYuNet, OrtFaceMesh, OrtPicoDet>;
 
-static CHOSEN: OnceLock<Device> = OnceLock::new();
+/// The device [`fastest`] chose, and whether [`forget_cpu_pick`] lets the next call time
+/// again.
+#[derive(Clone, Copy)]
+struct Pick {
+    device: Device,
+    forgettable: bool,
+}
+
+static CHOSEN: Mutex<Option<Pick>> = Mutex::new(None);
+
+fn lock_chosen() -> MutexGuard<'static, Option<Pick>> {
+    CHOSEN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The device [`fastest`] chose, once it has.
 pub fn chosen_device() -> Option<Device> {
-    CHOSEN.get().copied()
+    lock_chosen().map(|pick| pick.device)
+}
+
+/// Forgets a CPU pick made while a DirectML adapter was timed, so the next
+/// [`fastest`] times the devices again: a card busy at the first trial may be free
+/// by then. A GPU pick, or one `SEGCAM_FACE_DEVICE` named, is kept. Returns
+/// whether it forgot one.
+pub fn forget_cpu_pick() -> bool {
+    lock_chosen().take_if(|pick| pick.forgettable).is_some()
+}
+
+/// Whether `device` is the CPU and the trial that timed `times` also timed a DirectML
+/// adapter.
+fn cpu_beside_directml(device: Device, times: &[(Device, Duration)]) -> bool {
+    device == Device::Cpu && times.iter().any(|(timed, _)| timed.has_d3d12_device())
 }
 
 /// The bundled models on the fastest device, or on DirectML when it comes within
 /// `DIRECTML_MARGIN` of the CPU, with the mesh if `mesh` and bodies if `bodies`, or `None` if
-/// no device loads the detector. The first call times each device; later calls reuse its choice.
-/// `SEGCAM_FACE_DEVICE` skips the trial: `cpu`, or a DXGI adapter's index for DirectML.
+/// no device loads the detector. The first call times each device. Later calls reuse
+/// its choice until [`forget_cpu_pick`]. `SEGCAM_FACE_DEVICE` skips the trial: `cpu`,
+/// or a DXGI adapter's index for DirectML.
 pub fn fastest(mesh: bool, bodies: bool) -> Option<(OrtSegmenter, Device)> {
-    let settled = CHOSEN.get().copied().or_else(|| {
+    let settled = chosen_device().or_else(|| {
         let device = device_named(&std::env::var("SEGCAM_FACE_DEVICE").ok()?)?;
-        Some(*CHOSEN.get_or_init(|| device))
+        let pick = Pick {
+            device,
+            forgettable: false,
+        };
+        Some(lock_chosen().get_or_insert(pick).device)
     });
     let (mut detector, face_mesh, device) = match settled {
         Some(device) => {
@@ -88,11 +128,12 @@ pub fn fastest(mesh: bool, bodies: bool) -> Option<(OrtSegmenter, Device)> {
                 .map(|trial| (trial.device, trial.time))
                 .collect();
             let best = trials.into_iter().nth(preferred_trial_index(&times)?)?;
-            (
-                best.detector,
-                best.mesh,
-                *CHOSEN.get_or_init(|| best.device),
-            )
+            let pick = Pick {
+                device: best.device,
+                forgettable: cpu_beside_directml(best.device, &times),
+            };
+            let device = lock_chosen().get_or_insert(pick).device;
+            (best.detector, best.mesh, device)
         }
     };
     detector.score_threshold = SEGMENTER_FACE_SCORE;
@@ -310,9 +351,48 @@ fn session(model: &[u8], device: Device) -> ort::Result<Session> {
     builder.commit_from_memory(model)
 }
 
+/// A model's session. On DirectML, making and dropping it make and drop a D3D12
+/// device, so both hold [`d3d12_device_lock`].
+struct ModelSession {
+    session: ManuallyDrop<Session>,
+    device: Device,
+}
+
+impl ModelSession {
+    fn new(model: &[u8], device: Device) -> ort::Result<Self> {
+        let _device_lock = device.has_d3d12_device().then(d3d12_device_lock);
+        Ok(Self {
+            session: ManuallyDrop::new(session(model, device)?),
+            device,
+        })
+    }
+}
+
+impl Deref for ModelSession {
+    type Target = Session;
+
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+impl DerefMut for ModelSession {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+}
+
+impl Drop for ModelSession {
+    fn drop(&mut self) {
+        let _device_lock = self.device.has_d3d12_device().then(d3d12_device_lock);
+        // SAFETY: `drop` runs once, and nothing reads the session after it.
+        unsafe { ManuallyDrop::drop(&mut self.session) };
+    }
+}
+
 /// YuNet: faces and their five points, at most four, best first.
 pub struct OrtYuNet {
-    session: Session,
+    session: ModelSession,
     input: Vec<f32>,
     /// Output indices of the class, objectness, box and landmark maps for each stride.
     maps: [usize; 12],
@@ -330,7 +410,7 @@ const YUNET_MAPS: [&str; 12] = [
 impl OrtYuNet {
     /// Loads `model` and runs it once to warm up the device.
     pub fn new(model: &[u8], device: Device) -> ort::Result<Self> {
-        let session = session(model, device)?;
+        let session = ModelSession::new(model, device)?;
         let mut maps = [0; 12];
         for (index, name) in maps.iter_mut().zip(YUNET_MAPS) {
             *index = session
@@ -386,7 +466,7 @@ impl Detector for OrtYuNet {
 
 /// PicoDet-S: people, best first.
 pub struct OrtPicoDet {
-    session: Session,
+    session: ModelSession,
     input: Vec<f32>,
     pub score_threshold: f32,
     pub nms_threshold: f32,
@@ -399,7 +479,7 @@ impl OrtPicoDet {
     /// Loads `model` and runs it once to warm up the device.
     pub fn new(model: &[u8], device: Device) -> ort::Result<Self> {
         let mut detector = Self {
-            session: session(model, device)?,
+            session: ModelSession::new(model, device)?,
             input: vec![0.0; 3 * picodet::INPUT * picodet::INPUT],
             score_threshold: 0.4,
             nms_threshold: 0.5,
@@ -449,7 +529,7 @@ impl BodyDetector for OrtPicoDet {
 
 /// MediaPipe Face Mesh V2: 478 landmarks of a face.
 pub struct OrtFaceMesh {
-    session: Session,
+    session: ModelSession,
     input: Vec<f32>,
 }
 
@@ -458,7 +538,7 @@ impl OrtFaceMesh {
     pub fn new(model: &[u8], device: Device) -> ort::Result<Self> {
         let input = vec![0.0; mesh::INPUT * mesh::INPUT * 3];
         let mut mesh = Self {
-            session: session(model, device)?,
+            session: ModelSession::new(model, device)?,
             input,
         };
         mesh.run()?;
@@ -540,6 +620,29 @@ mod tests {
             adapter(1, 0, true),
         ];
         assert_eq!(trial_adapters(&adapters), [0]);
+    }
+
+    mod cpu_beside_directml {
+        use super::*;
+
+        #[cfg(windows)]
+        #[test]
+        fn holds_with_directml_timed() {
+            let times = [(Device::Cpu, ms(10)), (Device::DirectMl(0), ms(40))];
+            assert!(cpu_beside_directml(Device::Cpu, &times));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn fails_for_directml_pick() {
+            let times = [(Device::DirectMl(0), ms(5)), (Device::Cpu, ms(10))];
+            assert!(!cpu_beside_directml(Device::DirectMl(0), &times));
+        }
+
+        #[test]
+        fn fails_for_cpu_alone() {
+            assert!(!cpu_beside_directml(Device::Cpu, &[(Device::Cpu, ms(10))]));
+        }
     }
 
     mod preferred_trial_index {

@@ -62,11 +62,9 @@ mod models {
 
     /// A panic in a broken runtime counts as no models, so [`wait`] and [`ready`] still get an answer.
     fn load() {
-        let _device_lock = segcam_face::d3d12_device_lock();
         let _ = MODELS.set(Mutex::new(new_segmenter()));
     }
 
-    /// The caller holds the D3D12 device lock.
     fn new_segmenter() -> Option<Segmenter> {
         let started = Instant::now();
         let segmenter = catch_unwind(AssertUnwindSafe(load_warmed_segmenter)).unwrap_or(None);
@@ -188,7 +186,6 @@ mod models {
     }
 
     fn release(old: Segmenter) {
-        let _device_lock = segcam_face::d3d12_device_lock();
         let _ = catch_unwind(AssertUnwindSafe(move || drop(old)));
     }
 
@@ -199,16 +196,13 @@ mod models {
             Segmenter::failing,
             Segmenter::optional_models,
             release,
-            || {
-                let _device_lock = segcam_face::d3d12_device_lock();
-                new_segmenter()
-            },
+            new_segmenter,
         );
     }
 
-    /// Releases the models if they run with DirectML on `adapter`'s D3D12 device,
-    /// on a thread of its own, since a render can call it. They load again on the
-    /// reload backoff.
+    /// Releases the models on a thread of its own if they run with DirectML on `adapter`'s
+    /// D3D12 device, or on a CPU pick [`segcam_face::forget_cpu_pick`] forgets. They load
+    /// again on the reload backoff.
     pub(crate) fn release_on_d3d12_adapter(adapter: &vfx_core::wgpu::AdapterInfo) {
         release_on(adapter, true);
     }
@@ -232,11 +226,22 @@ mod models {
             let Some(mut models) = lock() else {
                 return;
             };
-            let Some(old) = models.take_if(|m| on_d3d12_adapter(&m.runs_on(), &adapter)) else {
+            // A CPU pick made while the card was busy goes too, so the reload times the
+            // devices again.
+            let retime = lost && segcam_face::forget_cpu_pick();
+            let Some(old) = models.take_if(|m| retime || on_d3d12_adapter(&m.runs_on(), &adapter))
+            else {
                 return;
             };
             if lost {
-                eprintln!("segcam Motion: the face models' device was lost; releasing them");
+                eprintln!(
+                    "segcam Motion: {}",
+                    if retime {
+                        "the GPU was lost; timing the face models again"
+                    } else {
+                        "the face models' device was lost; releasing them"
+                    }
+                );
                 reload().release_lost(old, Segmenter::optional_models, release);
             } else {
                 eprintln!("segcam Motion: no instance left; releasing the face models");

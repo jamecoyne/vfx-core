@@ -169,7 +169,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | Native only: `device::DeviceBuild`, what an effect builds once per device (its pipelines and shaders), on a thread of its own. `try_wait` never blocks and returns `NoDevice::Opening` while it builds. `wait` is for exports. `NoDevice::Unusable` holds a failed build's error | vfx-core |
 | Native only: `device::software_draw_lock`, one lock per process for drawing on a software adapter. Hold the guard from the submit until the GPU finishes. After the timeout it returns `LockTimeout`. A hardware adapter gets `Ok(None)` | vfx-core |
 | Native only: `device::BuildUser`, one instance's handle on a `DeviceBuild`. `DeviceBuild::user` makes one; when the last one drops, a value built on a host's device is released. `DeviceBuild::user_with` also stores the instance's state, reached with `BuildUser::lock`, and releases it when the slot loses the device, without waiting for a render | vfx-core |
-| `d3d12_device_lock`: hold it while making or dropping a D3D12 device. segcam-face re-exports it | vfx-core |
+| `d3d12_device_lock`: hold it while making or dropping a D3D12 device. segcam-face re-exports it and takes it around each DirectML session, so don't hold it around a call into segcam-face | vfx-core |
 | `Gpu::share`, `Gpu::shared` | vfx-core |
 | `Gpu::unshare` (a host whose device was lost stops sharing it before dropping it, which D3D12 needs to offer the adapter again) | vfx-core |
 | `Gpu::memory_hints` (allocator block sizes for a device a host or effect opens) | vfx-core |

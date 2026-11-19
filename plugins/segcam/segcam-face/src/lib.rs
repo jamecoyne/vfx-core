@@ -20,10 +20,20 @@ use std::time::{Duration, Instant};
 pub use picodet::Body;
 pub use yunet::Face;
 
-/// Every caller that makes or drops a D3D12 device takes this lock. That covers a DirectML
-/// session, the losers of a [`runtime::fastest`] trial and a [`Segmenter`]. Nothing in this
-/// crate takes it.
+/// Every caller that makes or drops a D3D12 device takes this lock. This crate takes the
+/// lock around each DirectML session. Do not hold it while calling into this crate: it is
+/// not reentrant.
 pub use vfx_core::d3d12_device_lock;
+
+/// Forgets the device the ONNX Runtime models were picked for, as
+/// [`runtime::forget_cpu_pick`] does, and returns whether it did. A build without ONNX
+/// Runtime has no pick, so it returns false.
+pub fn forget_cpu_pick() -> bool {
+    #[cfg(feature = "onnx")]
+    return runtime::forget_cpu_pick();
+    #[cfg(not(feature = "onnx"))]
+    false
+}
 
 /// The bundled YuNet model, `face_detection_yunet_2023mar.onnx`.
 #[cfg(feature = "onnx")]

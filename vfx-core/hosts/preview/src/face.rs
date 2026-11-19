@@ -17,7 +17,7 @@ use ort::value::Tensor;
 #[cfg(all(not(target_os = "macos"), feature = "tracker"))]
 use segcam_face::runtime::{self, Device, OrtYuNet};
 #[cfg(all(not(target_os = "macos"), feature = "tracker"))]
-use segcam_face::{Detector as _, Image, Pixels, YUNET_MODEL, d3d12_device_lock};
+use segcam_face::{Detector as _, Image, Pixels, YUNET_MODEL};
 use vfx_core::cpu::Argb;
 
 use crate::modulation::{FACE_NONE, FaceValues};
@@ -48,8 +48,7 @@ pub const HAS_TRACKER: bool = cfg!(any(target_os = "macos", feature = "tracker")
 /// tracker never runs the trial itself.
 #[cfg(all(not(target_os = "macos"), feature = "tracker"))]
 pub struct Detector {
-    /// Only `None` while dropping.
-    yunet: Option<OrtYuNet>,
+    yunet: OrtYuNet,
     device: Device,
     device_tried: bool,
 }
@@ -61,13 +60,13 @@ impl Detector {
         let yunet = OrtYuNet::new(YUNET_MODEL, Device::Cpu)
             .map_err(|err| TrackerError::Model(err.into()))?;
         Ok(Self {
-            yunet: Some(yunet),
+            yunet,
             device: Device::Cpu,
             device_tried: false,
         })
     }
 
-    /// Moves to the device segcam chose, once. Taking the device lock waits out segcam's own load.
+    /// Moves to the device segcam chose, once.
     fn use_chosen_device(&mut self) {
         let Some(chosen) = runtime::chosen_device().filter(|_| !self.device_tried) else {
             return;
@@ -76,10 +75,9 @@ impl Detector {
         if chosen == self.device {
             return;
         }
-        let _device_lock = d3d12_device_lock();
         match OrtYuNet::new(YUNET_MODEL, chosen) {
             Ok(yunet) => {
-                self.yunet = Some(yunet);
+                self.yunet = yunet;
                 self.device = chosen;
             }
             Err(e) => eprintln!("preview: face tracker stays on the CPU: {e}"),
@@ -95,7 +93,7 @@ impl Detector {
             height,
             stride: width,
         };
-        let faces = self.yunet.as_mut()?.detect(&image);
+        let faces = self.yunet.detect(&image);
         let face = faces.first()?;
         let r = face.rect;
         let [a, b, nose, mouth_a, mouth_b] = face.landmarks;
@@ -117,15 +115,6 @@ impl Detector {
             ]
             .map(|v| v as f32),
         )
-    }
-}
-
-#[cfg(all(not(target_os = "macos"), feature = "tracker"))]
-impl Drop for Detector {
-    /// A session on DirectML releases a D3D12 device, so it holds the device lock.
-    fn drop(&mut self) {
-        let _device_lock = d3d12_device_lock();
-        self.yunet = None;
     }
 }
 
