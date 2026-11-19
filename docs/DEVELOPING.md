@@ -124,7 +124,7 @@ calls `release` on the state of every instance that isn't rendering right then, 
 for those instances to render. D3D12 needs this: it won't open a new device on an adapter until
 the removed device is fully released.
 
-On a device the app shares, what was built is dropped when the last instance is.
+On a device the app shares, what was built is dropped when the last instance is dropped.
 
 State that belongs to one render or one frame size goes in vfx-host's `pipeline` pool instead,
 which GPU effects already use for theirs. segcam Motion's `gpu.rs` shows `DeviceBuild` in use.
@@ -165,7 +165,8 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | Native only: `DeviceSlot::on_loss` and `LossSubscription`. The slot calls each listener when it loses a device it opened, so whatever holds that device can release it. Once everything has, the slot reopens by itself | vfx-core |
 | Native only: `Device`, `NoDevice`, and `device::open`, which opens a device for a `DeviceRequest` and blocks. A request names backends in order (`Backend`) and an adapter (`AdapterChoice`: high performance, low power, LUID or name). `with_env` applies `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` | vfx-core |
 | Native only: `device::adapters`, the adapters in the order `open` tries them, for a host with its own instance. `device::d3d12_instance` keeps the D3D12 adapters for the life of the process, so opening a device never releases one. `device::luid`, `adapter_name_from_env` | vfx-core |
-| Native only: `device::DeviceBuild`, what an effect builds once per device (its pipelines and shaders), on a thread of its own. `try_wait` never blocks and returns `NoDevice::Opening` while it builds. `wait` is for exports. `declining_software` refuses software adapters. `NoDevice::Unusable` holds a failed build's error | vfx-core |
+| Native only: `device::DeviceBuild`, what an effect builds once per device (its pipelines and shaders), on a thread of its own. `try_wait` never blocks and returns `NoDevice::Opening` while it builds. `wait` is for exports. `NoDevice::Unusable` holds a failed build's error | vfx-core |
+| Native only: `device::software_draw_lock`, one lock for drawing on a software adapter, shared by every plugin file in the process. Hold the guard from the submit until the GPU has finished. It waits at most the timeout given and then returns `LockTimeout`. A hardware adapter gets `Ok(None)` | vfx-core |
 | Native only: `device::BuildUser`, one instance's handle on a `DeviceBuild`. `DeviceBuild::user` makes one; when the last one drops, a value built on a host's device is released. `DeviceBuild::user_with` also stores the instance's state, reached with `BuildUser::lock`, and releases it when the slot loses the device, without waiting for a render | vfx-core |
 | `d3d12_device_lock`: hold it while making or dropping a D3D12 device. segcam-face re-exports it | vfx-core |
 | `Gpu::share`, `Gpu::shared` | vfx-core |
@@ -256,7 +257,7 @@ acts on every effect crate; output goes to `target/vfx-plugin/`.
 |---|---|---|
 | The effects | `cargo vfx list` | each effect crate and its identity |
 | A new effect | `cargo vfx new my-glow` | `plugins/my-glow`, added to the workspace and the preview |
-| segcam's benchmark | `cargo vfx bench clip.mp4 [--preset overlay] [--depth 8] [--runs 2] [--cpu] [--reference DIR]` | the offline rows of `plugins/segcam/BENCHMARK.md`, timed on the release CLI; needs ffmpeg |
+| segcam's benchmark | `cargo vfx bench clip.mp4 [--preset overlay] [--depth 8] [--runs 2] [--reference DIR]` | the offline rows of `plugins/segcam/BENCHMARK.md`, timed on the release CLI; needs ffmpeg |
 | Checks | `cargo vfx check` | effects missing from the preview, and installed After Effects plugins that share a match name; `--quick` and `--full` run the test tiers ([Testing](#testing)) |
 | Plugins | `cargo vfx build [-p segcam-motion] [--hosts ae,ofx,ffgl] [--native]` | `<file>.plugin`, `.ofx.bundle` and `.bundle` on macOS (one universal binary; `--native` builds this Mac's architecture only); `.aex`, `.ofx.bundle` and `.dll` on Windows |
 | macOS installers | `cargo vfx package` | `<file>-adobe.pkg` (Adobe's MediaCore folder) and `<file>-ofx.pkg` (`/Library/OFX/Plugins`) for each effect |

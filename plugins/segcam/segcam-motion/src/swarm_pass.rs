@@ -19,6 +19,7 @@ use crate::chrome;
 use crate::pixel::{Argb, Channel, View, ViewMut};
 use crate::render::{RenderSettings, SwarmBackground};
 use crate::swarm::{ShadowKernel, SwarmMetrics, Tile, TitleBar, window_rect};
+use crate::tile_cut::{self, CutInstance, CutPass, FrameDepth, TileCut};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
@@ -38,6 +39,9 @@ pub enum DrawError {
     NoReadback,
     /// The queue had no staging memory for the frame.
     NoStagingMemory,
+    /// A browser can't wait for a readback, so the swarm draws there only into the host's
+    /// texture of the canvas's size on the same device.
+    NoReadbackInBrowser,
     /// The canvas is larger than the device's largest texture.
     CanvasTooLarge {
         width: u32,
@@ -55,6 +59,10 @@ impl fmt::Display for DrawError {
             Self::MapTimeout => write!(f, "the readback timed out"),
             Self::NoReadback => write!(f, "no draw is waiting to be read back"),
             Self::NoStagingMemory => write!(f, "no staging memory for the frame"),
+            Self::NoReadbackInBrowser => write!(
+                f,
+                "a browser can't read the swarm back; it draws only into the host's texture"
+            ),
             Self::CanvasTooLarge {
                 width,
                 height,
@@ -220,7 +228,7 @@ fn atlas_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC,
+        usage: U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC | U::RENDER_ATTACHMENT,
         view_formats: &[],
     })
 }
@@ -503,6 +511,14 @@ pub struct Slot {
     bar_width: i32,
 }
 
+#[cfg(test)]
+impl Slot {
+    /// Where the tile's pixels sit, if it has any.
+    pub(crate) fn tile_at(&self) -> Option<[u32; 3]> {
+        self.tile_at
+    }
+}
+
 /// One frame's tiles in the atlases; dropping it frees the room.
 pub struct AtlasAllocation {
     atlases: Arc<Mutex<Atlases>>,
@@ -581,6 +597,7 @@ pub struct SwarmPipelines {
     composed_layout: wgpu::BindGroupLayout,
     compose: Mutex<Vec<Arc<Compose>>>,
     outputs: Mutex<Vec<Arc<Output>>>,
+    cut: TileCut,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -671,6 +688,7 @@ impl SwarmPipelines {
             composed_layout,
             compose: Mutex::new(Vec::new()),
             outputs: Mutex::new(Vec::new()),
+            cut: TileCut::new(device),
         })
     }
 
@@ -866,17 +884,20 @@ struct FrameTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     /// The frame's rows on their way into the texture, `padded_row` bytes
-    /// apart.
-    staging: wgpu::Buffer,
+    /// apart. Made by the first draw that reads the whole frame.
+    staging: Option<wgpu::Buffer>,
     padded_row: u32,
 }
 
 impl FrameTexture {
     /// Records the copy of the staged rows into the texture.
     fn copy_staged(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(staging) = &self.staging else {
+            return;
+        };
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
-                buffer: &self.staging,
+                buffer: staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.padded_row),
@@ -907,6 +928,8 @@ pub struct SwarmPass {
     /// What to blend in where the canvas depth's own choice isn't wanted.
     composite: Option<Composite>,
     globals: wgpu::Buffer,
+    /// The tile atlas's layer size, for the tile cut.
+    cut_layer_size: wgpu::Buffer,
     atlases: Arc<Mutex<Atlases>>,
     /// The shadow's corner table, with the scale it was made for.
     corner: Option<(f64, wgpu::TextureView)>,
@@ -978,6 +1001,12 @@ impl SwarmPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            cut_layer_size: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("segcam tile cut layer size"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             atlases: Arc::new(Mutex::new(Atlases { tiles, bars })),
             no_frame: placeholder(F::Rgba8Unorm),
             no_frame_16: placeholder(F::Rgba16Uint),
@@ -1029,20 +1058,31 @@ impl SwarmPass {
             .unwrap_or(own_composite(&self.shared.device, depth))
     }
 
-    /// Puts a frame's tiles in the atlases: their pixels as the CPU cut them
-    /// and their title bars for a canvas `canvas_height` high. `None` if an
+    /// Puts a frame's tiles in the atlases: their pixels cut from `frame`, or from `faces`
+    /// for a tile [`Tile::from_faces`], and their title bars for a canvas `canvas_height`
+    /// high. Each source frame is the size the tiles' crops were made for. `None` if an
     /// atlas is full, or is waiting for the GPU's answer on growing.
-    pub fn upload_tiles(&mut self, tiles: &[Tile], canvas_height: i32) -> Option<AtlasAllocation> {
-        let (device, queue) = (&self.shared.device, &self.shared.queue);
+    pub fn cut_tiles<C: Channel>(
+        &mut self,
+        tiles: &[Tile],
+        frame: Option<&View<C>>,
+        faces: Option<&View<C>>,
+        mirrored: bool,
+        canvas_height: i32,
+    ) -> Option<AtlasAllocation> {
+        let shared = self.shared.clone();
+        let (device, queue) = (&shared.device, &shared.queue);
         let m = SwarmMetrics::new(canvas_height);
         let bar_height = chrome::TITLE_BAR_HEIGHT as u32;
-        let mut atlases = lock(&self.atlases);
+        let source = |tile: &Tile| if tile.from_faces { faces } else { frame };
+        let held = self.atlases.clone();
+        let mut atlases = lock(&held);
         let mut slots = Vec::with_capacity(tiles.len());
         let mut placed_all = true;
         for tile in tiles {
             let rect = tile.clipped_rect;
             let (w, h) = (rect.w as u32, rect.h as u32);
-            let has_pixels = !tile.pixels.is_empty();
+            let has_pixels = tile.crop.is_some() && source(tile).is_some();
             let tile_at = has_pixels
                 .then(|| atlases.tiles.place(device, queue, w, h))
                 .flatten();
@@ -1060,10 +1100,6 @@ impl SwarmPass {
                 placed_all = false;
                 break;
             };
-            if let Some(at) = tile_at {
-                let texels = bytemuck::cast_slice(&tile.pixels);
-                write_layer(queue, &atlases.tiles.texture, at, (w, h), texels);
-            }
             let texels: Vec<[u8; 4]> = bar
                 .pixels
                 .iter()
@@ -1079,6 +1115,63 @@ impl SwarmPass {
                 bar_width: bar.width,
             });
         }
+        if placed_all {
+            let size = atlases.tiles.size;
+            queue.write_buffer(
+                &self.cut_layer_size,
+                0,
+                bytemuck::bytes_of(&[size.0, size.1, 0, 0]),
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            for (from_faces, view) in [(false, frame), (true, faces)] {
+                let Some(view) = view else { continue };
+                let cuts: Vec<(u32, CutInstance)> = tiles
+                    .iter()
+                    .zip(&slots)
+                    .filter(|(tile, _)| tile.from_faces == from_faces)
+                    .filter_map(|(tile, slot)| Some((tile, tile.crop?, slot.tile_at?)))
+                    .map(|(tile, crop, [x, y, layer])| {
+                        (layer, CutInstance::new(tile, crop, [x, y], mirrored))
+                    })
+                    .collect();
+                if cuts.is_empty() {
+                    continue;
+                }
+                // Both sources share the frame texture, so the first cut is submitted before
+                // the second one's crops overwrite it.
+                if from_faces {
+                    queue.submit(Some(
+                        std::mem::replace(
+                            &mut encoder,
+                            device.create_command_encoder(&Default::default()),
+                        )
+                        .finish(),
+                    ));
+                }
+                let texture = self.frame_texture::<C>((view.width as u32, view.height as u32));
+                for (_, cut) in &cuts {
+                    let [x, y, w, h] = cut.crop;
+                    let crop = crate::render::PixelRect::new(x, y, w, h);
+                    tile_cut::write_crop(queue, &texture.texture, view, crop);
+                }
+                let depth = FrameDepth::of::<C>();
+                let placeholder = match depth {
+                    FrameDepth::Sixteen => &self.no_frame,
+                    FrameDepth::Eight | FrameDepth::Float => &self.no_frame_16,
+                };
+                let texture = self.frame.as_ref().expect("made above");
+                CutPass {
+                    cut: &shared.cut,
+                    layer_size: &self.cut_layer_size,
+                    atlas: &atlases.tiles.texture,
+                    frame: &texture.view,
+                    placeholder,
+                    depth,
+                }
+                .record(device, queue, &mut encoder, cuts);
+            }
+            queue.submit(Some(encoder.finish()));
+        }
         drop(atlases);
         // Made after the lock is released: dropping an allocation takes the
         // lock to free its rows.
@@ -1087,6 +1180,61 @@ impl SwarmPass {
             slots,
         };
         placed_all.then_some(allocation)
+    }
+
+    /// The tile atlas's texels at `at`, `size` of them, read back.
+    #[cfg(test)]
+    pub(crate) fn read_tile_texels(&self, at: [u32; 3], size: (u32, u32)) -> Vec<[u8; 4]> {
+        let (device, queue) = (&self.shared.device, &self.shared.queue);
+        let row = size.0 * 4;
+        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("segcam tile texels"),
+            size: u64::from(padded * size.1),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let atlases = lock(&self.atlases);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &atlases.tiles.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: at[0],
+                    y: at[1],
+                    z: at[2],
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        drop(atlases);
+        queue.submit(Some(encoder.finish()));
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |mapped| mapped.expect("mapped"));
+        vfx_core::poll_device(device, wgpu::PollType::wait_indefinitely())
+            .expect("the device waits");
+        let mapped = buffer.slice(..).get_mapped_range().expect("mapped");
+        let mut texels = Vec::with_capacity((size.0 * size.1) as usize);
+        for y in 0..size.1 as usize {
+            let line = &mapped[y * padded as usize..][..row as usize];
+            texels.extend(line.as_chunks::<4>().0.iter().copied());
+        }
+        texels
     }
 
     /// Whether an atlas is waiting for the GPU to answer a request to grow
@@ -1397,38 +1545,24 @@ impl SwarmPass {
     /// Writes `frame`'s rows into the queue's staging memory, for the copy
     /// [`FrameTexture::copy_staged`] records.
     fn stage_frame<C: Channel>(&mut self, frame: &View<C>) -> Result<(), DrawError> {
-        use wgpu::TextureFormat as F;
-        let depth = depth_index::<C>();
-        let size = (frame.width as u32, frame.height as u32);
         let row = frame.width as usize * size_of::<Argb<C>>();
-        if !matches!(&self.frame, Some(f) if f.size == size && f.depth == depth) {
-            let format = [F::Rgba8Unorm, F::Rgba16Uint, F::Rgba32Float][depth as usize];
-            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-            let texture = self.canvas_texture("segcam swarm pass frame", size, format, usage);
-            let padded_row = (row as u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-            let staging = self.shared.device.create_buffer(&wgpu::BufferDescriptor {
+        let shared = self.shared.clone();
+        let texture = self.frame_texture::<C>((frame.width as u32, frame.height as u32));
+        let bytes = u64::from(texture.padded_row) * u64::from(texture.size.1);
+        let staging = texture.staging.get_or_insert_with(|| {
+            shared.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("segcam swarm pass frame rows"),
-                size: u64::from(padded_row) * u64::from(size.1),
+                size: bytes,
                 usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
-            self.frame = Some(FrameTexture {
-                size,
-                depth,
-                view: texture.create_view(&Default::default()),
-                texture,
-                staging,
-                padded_row,
-            });
-        }
-        let texture = self.frame.as_ref().expect("made above");
-        let bytes =
-            wgpu::BufferSize::new(texture.staging.size()).ok_or(DrawError::NoStagingMemory)?;
-        let mut staged = self
-            .shared
+            })
+        });
+        let bytes = wgpu::BufferSize::new(bytes).ok_or(DrawError::NoStagingMemory)?;
+        let mut staged = shared
             .queue
-            .write_buffer_with(&texture.staging, 0, bytes)
+            .write_buffer_with(staging, 0, bytes)
             .ok_or(DrawError::NoStagingMemory)?;
+        let texture = self.frame.as_ref().expect("made above");
         for y in 0..frame.height {
             let at = y as usize * texture.padded_row as usize;
             staged
@@ -1499,6 +1633,27 @@ impl SwarmPass {
             layout: &self.shared.draw_layout,
             entries: &entries,
         })
+    }
+
+    /// The frame texture for a frame of `size` at depth `C`, made again when either changes.
+    fn frame_texture<C: Channel>(&mut self, size: (u32, u32)) -> &mut FrameTexture {
+        let depth = depth_index::<C>();
+        if !matches!(&self.frame, Some(f) if f.size == size && f.depth == depth) {
+            use wgpu::TextureFormat as F;
+            let format = [F::Rgba8Unorm, F::Rgba16Uint, F::Rgba32Float][depth as usize];
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let texture = self.canvas_texture("segcam swarm pass frame", size, format, usage);
+            let row = size.0 * size_of::<Argb<C>>() as u32;
+            self.frame = Some(FrameTexture {
+                size,
+                depth,
+                view: texture.create_view(&Default::default()),
+                texture,
+                staging: None,
+                padded_row: row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+            });
+        }
+        self.frame.as_mut().expect("made above")
     }
 
     fn canvas_texture(
@@ -1715,9 +1870,9 @@ fn write_output(
 #[doc(hidden)]
 pub mod scene {
     use crate::motion::{Blob, NormRect};
-    use crate::pixel::{Argb, Channel, View};
+    use crate::pixel::{Argb, Channel};
     use crate::render::{OutputMode, Pile, PileEntry, RenderSettings, SwarmBackground};
-    use crate::swarm::{TITLE_PREFIX, Tile, cut_tile};
+    use crate::swarm::{TITLE_PREFIX, Tile};
 
     /// A textured gradient that drifts with `n`.
     pub fn frame_pixels<C: Channel>(w: i32, h: i32, n: i32) -> Vec<Argb<C>> {
@@ -1738,8 +1893,9 @@ pub mod scene {
     }
 
     /// Tiles of `per_frame` segments crossing the canvas over `frames`
-    /// frames, oldest first: the trails a show stacks.
-    pub fn trail_tiles<C: Channel>(
+    /// frames, oldest first: the trails a show stacks. They are laid out to
+    /// be cut from a frame the canvas's size.
+    pub fn trail_tiles(
         (w, h): (i32, i32),
         frames: i32,
         per_frame: i32,
@@ -1747,8 +1903,6 @@ pub mod scene {
     ) -> Vec<Tile> {
         let mut tiles = Vec::new();
         for n in 0..frames {
-            let pixels = frame_pixels::<C>(w, h, n);
-            let frame = View::from_pixels(&pixels, w, h);
             for k in 0..per_frame {
                 let t = f64::from(n) / 40.0 + f64::from(k) * 1.7;
                 let size = 0.06 + 0.24 * f64::from((k * 5) % 7) / 6.0;
@@ -1762,7 +1916,7 @@ pub mod scene {
                     ..Blob::default()
                 };
                 let title = format!("{TITLE_PREFIX}{}", tiles.len());
-                tiles.push(cut_tile(&blob, Some(&frame), title, w, h, mirrored));
+                tiles.push(Tile::new(&blob, Some((w, h)), title, w, h, mirrored));
             }
         }
         tiles
@@ -1863,9 +2017,8 @@ mod tests {
     use super::scene::{cases, difference, frame_pixels, trail_tiles, visible};
     use super::*;
     use crate::gpu;
-    use crate::motion::Segmentation;
-    use crate::render::{OutputMode, PixelRect, draw_output, intersect};
-    use crate::swarm::{draw_swarm, shadow_kernel};
+    use crate::render::{OutputMode, PixelRect, intersect};
+    use crate::swarm::shadow_kernel;
 
     /// A device on the adapter whose name contains `SWARM_PASS_ADAPTER`, on
     /// the backend `SWARM_PASS_BACKEND` names (unless set, the platform's: Metal
@@ -1933,38 +2086,36 @@ mod tests {
         all
     }
 
-    /// Prints how far each case at depth `C` is from the CPU picture. Fails
-    /// at over 1 pixel in 100 off by more than a level, which is a wrong
-    /// picture; missing SPEC F8 is only printed.
-    fn compare_pictures<C: Channel>(device: &wgpu::Device, queue: &wgpu::Queue) {
-        let bits = 8 * size_of::<C>();
-        for (w, h) in [(320, 180), (640, 360), (1920, 1080)] {
-            let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
-            for (name, s) in cases() {
-                let tiles = trail_tiles::<C>((w, h), 12, 3, s.mirror);
-                let windows = visible(&tiles, (w, h), s.max_tiles);
-                let pixels = frame_pixels::<C>(w, h, 12);
-                let frame = View::from_pixels(&pixels, w, h);
-                let mut expected = vec![Argb::<C>::default(); (w * h) as usize];
-                draw_output(
-                    &mut ViewMut::from_pixels(&mut expected, w, h),
-                    &s,
-                    Some(View::from_pixels(&pixels, w, h)),
-                    &Segmentation::default(),
-                    12,
-                    windows.iter().map(|(_, tile)| *tile),
-                );
-                let mut pass = SwarmPass::new(SwarmPipelines::new(device, queue));
-                let placed = pass
-                    .upload_tiles(&tiles, h)
-                    .expect("the atlas holds the tiles");
-                let composites = composites(device, bits);
-                let variants = [Occlusion::None, Occlusion::Depth]
-                    .into_iter()
-                    .flat_map(|o| composites.iter().map(move |&c| (o, c)));
-                for (occlusion, composite) in variants {
-                    pass.set_composite(composite);
-                    let composite = pass.composite_at(depth_index::<C>());
+    /// Cuts `tiles`, laid out for a `(w, h)` canvas, from the scene's first frame.
+    fn cut_tiles(
+        pass: &mut SwarmPass,
+        tiles: &[Tile],
+        (w, h): (i32, i32),
+    ) -> Option<AtlasAllocation> {
+        let pixels = frame_pixels::<u8>(w, h, 0);
+        pass.cut_tiles(
+            tiles,
+            Some(&View::from_pixels(&pixels, w, h)),
+            None,
+            false,
+            h,
+        )
+    }
+
+    /// Draws every case at depth `C` with each occlusion and composite the device has.
+    fn draw_cases<C: Channel>(device: &wgpu::Device, queue: &wgpu::Queue) {
+        let (w, h) = (320, 180);
+        let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
+        let pixels = frame_pixels::<C>(w, h, 12);
+        let frame = View::from_pixels(&pixels, w, h);
+        for (_, s) in cases() {
+            let tiles = trail_tiles((w, h), 12, 3, s.mirror);
+            let windows = visible(&tiles, (w, h), s.max_tiles);
+            let mut pass = SwarmPass::new(SwarmPipelines::new(device, queue));
+            let placed = cut_tiles(&mut pass, &tiles, (w, h)).expect("the atlas holds the tiles");
+            for composite in composites(device, 8 * size_of::<C>()) {
+                pass.set_composite(composite);
+                for occlusion in [Occlusion::None, Occlusion::Depth] {
                     let mut drawn = vec![Argb::<C>::default(); (w * h) as usize];
                     pass.draw(
                         &mut ViewMut::from_pixels(&mut drawn, w, h),
@@ -1975,38 +2126,9 @@ mod tests {
                         occlusion,
                     )
                     .expect("the draw comes back");
-                    let d = difference(&expected, &drawn);
-                    let allowed = (d.pixels / 10_000).max(4);
-                    println!(
-                        "| {bits} bit | {w} x {h} | {name} | {occlusion:?} | {composite:?} | {:.2} levels | \
-                         {} pixels | {} pixels | {allowed} pixels |",
-                        d.max, d.over_half, d.over_one
-                    );
-                    assert!(
-                        d.over_one * 100 <= d.pixels,
-                        "{bits} bit {w} x {h} {name} {occlusion:?}: {d:?}"
-                    );
                 }
             }
         }
-    }
-
-    fn compare_all_depths(device: &wgpu::Device, queue: &wgpu::Queue) {
-        println!(
-            "| depth | canvas | case | occlusion | composite | largest difference | over half a level | \
-             over one level | F8 allows over half |"
-        );
-        compare_pictures::<u8>(device, queue);
-        compare_pictures::<u16>(device, queue);
-        compare_pictures::<f32>(device, queue);
-    }
-
-    #[test]
-    #[ignore = "SWARM_PASS_ADAPTER and SWARM_PASS_BACKEND pick the GPU"]
-    fn draw_matches_cpu_render() {
-        let _lock = gpu::gpu_test_lock();
-        let (_, device, queue) = open(wgpu::Limits::default());
-        compare_all_depths(&device, &queue);
     }
 
     #[test]
@@ -2030,7 +2152,9 @@ mod tests {
                 features.allowed_usages, features.flags
             );
         }
-        compare_all_depths(&device, &queue);
+        draw_cases::<u8>(&device, &queue);
+        draw_cases::<u16>(&device, &queue);
+        draw_cases::<f32>(&device, &queue);
     }
 
     fn milliseconds(d: Duration) -> f64 {
@@ -2117,7 +2241,7 @@ mod tests {
         let frame = reads_frame.then(|| View::from_pixels(&frame_pixels, w, h));
         let reads = if reads_frame { ", frame read" } else { "" };
         let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
-        let tiles = trail_tiles::<C>((w, h), 120, per_frame, false);
+        let tiles = trail_tiles((w, h), 120, per_frame, false);
         let windows = visible(&tiles, (w, h), max_tiles);
         let shown: Vec<Tile> = windows.iter().map(|(_, tile)| (*tile).clone()).collect();
         let count = shown.len();
@@ -2128,9 +2252,7 @@ mod tests {
         let shared = SwarmPipelines::new(device, queue);
         shared.prepare::<C>();
         let mut pass = SwarmPass::new(shared);
-        let placed = pass
-            .upload_tiles(&shown, h)
-            .expect("the atlas holds the tiles");
+        let placed = cut_tiles(&mut pass, &shown, (w, h)).expect("the atlas holds the tiles");
         let composites = composites(device, bits);
         let variants = [(Occlusion::None, whole), (Occlusion::Depth, with_depth)]
             .into_iter()
@@ -2166,31 +2288,6 @@ mod tests {
                 part(|t| t.copy),
             );
         }
-        // The CPU draw of the same scene. Every window whole is the coverage
-        // `incremental.rs` switches on.
-        let coverage = whole;
-        let mut times = Vec::new();
-        for _ in 0..warm_up + draws {
-            let start = Instant::now();
-            if reads_frame {
-                out.copy_from_slice(&frame_pixels);
-            }
-            let mut view = ViewMut::from_pixels(&mut out, w, h);
-            draw_swarm(
-                &mut view,
-                &shown,
-                s.straight_alpha,
-                !reads_frame,
-                frame.as_ref(),
-                s.mirror,
-            );
-            times.push(start.elapsed());
-        }
-        let (median, worst) = median_and_worst(&mut times[warm_up..]);
-        println!(
-            "| {bits} bit | {count} | CPU{reads}, coverage {coverage:.2} | {median:.2} ms \
-             | {worst:.2} ms | | | | |"
-        );
         let [(tile_texels, tile_room), (bar_texels, bar_room)] = pass.atlas_usage();
         println!(
             "atlas for {count} windows: tiles {tile_texels} of {tile_room} texels, title bars \
@@ -2291,15 +2388,13 @@ mod tests {
         let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
         let target = vfx_core::Frame::new(gpu, w as u32, h as u32, format);
         for (name, s) in cases() {
-            let tiles = trail_tiles::<C>((w, h), 12, 3, s.mirror);
+            let tiles = trail_tiles((w, h), 12, 3, s.mirror);
             let windows = visible(&tiles, (w, h), s.max_tiles);
             let pixels = frame_pixels::<C>(w, h, 12);
             let frame = View::from_pixels(&pixels, w, h);
             let mut pass = SwarmPass::new(SwarmPipelines::new(&gpu.device, &gpu.queue));
             pass.set_composite(composite);
-            let placed = pass
-                .upload_tiles(&tiles, h)
-                .expect("the atlas holds the tiles");
+            let placed = cut_tiles(&mut pass, &tiles, (w, h)).expect("the atlas holds the tiles");
             let slots = || windows.iter().map(|&(i, tile)| (tile, placed.slots[i]));
             let mut read_back = vec![Argb::<C>::default(); (w * h) as usize];
             pass.draw(
@@ -2337,6 +2432,91 @@ mod tests {
         }
     }
 
+    /// Draws windows of a black picture at `rects` over a `(w, h)` frame of grey `shade`, on
+    /// the process's test device, with the source as the backdrop.
+    fn draw_windows(rects: &[PixelRect], (w, h): (i32, i32), shade: u8) -> Vec<Argb<u8>> {
+        let context = gpu::test_context();
+        let mut pass = SwarmPass::new(context.swarm.clone());
+        let tiles: Vec<Tile> = rects
+            .iter()
+            .map(|&rect| Tile {
+                content_rect: rect,
+                clipped_rect: rect,
+                crop: Some(rect),
+                from_faces: false,
+                title: "LO.FI.SCI.FI motion#412.1".into(),
+                hidden: false,
+            })
+            .collect();
+        let opaque = |v: u8| Argb {
+            alpha: 255,
+            red: v,
+            green: v,
+            blue: v,
+        };
+        let black = vec![opaque(0); (w * h) as usize];
+        let backdrop = vec![opaque(shade); (w * h) as usize];
+        let placed = pass
+            .cut_tiles(
+                &tiles,
+                Some(&View::from_pixels(&black, w, h)),
+                None,
+                false,
+                h,
+            )
+            .expect("the atlas holds the tiles");
+        let s = RenderSettings {
+            mode: OutputMode::Swarm,
+            swarm_background: SwarmBackground::Source,
+            ..RenderSettings::default()
+        };
+        let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
+        let mut drawn = vec![Argb::<u8>::default(); (w * h) as usize];
+        pass.draw(
+            &mut ViewMut::from_pixels(&mut drawn, w, h),
+            tiles.iter().zip(placed.slots.iter().copied()),
+            Some(&View::from_pixels(&backdrop, w, h)),
+            &s,
+            &shadow,
+            Occlusion::Depth,
+        )
+        .expect("the draw comes back");
+        drawn
+    }
+
+    /// The title bar at 1x has segcam's baked rows: the bar's middle, the hairline on top,
+    /// and a rounded corner that shows the backdrop.
+    #[test]
+    fn title_bar_matches_baked_rows() {
+        let _lock = gpu::gpu_test_lock();
+        let w = 720;
+        let rects = [
+            PixelRect::new(60, 100, 240, 120),
+            PixelRect::new(380, 100, 300, 120),
+        ];
+        let drawn = draw_windows(&rects, (w, 1080), 0x80);
+        let at = |x: i32, y: i32| drawn[(y * w + x) as usize];
+        assert_eq!(at(60 + 120, 100 - 14).red, 0x28, "bar middle");
+        assert_eq!(at(60 + 120, 100 - 28).red, 0x4e, "hairline");
+        let (corner, outside) = (at(60, 72).red, at(59, 72).red);
+        assert!(
+            corner.abs_diff(outside) <= 2,
+            "corner {corner}, beside {outside}"
+        );
+        assert_eq!(at(61, 160).green, 0, "content");
+    }
+
+    /// At 2x on white, the darkness below a window is its shadow.
+    #[test]
+    fn window_shadow_falls_below() {
+        let _lock = gpu::gpu_test_lock();
+        let w = 760;
+        let drawn = draw_windows(&[PixelRect::new(140, 356, 480, 240)], (w, 2160), 255);
+        let at = |x: i32, y: i32| drawn[(y * w + x) as usize];
+        assert!(at(380, 300 + 296 + 10).red < 200, "shadow below");
+        assert_eq!(at(380, 300 + 296 + 200).red, 255, "far from the window");
+    }
+
     #[test]
     #[ignore = "SWARM_PASS_ADAPTER and SWARM_PASS_BACKEND pick the GPU"]
     fn submit_into_matches_draw() {
@@ -2369,11 +2549,9 @@ mod tests {
         let (w, h) = (2560, 1440);
         let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
         let s = cases().remove(0).1;
-        let tiles = trail_tiles::<u8>((w, h), 2, 3, false);
+        let tiles = trail_tiles((w, h), 2, 3, false);
         let mut pass = SwarmPass::new(SwarmPipelines::new(&device, &queue));
-        let placed = pass
-            .upload_tiles(&tiles, h)
-            .expect("these tiles are under the limit");
+        let placed = cut_tiles(&mut pass, &tiles, (w, h)).expect("these tiles are under the limit");
         let mut out = vec![Argb::<u8>::default(); (w * h) as usize];
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let drawn = pass.draw(
@@ -2402,7 +2580,7 @@ mod tests {
     fn time_draws_into_frame(gpu: &vfx_core::Gpu, max_tiles: i32, per_frame: i32, draws: usize) {
         let (w, h) = (1920, 1080);
         let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
-        let tiles = trail_tiles::<u8>((w, h), 120, per_frame, false);
+        let tiles = trail_tiles((w, h), 120, per_frame, false);
         let windows = visible(&tiles, (w, h), max_tiles);
         let shown: Vec<Tile> = windows.iter().map(|(_, tile)| (*tile).clone()).collect();
         let count = shown.len();
@@ -2427,9 +2605,7 @@ mod tests {
 
         let shared = SwarmPipelines::new(&gpu.device, &gpu.queue);
         let mut pass = SwarmPass::new(shared);
-        let placed = pass
-            .upload_tiles(&shown, h)
-            .expect("the atlas holds the tiles");
+        let placed = cut_tiles(&mut pass, &shown, (w, h)).expect("the atlas holds the tiles");
         for (path, composite, straight_alpha) in [
             ("render pass, straight into the frame", None, false),
             (
@@ -2489,32 +2665,10 @@ mod tests {
             max_tiles: 1000,
             ..RenderSettings::default()
         };
-        let tiles = trail_tiles::<u8>((w, h), 120, 3, false);
+        let tiles = trail_tiles((w, h), 120, 3, false);
         let pixels = frame_pixels::<u8>(w, h, 120);
         let frame = View::from_pixels(&pixels, w, h);
-        for most_layers in [6, 12, 24] {
-            let mut pass = SwarmPass::new(shared.clone());
-            pass.limit_tile_atlas(256, most_layers);
-            let mut held = Vec::new();
-            for frame in tiles.chunks(3) {
-                let Some(placed) = pass.upload_tiles(frame, h) else {
-                    break;
-                };
-                held.push(placed);
-            }
-            let slots: Vec<Slot> = held.iter().flat_map(|p| p.slots.clone()).collect();
-            let layers = lock(&pass.atlases).tiles.layers;
-            let placed = &tiles[..slots.len()];
-            let windows = visible(placed, (w, h), s.max_tiles);
-            let mut expected = vec![Argb::<u8>::default(); (w * h) as usize];
-            draw_output(
-                &mut ViewMut::from_pixels(&mut expected, w, h),
-                &s,
-                Some(View::from_pixels(&pixels, w, h)),
-                &Segmentation::default(),
-                120,
-                windows.iter().map(|(_, tile)| *tile),
-            );
+        let draw = |pass: &mut SwarmPass, slots: &[Slot], windows: &[(usize, &Tile)]| {
             let mut drawn = vec![Argb::<u8>::default(); (w * h) as usize];
             pass.draw(
                 &mut ViewMut::from_pixels(&mut drawn, w, h),
@@ -2525,6 +2679,27 @@ mod tests {
                 Occlusion::Depth,
             )
             .expect("the draw comes back");
+            drawn
+        };
+        for most_layers in [6, 12, 24] {
+            let mut pass = SwarmPass::new(shared.clone());
+            pass.limit_tile_atlas(256, most_layers);
+            let mut held = Vec::new();
+            for frame in tiles.chunks(3) {
+                let Some(placed) = cut_tiles(&mut pass, frame, (w, h)) else {
+                    break;
+                };
+                held.push(placed);
+            }
+            let slots: Vec<Slot> = held.iter().flat_map(|p| p.slots.clone()).collect();
+            let layers = lock(&pass.atlases).tiles.layers;
+            let placed = &tiles[..slots.len()];
+            let windows = visible(placed, (w, h), s.max_tiles);
+            // The same windows from an atlas with room for them all.
+            let mut roomy = SwarmPass::new(shared.clone());
+            let all = cut_tiles(&mut roomy, placed, (w, h)).expect("the atlas holds the tiles");
+            let expected = draw(&mut roomy, &all.slots, &windows);
+            let drawn = draw(&mut pass, &slots, &windows);
             let d = difference(&expected, &drawn);
             println!(
                 "at most {most_layers} layers: {layers} layers, {} windows, {d:?}",
@@ -2738,7 +2913,7 @@ mod tests {
                 trail_frames: 120,
                 ..RenderSettings::default()
             };
-            let tiles = trail_tiles::<u8>((w, h), 120, 9, false);
+            let tiles = trail_tiles((w, h), 120, 9, false);
             let windows = visible(&tiles, (w, h), s.max_tiles);
             let shared = SwarmPipelines::new(&device, &queue);
             let draw = |pass: &mut SwarmPass, slots: &[Slot]| {
@@ -2759,7 +2934,7 @@ mod tests {
             let mut grown = SwarmPass::new(shared.clone());
             let frames: Vec<_> = tiles
                 .chunks(9)
-                .map(|frame| grown.upload_tiles(frame, h).expect("the atlas grows"))
+                .map(|frame| cut_tiles(&mut grown, frame, (w, h)).expect("the atlas grows"))
                 .collect();
             let layers = lock(&grown.atlases).tiles.layers;
             assert!(layers >= 16, "the atlas grew to {layers} layers");
@@ -2768,8 +2943,8 @@ mod tests {
 
             // Here the tiles go into an atlas that is already large enough.
             let mut large = SwarmPass::new(shared);
-            drop(large.upload_tiles(&tiles, h).expect("the atlas grows"));
-            let placed = large.upload_tiles(&tiles, h).expect("the atlas has room");
+            drop(cut_tiles(&mut large, &tiles, (w, h)).expect("the atlas grows"));
+            let placed = cut_tiles(&mut large, &tiles, (w, h)).expect("the atlas has room");
             assert_eq!(lock(&large.atlases).tiles.layers, layers);
             let from_large = draw(&mut large, &placed.slots);
             assert!(from_grown == from_large, "a tile changed as the atlas grew");

@@ -1,13 +1,11 @@
 //! segcam's core checks (`ae/test/core_test.cpp`), ported: a square crossing a grey frame, a
 //! frame that never changes, the swarm piling up. No After Effects, no files.
 
-use std::collections::VecDeque;
-
 use segcam_motion::motion::{self, LumaGrid};
 use segcam_motion::pixel::Depth;
 use segcam_motion::pixel::make_pixel;
-use segcam_motion::render::{PixelRect, blob_label, downsample, fit_text, text_width};
-use segcam_motion::swarm::{ShadowKernel, SwarmMetrics, Tile, TilePixel, cut_tile, draw_window};
+use segcam_motion::render::{blob_label, downsample, fit_text, text_width};
+use segcam_motion::swarm::{SwarmMetrics, Tile};
 use segcam_motion::{
     Argb, Blob, Channel, Color, DetectionMode, FaceParts, IncrementalRenderer, MotionSettings,
     NormRect, OutputMode, RenderSettings, SegmentKind, SwarmBackground, ThresholdSettings, View,
@@ -102,7 +100,7 @@ fn render_frames<C: Depth>(
     let (w, h) = (frames[0].width, frames[0].height);
     let mut out = Image::new(w, h);
     let mut source = MemoryFrames::new(frames);
-    render(s, &mut source, frames.len(), number, &mut out.view_mut());
+    render(s, &mut source, frames.len(), number, &mut out.view_mut()).expect("the render draws");
     (out, source.asked)
 }
 
@@ -282,6 +280,13 @@ fn matte_is_opaque_only_on_motion() {
     );
 }
 
+/// An instance that draws the swarm on the process's device.
+fn renderer() -> IncrementalRenderer {
+    let mut renderer = IncrementalRenderer::default();
+    renderer.use_gpu(true);
+    renderer
+}
+
 fn swarm_settings() -> RenderSettings {
     RenderSettings {
         mode: OutputMode::Swarm,
@@ -361,7 +366,7 @@ fn live_windows_show_current_frame() {
             .0
             .pixels
     };
-    let mut state = IncrementalRenderer::default();
+    let mut state = renderer();
     for n in [20, 3, 29, 28, 4, 12, 29] {
         let mut out = Image::new(W, H);
         let mut source = MemoryFrames::new(&frames[..=n]);
@@ -453,14 +458,8 @@ fn tile_has_minimum_size() {
         cell_count: 1,
         ..Blob::default()
     };
-    let tile = cut_tile(
-        &tiny,
-        Some(&frames[0].view()),
-        "t".into(),
-        1920,
-        1080,
-        false,
-    );
+    let size = Some((frames[0].width, frames[0].height));
+    let tile = Tile::new(&tiny, size, "t".into(), 1920, 1080, false);
     assert_eq!((tile.content_rect.w, tile.content_rect.h), (120, 28));
 }
 
@@ -480,7 +479,7 @@ fn window_title_bar_stays_on_canvas() {
             },
             ..Blob::default()
         };
-        cut_tile(&blob, None::<&View<'_, u8>>, String::new(), w, h, false)
+        Tile::new(&blob, None, String::new(), w, h, false)
     };
     let size = (480, 270);
     for y in [
@@ -496,77 +495,6 @@ fn window_title_bar_stays_on_canvas() {
     let clear = tile_at(0.5);
     assert_eq!(clear.content_rect.y, 540);
     assert_eq!((clear.content_rect.w, clear.content_rect.h), size);
-}
-
-fn window_tile(content_rect: PixelRect) -> Tile {
-    Tile {
-        title: "LO.FI.SCI.FI motion#412.1".into(),
-        content_rect,
-        clipped_rect: content_rect,
-        pixels: vec![
-            TilePixel {
-                alpha: 255,
-                ..TilePixel::default()
-            };
-            (content_rect.w * content_rect.h) as usize
-        ],
-        hidden: false,
-    }
-}
-
-#[test]
-fn window_chrome_matches_baked_pixels() {
-    // 1080 lines: the chrome at 1x. Grey behind, so the shadow shows.
-    let mut canvas = Image::<u8>::new(720, 1080);
-    canvas.pixels.fill(Argb {
-        alpha: 255,
-        red: 0x80,
-        green: 0x80,
-        blue: 0x80,
-    });
-    let tiles = VecDeque::from([
-        window_tile(PixelRect::new(60, 100, 240, 120)),
-        window_tile(PixelRect::new(380, 100, 300, 120)),
-    ]);
-    for t in &tiles {
-        draw_window(
-            &mut canvas.view_mut(),
-            t,
-            &SwarmMetrics::new(1080),
-            &ShadowKernel::new(1.0),
-            false,
-        );
-    }
-    assert_eq!(canvas.at(60 + 120, 100 - 14).red, 0x28, "bar middle");
-    assert_eq!(canvas.at(60 + 120, 100 - 28).red, 0x4e, "hairline");
-    // The corner pixel is outside the rounded mask: it shows the (shadowed) backdrop, like
-    // the pixel just left of the frame, not the bar. The content is the picture alone.
-    let (corner, outside) = (canvas.at(60, 72).red, canvas.at(59, 72).red);
-    assert!((i32::from(corner) - i32::from(outside)).abs() <= 2);
-    assert_eq!(canvas.at(61, 160).green, 0);
-
-    // The same window at 2x on white: the darkness outside the window is the shadow.
-    let mut at2x = Image::<u8>::new(760, 2160);
-    at2x.pixels.fill(Argb {
-        alpha: 255,
-        red: 255,
-        green: 255,
-        blue: 255,
-    });
-    let t = window_tile(PixelRect::new(140, 300 + 56, 480, 240));
-    draw_window(
-        &mut at2x.view_mut(),
-        &t,
-        &SwarmMetrics::new(2160),
-        &ShadowKernel::new(2.0),
-        false,
-    );
-    assert!(at2x.at(380, 300 + 296 + 10).red < 200, "shadow below");
-    assert_eq!(
-        at2x.at(380, 300 + 296 + 200).red,
-        255,
-        "far from the window"
-    );
 }
 
 #[test]
@@ -667,7 +595,7 @@ fn threshold_swarm_matches_cold_render_in_any_order() {
         ..threshold_settings(ThresholdSettings::default())
     };
     let cold = |n: usize| render_frames(&s, &frames[..=n], n as i64).0.pixels;
-    let mut state = IncrementalRenderer::default();
+    let mut state = renderer();
     for n in [20, 3, 29, 28, 4, 12, 29] {
         let mut out = Image::new(W, H);
         let mut source = MemoryFrames::new(&frames[..=n]);
@@ -810,13 +738,13 @@ fn earlier_frame_edit_invalidates_cache() {
             s.mode
         );
 
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let _ = render_kept(&mut state, &s, &frames, &[]);
         let again = render_kept(&mut state, &s, &edited, &[]);
         assert!(again.pixels == cold.pixels, "{:?}: same frame", s.mode);
 
         // Playback stepping onto a frame it hasn't seen, after the frames before it changed.
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let _ = render_kept(&mut state, &s, &frames[..last], &[]);
         let next = render_kept(&mut state, &s, &edited, &[]);
         assert!(next.pixels == cold.pixels, "{:?}: next frame", s.mode);
@@ -832,9 +760,9 @@ fn gap_renders_like_cold_render() {
         let full = render_frames(&s, &frames, last as i64).0;
         let gap = [last - 4, last - 3, last - 2, last - 1];
 
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let without = render_kept(&mut state, &s, &frames, &gap);
-        let mut cold = IncrementalRenderer::default();
+        let mut cold = renderer();
         assert!(
             without.pixels == render_kept(&mut cold, &s, &frames, &gap).pixels,
             "{:?}: the gap renders like a cold render with the gap",
@@ -853,7 +781,7 @@ fn returned_frame_is_read() {
         let full = render_frames(&s, &frames, last as i64).0;
         let gap = [last - 4, last - 3, last - 2, last - 1];
 
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let _ = render_kept(&mut state, &s, &frames, &gap);
         let back = render_kept(&mut state, &s, &frames, &[]);
         assert!(
@@ -876,7 +804,7 @@ fn alpha_only_edit_invalidates_swarm_tiles() {
     let grid = |img: &Image<u8>| downsample(&img.view(), s.grid_width);
     assert!(grid(&edited[last]) == grid(&frames[last]));
 
-    let mut state = IncrementalRenderer::default();
+    let mut state = renderer();
     let _ = render_kept(&mut state, &s, &frames, &[]);
     let out = render_kept(&mut state, &s, &edited, &[]);
     assert!(out.pixels == render_frames(&s, &edited, last as i64).0.pixels);
@@ -925,14 +853,14 @@ fn fixed_source_reads_only_new_frames() {
     for s in [RenderSettings::default(), swarm_settings()] {
         let frames = crossing::<u8>();
         let cold = |n: usize| render_frames(&s, &frames[..=n], n as i64).0.pixels;
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         for n in 0..frames.len() {
             let (out, reads) = render_fixed(&mut state, &s, &frames, n);
             assert!(out.pixels == cold(n), "{:?}: frame {n}", s.mode);
             // The current frame, checked and then drawn, and nothing earlier.
             assert!(reads <= 2, "{:?}: frame {n} read {reads}", s.mode);
         }
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         for n in [29, 3, 17, 18, 2, 29, 0, 12] {
             let (out, _) = render_fixed(&mut state, &s, &frames, n);
             assert!(out.pixels == cold(n), "{:?}: shuffled, frame {n}", s.mode);
@@ -955,7 +883,7 @@ fn clip_start_frames_are_analysed_once() {
         .collect();
     for s in [RenderSettings::default(), swarm] {
         let needed = previous_frames_needed(&s) as usize;
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         for n in 0..frames.len() {
             // What an OpenFX host hands over: the frames asked for, from the start of the clip.
             let clip = &frames[n.saturating_sub(needed)..=n];
@@ -984,7 +912,7 @@ fn fixed_source_restart_clears_cache() {
         let other: Vec<Image<u8>> = (0..frames.len() as i32)
             .map(|f| frame_with_square(W, H, 300 - f * 9, 20, 30))
             .collect();
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         for n in 0..12 {
             let _ = render_fixed(&mut state, &s, &frames, n);
         }

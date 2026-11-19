@@ -41,7 +41,7 @@ use error::{Error, Result};
 
 pub(crate) const USAGE: &str = "usage: cargo vfx <list|build|package|install|preview|env|check> [-p EFFECT]... \
 [--hosts ae,ofx,ffgl] [--debug] [--native] [-- ARGS]\n       cargo vfx check [--quick|--full] [-p PACKAGE]...\n       cargo vfx new NAME
-       cargo vfx bench CLIP [--preset NAME]... [--depth 8|float] [--runs N] [--cpu] [--reference DIR]";
+       cargo vfx bench CLIP [--preset NAME]... [--depth 8|float] [--runs N] [--reference DIR]";
 
 const MEDIACORE: &str = "/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore";
 const MAC_OFX: &str = "/Library/OFX/Plugins";

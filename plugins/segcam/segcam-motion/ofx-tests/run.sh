@@ -4,8 +4,7 @@
 # --quick compares 8 bit only (48 of the 144), for iterating; run the full set before a PR.
 # OFX_INCLUDE defaults to Resolve's OpenFX headers on macOS, as in the mini host's run.sh.
 set -euo pipefail
-# The CPU path, plugin and CLI alike: these checks are byte for byte.
-export SEGCAM_GPU=0
+# Plugin and CLI draw Swarm on the same adapter, so these checks are byte for byte.
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$here/../../../.."
 : "${SEGCAM_TEST_DIR:?set SEGCAM_TEST_DIR to a scratch directory}"
@@ -24,7 +23,7 @@ cargo build --release -p segcam-motion --features ofx
 "$(command -v python3 || command -v python)" "$here/compare.py" "$host" "$plugin" "$cli" "$SEGCAM_TEST_DIR" "$@"
 # A D3D12 device removed on WARP mid stream (Windows only). The plugin waits for the next device
 # and renders the frame again, so no render fails and from the removal on every frame is the
-# uninterrupted run's; frames before the first device opened may draw on the CPU instead.
+# uninterrupted run's.
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     removal_run() {

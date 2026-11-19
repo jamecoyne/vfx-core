@@ -36,15 +36,12 @@ fn adapter_0_name() -> String {
 }
 
 /// A shared device on DXGI adapter 0 and its name, with segcam's face models loaded on
-/// DirectML there and segcam's own device slot off. The caller is the only test in its
-/// binary.
+/// DirectML there. segcam's own device slot opens on a render, so it stays unopened. The
+/// caller is the only test in its binary.
 pub fn shared_gpu_with_faces() -> (Gpu, String) {
     // SAFETY: called first in the only test of its binary, before any thread that reads
     // the environment.
-    unsafe {
-        std::env::set_var("SEGCAM_FACE_DEVICE", "0");
-        std::env::set_var("SEGCAM_GPU", "0");
-    }
+    unsafe { std::env::set_var("SEGCAM_FACE_DEVICE", "0") };
     let name = adapter_0_name();
     let adapter = pollster::block_on(dx12_instance().enumerate_adapters(wgpu::Backends::DX12))
         .into_iter()

@@ -16,6 +16,7 @@
 //! pipelines.
 
 mod build;
+mod software_lock;
 
 use std::fmt;
 use std::io;
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 use crate::{Gpu, ReopenBackoff};
 
 pub use build::{BuildUser, DeviceBuild};
+pub use software_lock::{LockTimeout, SoftwareDrawGuard, software_draw_lock};
 
 /// The shortest wait between the slot losing a device it opened and its next open. It
 /// gives face models time to release the lost device and take the D3D12 lock first.

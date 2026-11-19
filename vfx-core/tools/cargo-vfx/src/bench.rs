@@ -10,11 +10,11 @@ use std::time::Instant;
 use crate::error::{Error, Result};
 use crate::{env_or, run as run_cmd};
 
-pub(crate) const USAGE: &str = "usage: cargo vfx bench CLIP [--preset NAME]... [--depth 8|float] [--runs N] [--cpu] [--reference DIR]
+pub(crate) const USAGE: &str =
+    "usage: cargo vfx bench CLIP [--preset NAME]... [--depth 8|float] [--runs N] [--reference DIR]
   --preset     overlay, overlay-faces, show, show-faces, 1.1 (the first four)
   --depth      one depth (both)
   --runs       runs pooled per row (2)
-  --cpu        the CLI's --cpu path: on the CPU, every frame fresh except in the kept 1.1 look
   --reference  an earlier run's folder of frame hashes on the same clip (target/bench/COMMIT), for
                the Matches column; it has to hold every row this run prints";
 
@@ -79,7 +79,6 @@ struct Options {
     presets: Vec<usize>,
     depths: Vec<usize>,
     runs: usize,
-    cpu: bool,
     reference: Option<String>,
 }
 
@@ -89,7 +88,6 @@ fn parse(args: &[String]) -> Result<Options> {
         presets: Vec::new(),
         depths: vec![0, 1],
         runs: 2,
-        cpu: false,
         reference: None,
     };
     let mut it = args.iter();
@@ -120,7 +118,6 @@ fn parse(args: &[String]) -> Result<Options> {
                     .filter(|&n| n > 0)
                     .ok_or(Error::InvalidRuns)?
             }
-            "--cpu" => o.cpu = true,
             "--reference" => o.reference = Some(value()?.clone()),
             clip if !clip.starts_with('-') && o.clip.is_empty() => o.clip = clip.to_owned(),
             other => return Err(Error::BenchUnknownArgument(other.to_owned())),
@@ -155,7 +152,7 @@ pub fn run(args: &[String], root: &Path, target: &Path) -> Result<()> {
         .join("release")
         .join(format!("segcam-motion{}", std::env::consts::EXE_SUFFIX));
     let bench = target.join("bench");
-    let hashes = bench.join(hash_folder(&head_commit(root), tree_is_dirty(root), o.cpu));
+    let hashes = bench.join(hash_folder(&head_commit(root), tree_is_dirty(root)));
     fs::create_dir_all(&hashes).map_err(Error::file(&hashes))?;
 
     let raw = bench.join("frames.argb");
@@ -231,9 +228,6 @@ impl Row {
             .args(depth_args);
         if preset_args.contains(&"--keep") {
             cmd.args(["--fps", rate]);
-        }
-        if o.cpu {
-            cmd.arg("--cpu");
         }
 
         let (mut first, mut rest) = (Vec::new(), Vec::new());
@@ -584,10 +578,9 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 /// A dirty tree must not overwrite its commit's hashes.
-fn hash_folder(commit: &str, dirty: bool, cpu: bool) -> String {
+fn hash_folder(commit: &str, dirty: bool) -> String {
     let dirty = if dirty { "-dirty" } else { "" };
-    let cpu = if cpu { "-cpu" } else { "" };
-    format!("{commit}{dirty}{cpu}")
+    format!("{commit}{dirty}")
 }
 
 fn command_stdout(program: &str, args: &[&str]) -> String {
@@ -746,10 +739,8 @@ mod tests {
 
     #[test]
     fn dirty_tree_gets_own_folder() {
-        assert_eq!(hash_folder("abc1234", false, false), "abc1234");
-        assert_eq!(hash_folder("abc1234", true, false), "abc1234-dirty");
-        assert_eq!(hash_folder("abc1234", false, true), "abc1234-cpu");
-        assert_eq!(hash_folder("abc1234", true, true), "abc1234-dirty-cpu");
+        assert_eq!(hash_folder("abc1234", false), "abc1234");
+        assert_eq!(hash_folder("abc1234", true), "abc1234-dirty");
     }
 
     #[test]

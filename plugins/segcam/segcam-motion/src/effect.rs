@@ -166,14 +166,15 @@ fn release_shared_faces() {
 }
 
 impl Default for SegcamMotion {
-    /// Draws Swarm on the GPU where there is one, unless `SEGCAM_GPU=0`.
+    /// Draws Swarm on the GPU, unless `SEGCAM_GPU=0`, which leaves Swarm undrawn.
     fn default() -> Self {
         Self::with_gpu(crate::gpu::enabled_by_env())
     }
 }
 
 impl SegcamMotion {
-    /// With `gpu` false, always on the CPU.
+    /// With `gpu` false, Swarm renders fail with [`RenderError::DeviceOpening`]; the other
+    /// outputs draw on the CPU either way.
     pub fn with_gpu(gpu: bool) -> Self {
         let mut renderer = IncrementalRenderer::default();
         renderer.use_gpu(gpu);
@@ -260,6 +261,8 @@ impl CpuEffect for SegcamMotion {
                 self.drew_into_texture = renderer.took_texture();
                 drawn?;
                 if !self.drew_into_texture {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _software = crate::gpu::software_upload_lock(&texture.gpu.device)?;
                     texture.write(Image::U8(View::from_pixels(&self.canvas, w, h)))?;
                 }
             }
@@ -419,7 +422,9 @@ mod tests {
             out
         };
         let other_clip: Vec<i32> = (0..8).map(|f| 120 - f * 12).collect();
-        let mut kept = SegcamMotion::with_gpu(false);
+        // A live render shows the input until the device is there.
+        crate::gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
+        let mut kept = SegcamMotion::with_gpu(true);
         let mut history = History::<u8>::default();
         history.resize(w, h);
         play(&mut kept, &mut history, &[10, 22, 34, 46, 58, 70, 82, 94]);
@@ -427,7 +432,7 @@ mod tests {
         assert!(kept.clear_history());
         let got = play(&mut kept, &mut history, &other_clip);
 
-        let mut fresh = SegcamMotion::with_gpu(false);
+        let mut fresh = SegcamMotion::with_gpu(true);
         let mut history = History::<u8>::default();
         history.resize(w, h);
         let want = play(&mut fresh, &mut history, &other_clip);

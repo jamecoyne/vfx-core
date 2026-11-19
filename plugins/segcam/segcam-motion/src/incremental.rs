@@ -27,9 +27,10 @@ use crate::motion::{self, LumaGrid, MotionSettings, Segmentation, ThresholdSetti
 use crate::pixel::{Argb, Channel, Depth, View, ViewMut};
 use crate::render::{
     AnalysisStep, DetectionMode, FaceParts, OutputMode, Pile, PileEntry, PixelRect, RenderSettings,
-    cut_frame_tiles, downsample, draw_output, fill_rect, history_frames,
+    downsample, draw_output, fill_rect, frame_tiles, history_frames,
 };
 use crate::swarm::{self, SwarmMetrics, Tile};
+use crate::swarm_pass::DrawError;
 
 /// What every cached frame shares; a change clears the whole history.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,6 +172,9 @@ pub struct IncrementalRenderer {
     /// The slot context this instance draws with when it isn't the process's.
     #[cfg(test)]
     test_slot_context: Option<&'static gpu::SlotContext>,
+    /// Renders act as a browser's, which can't read the swarm back.
+    #[cfg(test)]
+    test_in_browser: bool,
 }
 
 /// Holds a host's texture output ([`vfx_core::FrameOut::Texture`]) offered to one
@@ -284,8 +288,8 @@ static NO_SEGMENTS: Segmentation = Segmentation {
 };
 
 impl IncrementalRenderer {
-    /// Draws Swarm on the GPU where there is one, or always on the CPU. Off by default, so the
-    /// library's renders are the CPU's; the plugin and the CLI turn it on.
+    /// Lets Swarm draw on the GPU. Off by default, and while it is off Swarm renders fail
+    /// with [`RenderError::DeviceOpening`]. The other outputs draw on the CPU either way.
     pub fn use_gpu(&mut self, on: bool) {
         self.gpu_wanted = on;
         if !on {
@@ -326,6 +330,7 @@ impl IncrementalRenderer {
     fn set_drawer(&mut self, drawer: Option<Box<Drawer>>) {
         self.drawer = drawer;
         self.atlas.frames.clear();
+        self.atlas.cut.clear();
     }
 
     /// Offers the next render `texture` to draw into instead of its output. A swarm drawn on
@@ -395,6 +400,15 @@ impl IncrementalRenderer {
             return Ok(());
         }
         self.open_drawer_if_wanted(s);
+        // The tile cuts and the draw count against one render.
+        if let Some(drawer) = self.drawer.as_mut() {
+            drawer.begin_render(source.live());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let software = match &self.drawer {
+            Some(drawer) => drawer.software_render()?,
+            None => None,
+        };
         let (w, h) = (out.width, out.height);
         let history_format = HistoryFormat {
             width: w,
@@ -520,6 +534,7 @@ impl IncrementalRenderer {
         // time; under one it is checked again with the frames verified longest ago.
         let mut missing = BTreeSet::new();
         let mut drawn = Ok(());
+        let mut cut_frames = Vec::new();
         for frame in frames_to_read {
             let index = (frame - plan.window_start) as usize;
             let before = self.read_before(frame);
@@ -556,7 +571,9 @@ impl IncrementalRenderer {
                 let view = image.and_then(C::view);
                 let read = read.get();
                 self.note_pixels(&plan, frame, view.as_ref(), read, verify, &mut missing);
-                self.analyse_frame(&plan, frame, view.as_ref(), &missing);
+                if self.analyse_frame(&plan, frame, view.as_ref(), &missing) {
+                    cut_frames.push(frame);
+                }
                 if frame == number {
                     drawn = self.draw(s, count, number, view, out);
                 }
@@ -574,6 +591,13 @@ impl IncrementalRenderer {
         }
         if changed && all_verified {
             self.changes_found_at = self.budgeted_render_count;
+        }
+        // The tiles of a render that faulted may be unwritten, so a later render cuts them again.
+        if self.drawer.as_ref().is_some_and(|drawer| drawer.faulted()) {
+            for frame in &cut_frames {
+                self.atlas.frames.remove(frame);
+                self.atlas.cut.remove(frame);
+            }
         }
         // Under a budget note_pixels has already made a missing frame's
         // dependents stale before they were read. Doing it again here would
@@ -601,12 +625,16 @@ impl IncrementalRenderer {
         if swarm {
             self.release_undrawn_data(s, count, number, (w, h), oldest_held_frame);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(software) = software {
+            drawn = drawn.and(software.finish());
+        }
         drawn
     }
 
-    /// Renders draw on the CPU while the first device opens, or when there is no device.
-    /// After a loss, a live render fails until the slot has the next device. A render that
-    /// isn't live waits for the next device first, up to [`next_device_wait`].
+    /// A swarm render fails while there is no device, as the first one opens or after a
+    /// loss. A render that isn't live waits for the device first, up to
+    /// [`next_device_wait`].
     fn open_drawer_if_wanted(&mut self, s: &RenderSettings) {
         let mode_uses_gpu = s.mode == OutputMode::Swarm;
         // Read first, so a frame offered on a new device doesn't meet a drawer on the lost one.
@@ -620,15 +648,17 @@ impl IncrementalRenderer {
         if !(self.gpu_wanted && self.drawer.is_none() && mode_uses_gpu) {
             return;
         }
-        self.try_open_drawer();
+        let coming = self.try_open_drawer();
         #[cfg(not(target_arch = "wasm32"))]
-        if !self.source_is_live {
+        if !self.source_is_live && coming {
             self.wait_for_next_device();
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = coming;
     }
 
-    /// Polls the slot for up to [`next_device_wait`] for the next device after a loss. It
-    /// returns at once if an earlier wait timed out without a device.
+    /// Polls the slot for up to [`next_device_wait`] while a device is opening. It returns
+    /// at once if an earlier wait timed out without a device.
     #[cfg(not(target_arch = "wasm32"))]
     fn wait_for_next_device(&mut self) {
         if self.next_device_overdue {
@@ -639,18 +669,22 @@ impl IncrementalRenderer {
         #[cfg(not(test))]
         let wait = next_device_wait();
         let deadline = Instant::now() + wait;
-        while self.drawer.is_none() && self.awaiting_device {
+        while self.drawer.is_none() {
             if Instant::now() >= deadline {
                 self.next_device_overdue = true;
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
-            self.try_open_drawer();
+            if !self.try_open_drawer() {
+                return;
+            }
         }
     }
 
-    /// Makes a drawer if the slot has a device. It doesn't wait for one.
-    fn try_open_drawer(&mut self) {
+    /// Makes a drawer if the slot has a device. It doesn't wait for one, and says whether
+    /// one may still come: the slot is opening, or this instance lost its device and the
+    /// slot retries.
+    fn try_open_drawer(&mut self) -> bool {
         match self.slot_context().try_wait() {
             Ok(context) => {
                 if let Some(drawer) = Drawer::new(context) {
@@ -662,19 +696,16 @@ impl IncrementalRenderer {
                     }
                     self.set_drawer(Some(Box::new(drawer)));
                 }
+                self.drawer.is_none()
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Err(vfx_core::device::NoDevice::Opening | vfx_core::device::NoDevice::Lost(_)) => {}
+            Err(vfx_core::device::NoDevice::Opening | vfx_core::device::NoDevice::Lost(_)) => true,
             // The report says why the slot has no device, for instance when an adapter
-            // override found none, so the user who set it sees why it didn't take. After a
-            // loss, only a machine left with no hardware adapter draws on the CPU. A failed
+            // override found none, so the user who set it sees why it didn't take. A failed
             // open waits for the slot's retry. A failed pipeline build is not retried on
             // that device.
             #[cfg(not(target_arch = "wasm32"))]
             Err(why) => {
-                if matches!(why, vfx_core::device::NoDevice::SoftwareOnly(_)) {
-                    self.awaiting_device = false;
-                }
                 let message = why.to_string();
                 let failed_build = matches!(
                     why,
@@ -685,9 +716,10 @@ impl IncrementalRenderer {
                     eprintln!("segcam Motion: no GPU pipelines ({message})");
                 }
                 self.last_reported_fault = Some(message);
+                self.awaiting_device
             }
             #[cfg(target_arch = "wasm32")]
-            Err(()) => {}
+            Err(()) => false,
         }
     }
 
@@ -784,14 +816,15 @@ impl IncrementalRenderer {
     }
 
     /// Works out `frame`'s analysis and tiles if this render wants them and they
-    /// aren't kept, and keeps them in its record.
+    /// aren't kept, keeps them in its record, and cuts the tiles into the drawer's atlas.
+    /// Returns whether it cut them.
     fn analyse_frame<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
         frame: i64,
         view: Option<&View<C>>,
         missing: &BTreeSet<i64>,
-    ) {
+    ) -> bool {
         let s = plan.s;
         let swarm = s.mode == OutputMode::Swarm;
         let key = analysis_key(s, frame, plan.window_start);
@@ -802,7 +835,7 @@ impl IncrementalRenderer {
                 && frame == plan.number
                 && self.displayed_analysis_frame(s, plan.number, plan.window_start) == plan.number;
         if !wanted || self.is_cached(frame, &key, s) {
-            return;
+            return false;
         }
         let analysed = self
             .analyser
@@ -812,10 +845,18 @@ impl IncrementalRenderer {
             kept.record.analysis = Some(analysis);
             kept.stale = false;
         }
-        if let Some(tiles) = analysed.tiles {
-            kept.record.tiles = Some(tiles);
-            self.atlas.frames.remove(&frame);
-        }
+        let Some(tiles) = analysed.tiles else {
+            return false;
+        };
+        let tiles = &kept.record.tiles.insert(tiles).tiles;
+        self.atlas.frames.remove(&frame);
+        let Some(drawer) = self.drawer.as_deref_mut() else {
+            return false;
+        };
+        let faces = self.analyser.live_faces.found_in::<C>();
+        let sources = (view, faces.as_ref(), s.mirror, plan.canvas.1);
+        self.atlas.cut(frame, tiles, sources, drawer, plan.live);
+        true
     }
 
     /// Frames before `oldest_held_frame` can't be re-cut. Re-key their cached results to the
@@ -878,7 +919,7 @@ impl IncrementalRenderer {
             for (index, tile) in tiles.enumerate() {
                 if !visible.contains(&(frame, index)) {
                     tile.hidden = true;
-                    tile.pixels = Vec::new();
+                    tile.crop = None;
                 }
             }
         }
@@ -952,7 +993,10 @@ impl IncrementalRenderer {
         self.drew_on_gpu = Some(false);
         self.update_face_readings(s, number, number - count as i64 + 1);
         let drawn = self.try_draw(s, count, number, frame, out);
-        if let Err(error) = &drawn {
+        // While there is no device, the report keeps why the slot has none.
+        if let Err(error) = &drawn
+            && !matches!(error, RenderError::DeviceOpening)
+        {
             let message = error.to_string();
             if self.last_reported_fault.as_ref() != Some(&message) {
                 eprintln!("segcam Motion: the GPU failed: {message}");
@@ -1014,7 +1058,7 @@ impl IncrementalRenderer {
             .map(str::to_owned);
         report.readings = self.readings.clone();
         report.gpu_fault = self.last_reported_fault.clone();
-        report.atlas_full = self.atlas.oldest_frame.is_some();
+        report.atlas_full = self.atlas.evicted_before.is_some();
         report
     }
 
@@ -1027,13 +1071,12 @@ impl IncrementalRenderer {
         out: &mut ViewMut<C>,
     ) -> Result<(), RenderError> {
         let Some(mut drawer) = self.drawer.take() else {
-            if self.awaiting_device && self.gpu_wanted && s.mode == OutputMode::Swarm {
+            if s.mode == OutputMode::Swarm {
                 return Err(RenderError::DeviceOpening);
             }
             self.draw_cpu(s, count, number, frame, out);
             return Ok(());
         };
-        drawer.begin_render(self.source_is_live);
         let drawn = self.draw_gpu(&mut drawer, s, count, number, frame, out);
         self.drawer = Some(drawer);
         // The slot's loss thread skips an instance that is rendering, so this render drops
@@ -1057,9 +1100,8 @@ impl IncrementalRenderer {
         out: &mut ViewMut<C>,
     ) {
         let window_start = number - count as i64 + 1;
-        let pile = build_pile(&self.kept, s, count, number, out.width, out.height);
         let (analysis_frame, motion) = self.displayed_analysis(s, number, window_start);
-        draw_output(out, s, frame, motion, analysis_frame, pile.visible());
+        draw_output(out, s, frame, motion, analysis_frame);
     }
 
     /// The frame whose analysis frame `number` displays: the last analysed, or `number` itself
@@ -1098,35 +1140,29 @@ impl IncrementalRenderer {
         frame: Option<View<C>>,
         out: &mut ViewMut<C>,
     ) -> Result<(), RenderError> {
-        let window_start = number - count as i64 + 1;
         let (w, h) = (out.width, out.height);
-        // A canvas over the device's limits draws on the CPU, because no render could
-        // ever draw it on the GPU.
-        if s.mode != OutputMode::Swarm || !drawer.fits::<C>((w, h)) {
+        if s.mode != OutputMode::Swarm {
             self.draw_cpu(s, count, number, frame, out);
             return Ok(());
+        }
+        // No render could ever draw a canvas over the device's limits.
+        if !drawer.fits::<C>((w, h)) {
+            return Err(RenderError::OutOfMemory);
         }
         let into_texture = self.can_draw_into_texture::<C>(drawer, (w, h));
         let m = SwarmMetrics::new(h);
         let shadow = swarm::shadow_kernel(m.scale);
         let pile = build_pile(&self.kept, s, count, number, w, h);
         let mut visible: Vec<PileEntry> = pile.visible_entries().collect();
+        self.atlas.remove_evicted(&mut visible);
+        let window_start = number - count as i64 + 1;
         self.atlas
-            .leave_out_dropped(&mut visible, self.source_is_live);
-        let live = self.source_is_live;
-        // With no windows both paths draw the same picture, and the CPU's
-        // costs nothing next to a readback.
-        let no_windows = visible.is_empty() && !into_texture;
-        if no_windows
-            || !self
-                .atlas
-                .place(&self.kept, &visible, drawer, (w, h), live)?
-        {
-            let motion =
-                cached_analysis(&self.kept, number, &analysis_key(s, number, window_start))
-                    .unwrap_or(&NO_SEGMENTS);
-            let windows = visible.iter().map(|p| p.tile);
-            draw_output(out, s, frame, motion, number, windows);
+            .retain_analysed(&frames_to_analyse(s, number, window_start));
+        // With no windows the backdrop is the picture, and the CPU's costs nothing next to
+        // a readback. The render still fails on a fault in its cuts.
+        if visible.is_empty() && !into_texture {
+            drawer.check_device_faults()?;
+            draw_output(out, s, frame, &NO_SEGMENTS, number);
             return Ok(());
         }
         let windows = visible.iter().filter_map(|p| {
@@ -1139,29 +1175,31 @@ impl IncrementalRenderer {
             self.drew_on_gpu = Some(true);
             return Ok(());
         }
-        // Browsers can't wait for a readback, so a swarm draws on the CPU there
-        // when it can't draw into the host's texture. That happens with a pixels output,
-        // or with a texture of another size or on another device.
-        #[cfg(target_arch = "wasm32")]
-        {
-            let motion =
-                cached_analysis(&self.kept, number, &analysis_key(s, number, window_start))
-                    .unwrap_or(&NO_SEGMENTS);
-            draw_output(
-                out,
-                s,
-                frame,
-                motion,
-                number,
-                visible.iter().map(|p| p.tile),
-            );
+        // Browsers can't wait for a readback, so a pixels output, or a texture of another
+        // size or on another device, fails the render there.
+        if !self.reads_back() {
+            return Err(RenderError::Internal(Box::new(
+                DrawError::NoReadbackInBrowser,
+            )));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             drawer.draw_swarm(out, windows, frame.as_ref(), s, &shadow)?;
             self.drew_on_gpu = Some(true);
         }
+        #[cfg(target_arch = "wasm32")]
+        drop(windows);
         Ok(())
+    }
+
+    /// Whether a swarm drawn on the GPU can be read back into a pixels output: everywhere
+    /// but in a browser.
+    fn reads_back(&self) -> bool {
+        #[cfg(test)]
+        if self.test_in_browser {
+            return false;
+        }
+        cfg!(not(target_arch = "wasm32"))
     }
 
     /// Clears every frame. Dropping the allocations frees their atlas space; the drawer keeps its
@@ -1172,12 +1210,13 @@ impl IncrementalRenderer {
         self.analyser.live_faces.forget();
     }
 
-    /// Whether `frame` has cached motion and, for the swarm, tiles, none of it
-    /// stale.
+    /// Whether `frame` has cached motion and, for the swarm, tiles cut on the current
+    /// drawer, none of it stale.
     fn is_cached(&self, frame: i64, key: &AnalysisKey, s: &RenderSettings) -> bool {
+        let cut = self.drawer.is_none() || self.atlas.cut.contains(&frame);
         fresh_analysis(&self.kept, frame, key).is_some()
             && (s.mode != OutputMode::Swarm
-                || cached_tiles(&self.kept, frame, key, s.mirror).is_some())
+                || cached_tiles(&self.kept, frame, key, s.mirror).is_some() && cut)
     }
 
     /// Whether a render under a fetch budget found `frame` missing and it hasn't
@@ -1214,6 +1253,7 @@ impl IncrementalRenderer {
                 kept.record.tiles = None;
             }
             self.atlas.frames.remove(&later);
+            self.atlas.cut.remove(&later);
         }
     }
 
@@ -1272,6 +1312,7 @@ impl IncrementalRenderer {
     fn retain_frames(&mut self, frames: RangeInclusive<i64>) {
         self.kept.retain(|f, _| frames.contains(f));
         self.atlas.frames.retain(|f, _| frames.contains(f));
+        self.atlas.cut.retain(|f| frames.contains(f));
     }
 }
 
@@ -1388,7 +1429,7 @@ impl Analyser {
         motion
     }
 
-    /// Cuts `frame`'s windows out of its pixels.
+    /// Lays out `frame`'s windows, to be cut from its pixels.
     fn cut_tiles<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
@@ -1406,10 +1447,11 @@ impl Analyser {
             .live_faces
             .windows_leave_before(next_analysis, plan.trail_len);
         let include_reused_faces = plan.trail_len <= s.analysis_step.every || held_windows_leaving;
-        let tiles = cut_frame_tiles(
+        let size = |v: &View<'_, C>| (v.width, v.height);
+        let tiles = frame_tiles(
             motion,
-            view,
-            self.live_faces.found_in::<C>().as_ref(),
+            view.map(size),
+            self.live_faces.found_in::<C>().as_ref().map(size),
             frame,
             plan.canvas,
             s.mirror,
@@ -1431,69 +1473,73 @@ impl Analyser {
 #[derive(Default)]
 struct AtlasPlacements {
     frames: BTreeMap<i64, AtlasAllocation>,
-    /// A live render out of atlas stops drawing frames older than this.
-    oldest_frame: Option<i64>,
+    /// The frames whose tiles were cut on the current drawer, placed or not.
+    cut: BTreeSet<i64>,
+    /// Frames before this lost their room when the atlas was full, and aren't drawn.
+    evicted_before: Option<i64>,
 }
 
 impl AtlasPlacements {
-    /// Takes out the windows a live render gave up for space, until the trail has moved past them.
-    /// Only a live render goes without windows, and a live stream can end with some left out.
-    fn leave_out_dropped(&mut self, visible: &mut Vec<PileEntry>, live: bool) {
-        if !live {
-            self.oldest_frame = None;
-        }
-        if let Some(oldest) = self.oldest_frame {
-            let dropping = visible.iter().any(|p| p.frame < oldest);
-            visible.retain(|p| p.frame >= oldest);
-            if !dropping {
-                self.oldest_frame = None;
+    /// Removes from `visible` the windows of evicted frames. Once none are visible, the
+    /// eviction ends.
+    fn remove_evicted(&mut self, visible: &mut Vec<PileEntry>) {
+        if let Some(first_kept) = self.evicted_before {
+            let any_evicted = visible.iter().any(|p| p.frame < first_kept);
+            visible.retain(|p| p.frame >= first_kept);
+            if !any_evicted {
+                self.evicted_before = None;
             }
         }
     }
 
-    /// Gives every frame with a `visible` window a place, newest first, and only those keep one.
-    /// `false` when a render that may be exported doesn't fit: it has to be exact, so it draws on
-    /// the CPU and frames leaving the trail free space for the next. A CPU draw would stall a
-    /// `live` render, so that one gives up its oldest windows instead, or waits a render for a
-    /// growing atlas.
-    fn place(
+    /// Frees the room of every frame not in `analysed`, the frames a render analyses. A frame
+    /// that a later render analyses again is read and cut again.
+    fn retain_analysed(&mut self, analysed: &BTreeSet<i64>) {
+        self.frames.retain(|f, _| analysed.contains(f));
+        self.cut.retain(|f| analysed.contains(f));
+    }
+
+    /// Cuts frame `frame`'s `tiles` into `drawer`'s atlas from `view`, or from `faces` for
+    /// tiles from faces, flipped when `mirrored`, with title bars for `canvas_height`.
+    /// With the atlas full it evicts the oldest frames, or this one if it is the oldest; a
+    /// browser's growing atlas leaves this frame out. A render that isn't `live` logs the
+    /// first eviction of the process.
+    fn cut<C: Channel>(
         &mut self,
-        kept: &BTreeMap<i64, KeptFrame>,
-        visible: &[PileEntry],
+        frame: i64,
+        tiles: &[Tile],
+        (view, faces, mirrored, canvas_height): (Option<&View<C>>, Option<&View<C>>, bool, i32),
         drawer: &mut Drawer,
-        canvas: (i32, i32),
         live: bool,
-    ) -> Result<bool, RenderError> {
-        let wanted: BTreeSet<i64> = visible.iter().map(|p| p.frame).collect();
-        self.frames.retain(|f, _| wanted.contains(f));
-        for &f in wanted.iter().rev() {
-            if self.frames.contains_key(&f) || self.oldest_frame.is_some_and(|oldest| f < oldest) {
-                continue;
-            }
-            let Some(cut) = kept.get(&f).and_then(|k| k.record.tiles.as_ref()) else {
-                continue;
-            };
-            loop {
-                if let Some(allocation) = drawer.upload_tiles(&cut.tiles, canvas)? {
-                    self.frames.insert(f, allocation);
-                    break;
-                }
-                if !live {
-                    return Ok(false);
-                }
-                if drawer.atlas_growing() {
-                    break;
-                }
-                let evicted = self.frames.keys().next().copied();
-                let Some(oldest) = evicted.filter(|&oldest| oldest < f) else {
-                    self.oldest_frame = Some(f + 1);
-                    break;
-                };
-                self.frames.remove(&oldest);
-                self.oldest_frame = Some(oldest + 1);
-            }
+    ) {
+        static REPORTED_FULL: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        self.cut.insert(frame);
+        if self.evicted_before.is_some_and(|kept| frame < kept) {
+            return;
         }
-        Ok(true)
+        loop {
+            if let Some(allocation) = drawer.cut_tiles(tiles, view, faces, mirrored, canvas_height)
+            {
+                self.frames.insert(frame, allocation);
+                return;
+            }
+            if drawer.atlas_growing() {
+                return;
+            }
+            if !live && !REPORTED_FULL.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "segcam Motion: the tile atlas is full, so the oldest windows are left out"
+                );
+            }
+            let evicted = self.frames.keys().next().copied();
+            let Some(oldest) = evicted.filter(|&oldest| oldest < frame) else {
+                self.evicted_before = Some(frame + 1);
+                return;
+            };
+            self.frames.remove(&oldest);
+            self.evicted_before = Some(oldest + 1);
+        }
     }
 }
 
@@ -1727,6 +1773,14 @@ mod tests {
             .collect()
     }
 
+    /// An instance that draws the swarm on the process's device, once it has opened.
+    fn renderer() -> IncrementalRenderer {
+        gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
+        let mut renderer = IncrementalRenderer::default();
+        renderer.use_gpu(true);
+        renderer
+    }
+
     fn swarm_settings() -> RenderSettings {
         RenderSettings {
             mode: OutputMode::Swarm,
@@ -1797,7 +1851,7 @@ mod tests {
         let frames = crossing();
         let s = swarm_settings();
         let needed = crate::previous_frames_needed(&s) as usize;
-        let mut kept = IncrementalRenderer::default();
+        let mut kept = renderer();
         for n in 0..6 {
             render(&mut kept, &frames, n);
         }
@@ -1813,7 +1867,7 @@ mod tests {
                 .unwrap();
             assert_eq!(source.reads, 1, "frame {n}");
         }
-        let fresh = render(&mut IncrementalRenderer::default(), &frames, 13);
+        let fresh = render(&mut renderer(), &frames, 13);
         assert!(render(&mut kept, &frames, 13) == fresh);
     }
 
@@ -1825,7 +1879,7 @@ mod tests {
         let s = swarm_settings();
         let needed = crate::previous_frames_needed(&s) as usize;
         let play = |repeats: usize| {
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             let mut history = vfx_core::cpu::History::<u8>::default();
             history.resize(W, H);
             let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
@@ -1859,7 +1913,7 @@ mod tests {
         let frames = crossing();
         let s = with_faces(ALL_PARTS);
         let needed = crate::previous_frames_needed(&s) as usize;
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         for n in [4, 7, 9] {
             let clip = &frames[n - needed.min(n)..=n];
             let mut source = OnlyNewestFrame {
@@ -1880,7 +1934,7 @@ mod tests {
         let frames = crossing();
         let s = with_faces(ALL_PARTS);
         let needed = crate::previous_frames_needed(&s) as usize;
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let consecutive = 4..frames.len();
         let mut calls = 0;
         for n in consecutive.clone() {
@@ -1902,7 +1956,7 @@ mod tests {
     #[test]
     fn later_frames_are_not_kept() {
         let frames = crossing();
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         render(&mut state, &frames, 10);
         render(&mut state, &frames, 2);
         assert!(state.kept.keys().all(|&frame| frame <= 2));
@@ -1954,7 +2008,7 @@ mod tests {
         let frames = crossing();
         let mut state = IncrementalRenderer {
             simulate_models_loading: true,
-            ..IncrementalRenderer::default()
+            ..renderer()
         };
         let mut history = vfx_core::cpu::History::<u8>::default();
         history.resize(W, H);
@@ -1982,7 +2036,7 @@ mod tests {
         let (done, finished) = std::sync::mpsc::channel();
         let renders = std::thread::spawn(move || {
             let frames = crossing();
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             let mut history = vfx_core::cpu::History::<u8>::default();
             history.resize(W, H);
             let before = crate::previous_frames_needed(&with_faces(ALL_PARTS)) as usize;
@@ -2011,7 +2065,7 @@ mod tests {
         let frames = crossing();
         let s = with_faces(ALL_PARTS);
         let before = crate::previous_frames_needed(&s) as usize;
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let mut history = vfx_core::cpu::History::<u8>::default();
         history.resize(W, H);
         let mut show = |state: &mut IncrementalRenderer, frame: &[Argb<u8>]| {
@@ -2066,7 +2120,7 @@ mod tests {
         let frames = crossing();
         let s = with_faces(ALL_PARTS);
         let before = crate::previous_frames_needed(&s) as usize;
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let mut history = vfx_core::cpu::History::<u8>::default();
         history.resize(W, H);
         let started = std::time::Instant::now();
@@ -2091,7 +2145,7 @@ mod tests {
     fn live_restart_drops_found_faces() {
         wait_for_models();
         let frames = crossing();
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let before = crate::previous_frames_needed(&with_faces(ALL_PARTS)) as usize;
         let mut history = vfx_core::cpu::History::<u8>::default();
         history.resize(W, H);
@@ -2134,7 +2188,7 @@ mod tests {
         wait_for_models();
         let models = crate::faces::lock_models();
         let frames = crossing();
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let face = motion::Blob {
             kind: motion::SegmentKind::Face,
             bounds: motion::NormRect {
@@ -2185,7 +2239,7 @@ mod tests {
         wait_for_models();
         let models = crate::faces::lock_models();
         let frames = crossing();
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let face = motion::Blob {
             kind: motion::SegmentKind::Face,
             ..motion::Blob::default()
@@ -2222,7 +2276,7 @@ mod tests {
     #[test]
     fn turning_faces_off_drops_held_faces() {
         let frames = crossing();
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let settings = with_faces(FaceParts::default());
         let before = crate::previous_frames_needed(&settings) as usize;
         let mut history = vfx_core::cpu::History::<u8>::default();
@@ -2246,6 +2300,53 @@ mod tests {
         assert!(!state.analyser.live_faces.holds_faces());
     }
 
+    /// A host's own history of frames, fixed once handed over, counting the frames read.
+    struct FixedFrames<'a> {
+        frames: &'a [Vec<Argb<u8>>],
+        reads: usize,
+    }
+
+    impl FrameSource for FixedFrames<'_> {
+        fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
+            self.reads += 1;
+            f(self
+                .frames
+                .get(index)
+                .map(|p| Image::U8(View::from_pixels(p, W, H))));
+        }
+
+        fn fixed(&self) -> bool {
+            true
+        }
+    }
+
+    /// With faces on, a fixed source's frames are read once. When analyses skip frames, the
+    /// face source of the trail's oldest analysis can lie before the trail for several
+    /// renders.
+    #[test]
+    fn faces_read_fixed_frames_once() {
+        wait_for_models();
+        let s = RenderSettings {
+            analysis_step: AnalysisStep { every: 2 },
+            ..with_faces(ALL_PARTS)
+        };
+        let frames = crossing();
+        let mut state = renderer();
+        for n in 0..frames.len() {
+            let mut source = FixedFrames {
+                frames: &frames[..=n],
+                reads: 0,
+            };
+            let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+            let view = &mut ViewMut::from_pixels(&mut out, W, H);
+            state
+                .render_frame(&s, &mut source, n + 1, n as i64, view)
+                .unwrap_or_else(|e| panic!("frame {n}: {e}"));
+            // The current frame, checked and then drawn, and nothing earlier.
+            assert!(source.reads <= 2, "frame {n} read {}", source.reads);
+        }
+    }
+
     /// Live renders that leave frames out, then an export from there: nothing of the live stretch
     /// reaches it, neither faces held nor frames analysed.
     #[test]
@@ -2255,7 +2356,7 @@ mod tests {
         let s = with_faces(ALL_PARTS);
         let needed = crate::previous_frames_needed(&s) as usize;
         let clip_to = |n: usize| &frames[n - needed.min(n)..=n];
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         for n in [6, 8, 10] {
             let clip = clip_to(n);
             let mut source = OnlyNewestFrame {
@@ -2289,10 +2390,7 @@ mod tests {
             };
             let exported = render(&mut state);
             assert!(!state.analyser.live_faces.holds_faces());
-            assert!(
-                exported == render(&mut IncrementalRenderer::default()),
-                "frame {n}"
-            );
+            assert!(exported == render(&mut renderer()), "frame {n}");
         }
     }
 
@@ -2329,19 +2427,22 @@ mod tests {
             ],
             ..Segmentation::default()
         };
-        let tiles = cut_frame_tiles(
-            &motion,
-            Some(&View::from_pixels(&current, W, H)),
-            Some(&View::from_pixels(&found_in, W, H)),
-            0,
-            (W, H),
-            false,
-            false,
+        let size = Some((W, H));
+        let tiles = frame_tiles(&motion, size, size, 0, (W, H), false, false);
+        let _lock = gpu_test_lock();
+        let dev = own_device();
+        let mut pass = crate::swarm_pass::SwarmPass::new(dev.swarm.clone());
+        let (current, found_in) = (
+            View::from_pixels(&current, W, H),
+            View::from_pixels(&found_in, W, H),
         );
-        let reds: Vec<u8> = tiles
-            .iter()
-            .map(|t| bytemuck::cast_slice::<_, u8>(&t.pixels)[1])
-            .collect();
+        let placed = pass
+            .cut_tiles(&tiles, Some(&current), Some(&found_in), false, H)
+            .expect("the atlas has room");
+        let reds = Vec::from_iter(placed.slots.iter().map(|slot| {
+            let at = slot.tile_at().expect("a tile with pixels");
+            pass.read_tile_texels(at, (1, 1))[0][1]
+        }));
         assert_eq!(
             reds,
             [200, 50],
@@ -2380,10 +2481,18 @@ mod tests {
             ..Segmentation::default()
         };
         let titles = |reused| {
-            cut_frame_tiles(&motion, Some(&view), None, 4, (W, H), false, reused)
-                .iter()
-                .map(|t| t.title.strip_prefix("LO.FI.SCI.FI ").unwrap().to_owned())
-                .collect::<Vec<_>>()
+            frame_tiles(
+                &motion,
+                Some((view.width, view.height)),
+                None,
+                4,
+                (W, H),
+                false,
+                reused,
+            )
+            .iter()
+            .map(|t| t.title.strip_prefix("LO.FI.SCI.FI ").unwrap().to_owned())
+            .collect::<Vec<_>>()
         };
         let stack = [
             "face#4.3",
@@ -2408,7 +2517,7 @@ mod tests {
         let frames = crossing();
         let mut state = IncrementalRenderer {
             simulate_models_loading: true,
-            ..IncrementalRenderer::default()
+            ..renderer()
         };
         assert!(face_detection_calls_in(&mut state, &mut Frames(&frames[..1]), 1, 0) > 0);
     }
@@ -2420,7 +2529,7 @@ mod tests {
 
     /// An instance drawing every swarm render on `dev`.
     fn on_device(dev: &Arc<gpu::GpuContext>) -> IncrementalRenderer {
-        let mut on_gpu = IncrementalRenderer::default();
+        let mut on_gpu = renderer();
         on_gpu.use_drawer(gpu::Drawer::new(dev.clone()).expect("a drawer on a working device"));
         on_gpu
     }
@@ -2472,7 +2581,7 @@ mod tests {
             let slot_context = gpu::test_slot_context();
             let first = gpu::wait_for_context(slot_context);
             let frames = crossing();
-            let mut cpu = IncrementalRenderer::default();
+            let mut cpu = renderer();
             let mut state = IncrementalRenderer {
                 test_slot_context: Some(slot_context),
                 test_next_device_wait: Some(Duration::ZERO),
@@ -2670,12 +2779,12 @@ mod tests {
                 "the lost device is still held"
             );
             let frames = crossing();
-            let mut renderer = idle.lock();
-            let after = render(&mut renderer, &frames, 7);
-            assert_eq!(drawn(&renderer), 1, "not drawn on the next device");
-            let cpu = render(&mut IncrementalRenderer::default(), &frames, 7);
+            let mut on_next = idle.lock();
+            let after = render(&mut on_next, &frames, 7);
+            assert_eq!(drawn(&on_next), 1, "not drawn on the next device");
+            let fresh = render(&mut renderer(), &frames, 7);
             assert!(
-                within_gpu_bound(&cpu, &after),
+                within_gpu_bound(&fresh, &after),
                 "the trail on the next device"
             );
         }
@@ -2780,8 +2889,8 @@ mod tests {
     }
 
     /// Renders once on an instance whose slot fails every open, and returns the instance
-    /// with the frame.
-    fn render_without_adapter() -> (IncrementalRenderer, Vec<Argb<u8>>) {
+    /// with the render's result.
+    fn render_without_adapter() -> (IncrementalRenderer, Result<Vec<Argb<u8>>, RenderError>) {
         let slot: &'static vfx_core::device::DeviceSlot =
             Box::leak(Box::new(vfx_core::device::DeviceSlot::new(|_| {
                 Err(vfx_core::device::NoDevice::NoAdapter(
@@ -2795,38 +2904,33 @@ mod tests {
         failed.use_gpu(true);
         assert!(slot.wait().is_err());
         let frames = crossing();
-        let pixels = render(&mut failed, &frames, frames.len() - 1);
-        (failed, pixels)
+        let rendered = try_render(&mut failed, &frames, frames.len() - 1);
+        (failed, rendered)
     }
 
-    #[test]
-    fn failed_open_renders_like_cpu() {
-        let _lock = gpu_test_lock();
-        let (_, failed) = render_without_adapter();
-        let frames = crossing();
-        let reference = render(
-            &mut IncrementalRenderer::default(),
-            &frames,
-            frames.len() - 1,
-        );
-        assert!(failed == reference, "the render isn't the CPU's");
-    }
+    mod failed_open {
+        use super::*;
 
-    /// The slot retries for as long as the process runs, so the instance
-    /// keeps asking it.
-    #[test]
-    fn failed_open_keeps_gpu_wanted() {
-        let _lock = gpu_test_lock();
-        let (failed, _) = render_without_adapter();
-        assert!(failed.gpu_wanted, "the failure was final");
-    }
+        #[test]
+        fn swarm_returns_device_opening() {
+            let (_, rendered) = render_without_adapter();
+            assert!(matches!(rendered, Err(RenderError::DeviceOpening)));
+        }
 
-    #[test]
-    fn failed_open_reports_why() {
-        let _lock = gpu_test_lock();
-        let (failed, _) = render_without_adapter();
-        let fault = failed.report().gpu_fault.unwrap_or_default();
-        assert!(fault.contains("no GPU adapter"), "{fault:?}");
+        /// The slot retries for as long as the process runs, so the instance
+        /// keeps asking it.
+        #[test]
+        fn gpu_stays_wanted() {
+            let (failed, _) = render_without_adapter();
+            assert!(failed.gpu_wanted, "the failure was final");
+        }
+
+        #[test]
+        fn gpu_fault_names_missing_adapter() {
+            let (failed, _) = render_without_adapter();
+            let fault = failed.report().gpu_fault.unwrap_or_default();
+            assert!(fault.contains("no GPU adapter"), "{fault:?}");
+        }
     }
 
     /// A source whose [`FrameSource::with_frame`] is costly, and which holds frames in other bytes
@@ -3032,7 +3136,7 @@ mod tests {
                 .unwrap();
             pixels
         };
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         // Settled single steps, one of which the host doesn't take as a stream.
         render(&mut state, 0, false, budget);
         for n in 1..=40 {
@@ -3041,7 +3145,7 @@ mod tests {
         let mut differing = Vec::new();
         for n in [42, 43, 44, 45] {
             let got = render(&mut state, n, true, budget);
-            if got != render(&mut IncrementalRenderer::default(), n, false, None) {
+            if got != render(&mut renderer(), n, false, None) {
                 differing.push(n);
             }
         }
@@ -3077,7 +3181,7 @@ mod tests {
                 .unwrap();
             pixels
         };
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         for _ in 0..3 * catch_up_renders(&s, 4) {
             render(&mut state, &frames, 30, false, Some(4));
         }
@@ -3090,7 +3194,7 @@ mod tests {
         let mut matched_from = None;
         for n in 31..70 {
             let got = render(&mut state, &frames, n, true, Some(4));
-            let fresh = render(&mut IncrementalRenderer::default(), &frames, n, false, None);
+            let fresh = render(&mut renderer(), &frames, n, false, None);
             match (got == fresh, matched_from) {
                 (true, None) => matched_from = Some(n - 30),
                 (false, Some(_)) => matched_from = None,
@@ -3117,35 +3221,71 @@ mod tests {
         assert_eq!(drawn(&on_gpu), 1, "the render didn't draw on the GPU");
     }
 
-    /// An instance taken off the GPU mid sequence draws from then on what a CPU only instance
-    /// draws, byte for byte, from what it kept.
+    /// Frames whose read of frame `faulting` makes `dev` report a validation error, as a cut
+    /// that failed on the device would.
+    struct FaultingFrames<'a> {
+        frames: &'a [Vec<Argb<u8>>],
+        dev: &'a gpu::GpuContext,
+        faulting: usize,
+    }
+
+    impl FrameSource for FaultingFrames<'_> {
+        fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
+            if index == self.faulting {
+                self.dev.misuse();
+                let _ = self.dev.device.poll(wgpu::PollType::Poll);
+            }
+            f(self
+                .frames
+                .get(index)
+                .map(|p| Image::U8(View::from_pixels(p, W, H))));
+        }
+    }
+
+    /// Renders frame `n` of `frames`, the first `n + 1` of them, with a fault while frame
+    /// `n` is read.
+    fn render_faulting(
+        state: &mut IncrementalRenderer,
+        dev: &gpu::GpuContext,
+        frames: &[Vec<Argb<u8>>],
+        n: usize,
+    ) -> Result<(), RenderError> {
+        let s = swarm_settings();
+        let mut source = FaultingFrames {
+            frames: &frames[..=n],
+            dev,
+            faulting: n,
+        };
+        let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+        let view = &mut ViewMut::from_pixels(&mut out, W, H);
+        state.render_frame(&s, &mut source, n + 1, n as i64, view)
+    }
+
+    /// A render without windows fails on a fault in its cut.
     #[test]
-    fn disabling_gpu_mid_sequence_matches_cpu() {
+    fn faulted_cut_fails_render() {
         let _lock = gpu_test_lock();
         let dev = own_device();
         let frames = crossing();
-        let mut cpu = IncrementalRenderer::default();
-        let mut on_gpu = on_device(&dev);
-        for n in 0..frames.len() {
-            if n == 7 {
-                assert!(drawn(&on_gpu) > 0, "drawing on the GPU before the switch");
-                on_gpu.use_gpu(false);
-            }
-            let (a, b) = (
-                render(&mut cpu, &frames, n),
-                render(&mut on_gpu, &frames, n),
-            );
-            assert!(within_gpu_bound(&a, &b), "frame {n} is off the CPU's");
-            assert!(
-                n < 7 || a == b,
-                "frame {n} isn't the CPU's after the switch"
-            );
+        let mut state = on_device(&dev);
+        assert!(render_faulting(&mut state, &dev, &frames, 0).is_err());
+        assert!(!state.atlas.cut.contains(&0), "the faulted frame stays cut");
+    }
+
+    /// The next render recuts a frame whose cut faulted.
+    #[test]
+    fn faulted_cut_recuts_frame() {
+        let _lock = gpu_test_lock();
+        let dev = own_device();
+        let frames = crossing();
+        let mut state = on_device(&dev);
+        for n in 0..7 {
+            render(&mut state, &frames, n);
         }
-        assert!(
-            on_gpu.drawer().is_none(),
-            "the instance is still on the GPU"
-        );
-        assert!(dev.lost().is_none(), "the device was lost");
+        assert!(render_faulting(&mut state, &dev, &frames, 7).is_err());
+        assert!(!state.atlas.cut.contains(&7), "the faulted frame stays cut");
+        render(&mut state, &frames, 7);
+        assert!(state.atlas.frames.contains_key(&7), "frame 7 has no tiles");
     }
 
     /// Renders `crossing()` on the GPU while frame 7's readback times out. Returns frame 7's
@@ -3207,7 +3347,7 @@ mod tests {
             max_tiles: 2,
             ..RenderSettings::default()
         };
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         let mut history = vfx_core::cpu::History::<u8>::default();
         history.resize(W, H);
         let before = crate::previous_frames_needed(&s) as usize;
@@ -3228,7 +3368,7 @@ mod tests {
             .filter_map(|(_, kept)| kept.record.tiles.as_ref())
             .flat_map(|cut| &cut.tiles)
             .collect();
-        let with_pixels = tiles.iter().filter(|t| !t.pixels.is_empty()).count();
+        let with_pixels = tiles.iter().filter(|t| t.crop.is_some()).count();
         assert!(tiles.len() > 2, "the clip spawned too few tiles");
         assert!(with_pixels <= 2, "{with_pixels} tiles keep their pixels");
     }
@@ -3242,7 +3382,7 @@ mod tests {
         let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
         drawer.limit_tile_atlas(64, 64);
         let initial_texels = drawer.atlas_texels().0;
-        let mut on_gpu = IncrementalRenderer::default();
+        let mut on_gpu = renderer();
         on_gpu.use_drawer(drawer);
         for n in 0..frames.len() {
             render(&mut on_gpu, &frames, n);
@@ -3258,7 +3398,7 @@ mod tests {
         assert_eq!(drawer.atlas_texels(), (grown_texels, grown_texels));
 
         let drawn_before = drawn(&on_gpu);
-        let mut cpu = IncrementalRenderer::default();
+        let mut cpu = renderer();
         for n in 0..frames.len() {
             let (a, b) = (
                 render(&mut cpu, &frames, n),
@@ -3274,8 +3414,7 @@ mod tests {
         );
     }
 
-    /// A CPU draw stalls a live render, so one out of atlas keeps drawing on the GPU, with fewer
-    /// windows.
+    /// A live render out of atlas keeps drawing on the GPU, with fewer windows.
     #[test]
     fn live_full_atlas_drops_oldest_windows_on_gpu() {
         let _lock = gpu_test_lock();
@@ -3284,7 +3423,7 @@ mod tests {
         let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
         // Room for a few frames' tiles, and no more.
         drawer.limit_tile_atlas(64, 2);
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         state.use_drawer(drawer);
         let s = RenderSettings {
             mode: OutputMode::Swarm,
@@ -3305,7 +3444,10 @@ mod tests {
                 .render_frame(&s, &mut history, count, n as i64, view)
                 .unwrap();
         }
-        assert!(state.atlas.oldest_frame.is_some(), "the atlas never filled");
+        assert!(
+            state.atlas.evicted_before.is_some(),
+            "the atlas never filled"
+        );
         // Frame 0 has no windows, so it draws on the CPU.
         let with_windows = frames.len() as u64 - 1;
         assert_eq!(drawn(&state), with_windows, "a render left the GPU");
@@ -3316,65 +3458,24 @@ mod tests {
         );
     }
 
-    /// What a live render left out for want of atlas space comes back in the first render that
-    /// may be exported.
+    /// A render that may be exported gives up its oldest windows for room too, and stays on
+    /// the GPU.
     #[test]
-    fn exact_render_after_full_atlas_has_every_window() {
+    fn full_atlas_export_stays_on_gpu() {
         let _lock = gpu_test_lock();
         let dev = own_device();
         let frames = crossing();
         let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
         drawer.limit_tile_atlas(64, 2);
-        let mut state = IncrementalRenderer::default();
+        let mut state = renderer();
         state.use_drawer(drawer);
-        let s = swarm_settings();
-        let needed = crate::previous_frames_needed(&s) as usize;
-        let mut history = vfx_core::cpu::History::<u8>::default();
-        history.resize(W, H);
-        let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
-        for (n, frame) in frames.iter().enumerate() {
-            history.push_slot(needed, 1).copy_from_slice(frame);
-            let count = history.len();
-            let view = &mut ViewMut::from_pixels(&mut out, W, H);
-            state
-                .render_frame(&s, &mut history, count, n as i64, view)
-                .unwrap();
-        }
-        assert!(state.atlas.oldest_frame.is_some(), "the atlas never filled");
-        let n = frames.len() - 1;
-        let after = render(&mut state, &frames, n);
-        let fresh = render(&mut IncrementalRenderer::default(), &frames, n);
-        assert!(within_gpu_bound(&fresh, &after));
-        assert_eq!(state.atlas.oldest_frame, None);
-    }
-
-    /// An atlas too small for the trail draws the renders it can't hold on the CPU, and the
-    /// GPU draws again once the trail moves on; the instance never leaves it.
-    #[test]
-    fn full_atlas_falls_back_for_one_render() {
-        let _lock = gpu_test_lock();
-        let dev = own_device();
-        let frames = crossing();
-        let mut cpu = IncrementalRenderer::default();
-        let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
-        // Room for a few frames' tiles, and no more.
-        drawer.limit_tile_atlas(64, 2);
-        let mut on_gpu = IncrementalRenderer::default();
-        on_gpu.use_drawer(drawer);
+        let mut filled = false;
         for n in 0..frames.len() {
-            let (a, b) = (
-                render(&mut cpu, &frames, n),
-                render(&mut on_gpu, &frames, n),
-            );
-            assert!(within_gpu_bound(&a, &b), "frame {n} is off the CPU's");
+            render(&mut state, &frames, n);
+            filled |= state.report().atlas_full;
         }
-        let drawn = drawn(&on_gpu);
-        assert!(drawn > 0, "nothing was drawn on the GPU");
-        assert!(
-            drawn < frames.len() as u64,
-            "every frame fit the atlas: the test proves nothing"
-        );
-        assert!(on_gpu.drawer().is_some(), "the instance left the GPU");
+        assert!(filled, "the atlas never filled");
+        assert!(state.drawer().is_some(), "the instance left the GPU");
         assert!(dev.lost().is_none(), "the device was lost");
     }
 
@@ -3386,8 +3487,8 @@ mod tests {
             let s = swarm_settings();
             let frames = crossing();
             let n = frames.len() - 1;
-            let (cold, _) = render_converting(&mut IncrementalRenderer::default(), &frames, n);
-            let mut state = IncrementalRenderer::default();
+            let (cold, _) = render_converting(&mut renderer(), &frames, n);
+            let mut state = renderer();
             // Only the first render reads past the budget, for its frame's
             // background of 4; once that is kept every render keeps to 2.
             let renders = (1..=catch_up_renders(&s, 2)).find(|&r| {
@@ -3422,7 +3523,7 @@ mod tests {
             let frames: Vec<_> = (0..80).map(|f| crossing()[f % 14].clone()).collect();
             let n = 60;
             let start = n - crate::previous_frames_needed(&s) as usize;
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             let render = render_budgeted(&mut state, &s, &frames, n, 8);
             let background: BTreeSet<usize> = (n - 16..n).map(|f| f - start).collect();
             assert!(
@@ -3452,7 +3553,7 @@ mod tests {
             let frames: Vec<_> = (0..80).map(|f| crossing()[f % 14].clone()).collect();
             let n = 60;
             let start = n - crate::previous_frames_needed(&s) as usize;
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             let seek = render_budgeted(&mut state, &s, &frames, n, 4);
             let newest: BTreeSet<usize> = (n - 8..n).map(|f| f - start).collect();
             assert_eq!(seek.earlier, newest, "the newest 8 background frames");
@@ -3462,13 +3563,7 @@ mod tests {
                 kept.stale,
                 "frame {n} kept as done from part of its background"
             );
-            let cold = render_budgeted(
-                &mut IncrementalRenderer::default(),
-                &s,
-                &frames,
-                n,
-                usize::MAX,
-            );
+            let cold = render_budgeted(&mut renderer(), &s, &frames, n, usize::MAX);
             let renders = catch_up_renders(&s, 4);
             let caught_up = (1..=renders).any(|_| {
                 let render = render_budgeted(&mut state, &s, &frames, n, 4);
@@ -3491,19 +3586,13 @@ mod tests {
             let mut frames: Vec<_> = (0..40).map(|f| crossing()[f % 14].clone()).collect();
             let n = frames.len() - 1;
             let earlier = (crate::previous_frames_needed(&s) as usize).min(n);
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             let settled = (0..8).any(|_| {
                 render_budgeted(&mut state, &s, &frames, n, usize::MAX).converted == [earlier]
             });
             assert!(settled, "renders before the edit never settled");
             invert_red(&mut frames[..n]);
-            let cold = render_budgeted(
-                &mut IncrementalRenderer::default(),
-                &s,
-                &frames,
-                n,
-                usize::MAX,
-            );
+            let cold = render_budgeted(&mut renderer(), &s, &frames, n, usize::MAX);
             let renders = catch_up_renders(&s, 2);
             let mut converted = vec![0; earlier];
             let caught_up = (1..=renders).any(|_| {
@@ -3527,7 +3616,7 @@ mod tests {
             let s = swarm_settings();
             let mut frames = crossing();
             let n = frames.len() - 1;
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             let (before, _) = render_converting(&mut state, &frames, n);
             invert_red(&mut frames[..n]);
             let first = render_budgeted(&mut state, &s, &frames, n, 2);
@@ -3536,7 +3625,7 @@ mod tests {
                 first.pixels == before,
                 "the first check after the edit drew what was kept"
             );
-            let (cold, _) = render_converting(&mut IncrementalRenderer::default(), &frames, n);
+            let (cold, _) = render_converting(&mut renderer(), &frames, n);
             assert!(cold != before, "the edit changes the picture");
             let renders = catch_up_renders(&s, 2);
             let caught_up = (1..=renders).any(|_| {
@@ -3564,20 +3653,14 @@ mod tests {
             let mut frames: Vec<_> = (0..40).map(|f| crossing()[f % 14].clone()).collect();
             let n = frames.len() - 1;
             let start = n - (crate::previous_frames_needed(&s) as usize).min(n);
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             for _ in 0..2 * catch_up_renders(&s, 2) {
                 render_budgeted(&mut state, &s, &frames, n, 2);
             }
             let checked = render_budgeted(&mut state, &s, &frames, n, 2).earlier;
             let just_checked = start + checked.last().expect("a settled render checks");
             invert_red(&mut frames[just_checked..=just_checked]);
-            let cold = render_budgeted(
-                &mut IncrementalRenderer::default(),
-                &s,
-                &frames,
-                n,
-                usize::MAX,
-            );
+            let cold = render_budgeted(&mut renderer(), &s, &frames, n, usize::MAX);
             let renders = (1..=40)
                 .find(|_| render_budgeted(&mut state, &s, &frames, n, 2).pixels == cold.pixels);
             assert_eq!(renders, Some(27), "frame {just_checked} edited");
@@ -3595,14 +3678,8 @@ mod tests {
             };
             let frames = crossing();
             let n = frames.len() - 1;
-            let cold = render_budgeted(
-                &mut IncrementalRenderer::default(),
-                &s,
-                &frames,
-                n,
-                usize::MAX,
-            );
-            let mut state = IncrementalRenderer::default();
+            let cold = render_budgeted(&mut renderer(), &s, &frames, n, usize::MAX);
+            let mut state = renderer();
             let renders = catch_up_renders(&s, 2);
             let caught_up = (0..renders)
                 .any(|_| render_budgeted(&mut state, &s, &frames, n, 2).pixels == cold.pixels);
@@ -3645,7 +3722,7 @@ mod tests {
             let s = swarm_settings();
             let needed = crate::previous_frames_needed(&s) as usize;
             let n = frames.len() - 1;
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             render_budgeted(&mut state, &s, &frames, n - 4, usize::MAX);
             for t in n - 3..=n {
                 let clip = &frames[t - needed.min(t)..=t];
@@ -3659,7 +3736,7 @@ mod tests {
                     .render_frame(&s, &mut source, clip.len(), t as i64, view)
                     .unwrap();
             }
-            let (cold, _) = render_converting(&mut IncrementalRenderer::default(), &frames, n);
+            let (cold, _) = render_converting(&mut renderer(), &frames, n);
             let renders = catch_up_renders(&s, 2);
             let caught_up = (1..=renders).find(|_| {
                 let render = render_budgeted(&mut state, &s, &frames, n, 2);
@@ -3687,7 +3764,7 @@ mod tests {
                 n as i64,
                 "frame {n} reuses faces"
             );
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             render_budgeted(&mut state, &s, &frames, n, usize::MAX);
             let changed = RenderSettings {
                 motion: motion::MotionSettings {
@@ -3698,13 +3775,7 @@ mod tests {
             };
             render_budgeted(&mut state, &changed, &frames, n, 2);
             assert!(state.kept[&(n as i64)].stale, "frame {n} kept as done");
-            let cold = render_budgeted(
-                &mut IncrementalRenderer::default(),
-                &changed,
-                &frames,
-                n,
-                usize::MAX,
-            );
+            let cold = render_budgeted(&mut renderer(), &changed, &frames, n, usize::MAX);
             let renders = catch_up_renders(&changed, 2);
             let caught_up = (0..renders).any(|_| {
                 render_budgeted(&mut state, &changed, &frames, n, 2).pixels == cold.pixels
@@ -3838,77 +3909,53 @@ mod tests {
         }
     }
 
-    /// Renders `crossing()` on the GPU and on the CPU, with frame 7's canvas larger than
-    /// what the device reads back in one buffer.
-    struct Oversized {
-        /// Frame 7 as the CPU rendered it and as the GPU instance did.
-        cpu: Vec<Argb<u8>>,
-        gpu: Vec<Argb<u8>>,
-        /// Whether frame 7 counted as a GPU draw.
-        counted: bool,
-        /// Whether each frame after it drew on the GPU.
-        after: Vec<bool>,
-    }
-
-    fn render_oversized_frame() -> Oversized {
+    /// Renders `crossing()` with frame 7's canvas over the drawer's readback limit. Returns
+    /// frame 7's result and the GPU draws of the frames after it.
+    fn render_oversized_frame() -> (Result<Vec<Argb<u8>>, RenderError>, Vec<bool>) {
         let dev = own_device();
         let frames = crossing();
-        let mut cpu = IncrementalRenderer::default();
         let mut on_gpu = on_device(&dev);
         for n in 0..7 {
-            render(&mut cpu, &frames, n);
             render(&mut on_gpu, &frames, n);
         }
-        on_gpu
-            .drawer
-            .as_mut()
-            .expect("on the GPU")
-            .set_max_buffer_bytes(1024);
-        let before = drawn(&on_gpu);
-        let (cpu_frame, gpu_frame) = (
-            render(&mut cpu, &frames, 7),
-            render(&mut on_gpu, &frames, 7),
-        );
-        let counted = drawn(&on_gpu) > before;
-        on_gpu
-            .drawer
-            .as_mut()
-            .expect("on the GPU")
-            .set_max_buffer_bytes(u64::MAX);
-        let after: Vec<bool> = (8..frames.len())
-            .map(|n| {
-                let before = drawn(&on_gpu);
-                render(&mut on_gpu, &frames, n);
-                drawn(&on_gpu) > before
-            })
-            .collect();
-        Oversized {
-            cpu: cpu_frame,
-            gpu: gpu_frame,
-            counted,
-            after,
-        }
+        let drawer = on_gpu.drawer.as_mut().expect("on the GPU");
+        drawer.set_max_buffer_bytes(1024);
+        let oversized = try_render(&mut on_gpu, &frames, 7);
+        let drawer = on_gpu.drawer.as_mut().expect("on the GPU");
+        drawer.set_max_buffer_bytes(u64::MAX);
+        let after = Vec::from_iter((8..frames.len()).map(|n| {
+            let before = drawn(&on_gpu);
+            render(&mut on_gpu, &frames, n);
+            drawn(&on_gpu) > before
+        }));
+        (oversized, after)
     }
 
     #[test]
-    fn oversized_canvas_matches_cpu_render() {
+    fn oversized_canvas_fails_render() {
         let _lock = gpu_test_lock();
-        let frame = render_oversized_frame();
-        assert!(
-            !frame.counted,
-            "the oversized frame counts as drawn on the GPU"
-        );
-        assert!(
-            frame.cpu == frame.gpu,
-            "the oversized frame isn't the CPU's"
-        );
+        let (oversized, _) = render_oversized_frame();
+        assert!(matches!(oversized, Err(RenderError::OutOfMemory)));
     }
 
-    /// An oversized canvas doesn't fail the render, and the renders after it draw on the GPU.
+    /// A browser can't read the swarm back, so a render with windows and only a pixels
+    /// output fails, and the host shows its input.
+    #[test]
+    fn browser_pixels_output_fails_render() {
+        let frames = crossing();
+        let mut state = renderer();
+        state.test_in_browser = true;
+        let failed = (0..frames.len())
+            .map(|n| try_render(&mut state, &frames, n))
+            .find(Result::is_err);
+        assert!(matches!(failed, Some(Err(RenderError::Internal(_)))));
+    }
+
+    /// The renders after an oversized canvas draw on the GPU.
     #[test]
     fn oversized_canvas_keeps_gpu() {
         let _lock = gpu_test_lock();
-        let after = render_oversized_frame().after;
+        let (_, after) = render_oversized_frame();
         assert!(
             after.iter().all(|&on_gpu| on_gpu),
             "left the GPU: {after:?}"
@@ -3922,7 +3969,7 @@ mod tests {
         fn unchanged_converts_only_drawn_frame() {
             let frames = crossing();
             let n = frames.len() - 1;
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             let (first, _) = render_converting(&mut state, &frames, n);
             let (same, converted) = render_converting(&mut state, &frames, n);
             assert_eq!(same, first);
@@ -3934,7 +3981,7 @@ mod tests {
         fn earlier_edit_matches_cold_render() {
             let mut frames = crossing();
             let n = frames.len() - 1;
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             for _ in 0..2 {
                 render_converting(&mut state, &frames, n);
             }
@@ -3946,7 +3993,7 @@ mod tests {
                 assert!(!converted.contains(&3), "frames before it are unchanged");
                 let (again, converted) = render_converting(&mut state, &frames, n);
                 assert_eq!(converted, [n], "the change is taken in");
-                let mut fresh = IncrementalRenderer::default();
+                let mut fresh = renderer();
                 let (cold, _) = render_converting(&mut fresh, &frames, n);
                 assert_eq!(again, cold);
             }
@@ -4003,10 +4050,10 @@ mod tests {
         fn missing_frame_renders_like_cold_render() {
             let frames = crossing();
             let n = frames.len() - 1;
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             render_converting(&mut state, &frames, n);
             let after_gap = render_without_frame_4(&mut state, &frames, n);
-            let cold = render_without_frame_4(&mut IncrementalRenderer::default(), &frames, n);
+            let cold = render_without_frame_4(&mut renderer(), &frames, n);
             assert_eq!(after_gap, cold, "the missing frame counts as empty");
         }
 
@@ -4014,7 +4061,7 @@ mod tests {
         fn returned_frame_renders_as_before() {
             let frames = crossing();
             let n = frames.len() - 1;
-            let mut state = IncrementalRenderer::default();
+            let mut state = renderer();
             let (first, _) = render_converting(&mut state, &frames, n);
             render_without_frame_4(&mut state, &frames, n);
             let (back, _) = render_converting(&mut state, &frames, n);
@@ -4022,7 +4069,7 @@ mod tests {
         }
 
         fn cold_render(frames: &[Vec<Argb<u8>>], n: usize) -> Vec<Argb<u8>> {
-            render_converting(&mut IncrementalRenderer::default(), frames, n).0
+            render_converting(&mut renderer(), frames, n).0
         }
 
         /// A render of [`render_across_device_loss`]: its pixels, the frames it converted, the
@@ -4092,56 +4139,83 @@ mod tests {
             }
         }
 
-        /// A check that skips converting earlier frames can't hide what a lost device took with it:
-        /// the tiles are in RAM, so the new device's empty atlas fills from them and the whole trail
-        /// draws.
-        #[test]
-        fn new_device_fills_atlas_without_converting() {
-            let _lock = gpu_test_lock();
+        /// [`render_across_device_loss`], with the render before the loss checked: it reads
+        /// only the current frame and draws on the GPU within the bound of a cold render.
+        fn checked_device_loss() -> DeviceLoss {
             let loss = render_across_device_loss();
-            let cold = cold_render(&loss.frames, loss.n);
-            let n = loss.n;
-
             let on_first = &loss.on_first;
-            assert_eq!(on_first.converted, [n], "nothing changed");
+            assert_eq!(on_first.converted, [loss.n], "nothing changed");
             assert!(on_first.drawn > 0, "drawing on the GPU before the loss");
-            assert!(within_gpu_bound(&cold, &on_first.pixels));
-
-            let (failed, converted) = &loss.after_loss;
-            assert!(failed, "the render after the loss drew");
-            assert_eq!(converted, &[n], "the loss changed no frame");
-
-            assert!(loss.devices_differ);
-            let on_second = &loss.on_second;
-            assert_eq!(
-                on_second.converted,
-                [n],
-                "the new device needs no earlier frame"
+            let cold = cold_render(&loss.frames, loss.n);
+            assert!(
+                within_gpu_bound(&cold, &on_first.pixels),
+                "the draw before the loss"
             );
-            assert!(on_second.drawn > 0, "the instance stayed on the CPU");
-            assert_eq!(
-                on_second.draw,
-                Some(format!("GPU ({})", loss.second_adapter))
-            );
-            assert!(within_gpu_bound(&cold, &on_second.pixels));
+            assert!(loss.devices_differ, "the slot kept the lost device");
+            loss
         }
 
         #[test]
-        fn new_device_finds_earlier_edit() {
+        fn loss_fails_next_render() {
             let _lock = gpu_test_lock();
-            let DeviceLoss {
-                mut state,
-                mut frames,
-                n,
-                ..
-            } = render_across_device_loss();
-            frames[4][0].alpha ^= 1;
-            let (_, converted) = render_converting(&mut state, &frames, n);
-            assert!(converted.contains(&4), "the change on the new device");
-            assert!(!converted.contains(&3), "frames before it are unchanged");
-            let (edited, converted) = render_converting(&mut state, &frames, n);
-            assert_eq!(converted, [n], "the change is taken in");
-            assert!(within_gpu_bound(&cold_render(&frames, n), &edited));
+            let (failed, _) = checked_device_loss().after_loss;
+            assert!(failed, "the render after the loss drew");
+        }
+
+        /// The loss changed no frame, so the render after it reads only the current one.
+        #[test]
+        fn loss_changes_no_frame() {
+            let _lock = gpu_test_lock();
+            let loss = checked_device_loss();
+            assert_eq!(loss.after_loss.1, [loss.n]);
+        }
+
+        mod new_device {
+            use super::*;
+
+            /// A lost device takes the trail's tiles with it, so the new device reads the
+            /// trail's frames again and cuts them, and only those.
+            #[test]
+            fn recuts_trail() {
+                let _lock = gpu_test_lock();
+                let loss = checked_device_loss();
+                let trail = swarm_settings().trail_frames as usize;
+                let n = loss.n;
+                assert_eq!(loss.on_second.converted, Vec::from_iter(n + 1 - trail..=n));
+            }
+
+            /// The whole trail draws on the new device, within the GPU bound of a cold render.
+            #[test]
+            fn draws_trail() {
+                let _lock = gpu_test_lock();
+                let loss = checked_device_loss();
+                let cold = cold_render(&loss.frames, loss.n);
+                let on_second = &loss.on_second;
+                assert!(on_second.drawn > 0, "the instance stayed on the CPU");
+                assert_eq!(
+                    on_second.draw,
+                    Some(format!("GPU ({})", loss.second_adapter))
+                );
+                assert!(within_gpu_bound(&cold, &on_second.pixels));
+            }
+
+            #[test]
+            fn finds_earlier_edit() {
+                let _lock = gpu_test_lock();
+                let DeviceLoss {
+                    mut state,
+                    mut frames,
+                    n,
+                    ..
+                } = render_across_device_loss();
+                frames[4][0].alpha ^= 1;
+                let (_, converted) = render_converting(&mut state, &frames, n);
+                assert!(converted.contains(&4), "the change on the new device");
+                assert!(!converted.contains(&3), "frames before it are unchanged");
+                let (edited, converted) = render_converting(&mut state, &frames, n);
+                assert_eq!(converted, [n], "the change is taken in");
+                assert!(within_gpu_bound(&cold_render(&frames, n), &edited));
+            }
         }
     }
 }

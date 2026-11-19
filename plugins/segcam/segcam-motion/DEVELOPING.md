@@ -84,18 +84,18 @@ exactly still counts as one frame (`History::drop_repeat`), and its windows stay
 In Resolume on Windows the swarm draws straight into the texture Resolume shows
 (`FrameOut::Texture`), on the device the plugin shares with Resolume. Nothing is read back. The
 output is byte identical to the swarm read back. Every other output is drawn on the CPU and
-uploaded into that texture. So is the swarm until the first device is ready.
+uploaded into that texture.
 
 ### Device loss
 
 segcam draws on the core's device slot (`vfx_core::device`), which every effect in the plugin file
 shares. When the device is lost, the slot drops it and opens a new one.
 
-While there is no device:
+While there is no device, as the first one opens or after a loss:
 
 - A Swarm render returns a `RenderError` instead of a frame.
 - Live hosts show their input.
-- Editors (OpenFX, After Effects) wait for the next device, up to 30 s, and render the frame
+- Editors (OpenFX, After Effects) wait for the device, up to 30 s, and render the frame
   again. Resolve's playback does this too once it has dropped frames. So an export and playback
   draw every frame.
 - If that wait times out, later renders fail right away. They don't wait again until a device is
@@ -103,7 +103,9 @@ While there is no device:
 
 On the next device:
 
-- The analysis records are kept in RAM, so the first frame draws the whole trail.
+- The trail's tiles were on the lost device. The analysis records are kept in RAM, so an editor
+  reads the trail's frames again and cuts their tiles, and its first frame draws the whole trail.
+  A live host can't hand earlier frames over again, so its trail fills from new frames.
 - segcam builds its pipelines with the core's `DeviceBuild`, on a thread of its own. A build that
   fails is not retried on that device.
 
@@ -119,19 +121,26 @@ Other cases:
 
 - A wait for the GPU that times out returns `RenderError::Timeout` and keeps the device. The wait
   is 1 s for a live render, and 10 s for an export or on a software adapter.
-- segcam refuses a software adapter's device and draws on the CPU, unless `WGPU_ADAPTER_NAME`
-  names an adapter.
+- A machine without a GPU draws on a software adapter (WARP on Windows). A render there holds
+  the core's software draw lock until the GPU is done, because two devices drawing at once on
+  WARP crash it. The render waits at most 10 s for the lock and 10 s for the GPU. Past either,
+  it fails with `RenderError::Timeout`.
 - An open holds the D3D12 device lock, so face models that load during a reset wait for it. Face
   models that keep failing to load are retried on the same delays.
-- segcam also draws on the CPU before the first device is ready, when no device opens at all, and
-  for a canvas larger than the device supports.
+- A Swarm render fails when no device opens at all, and with `RenderError::OutOfMemory` for a
+  canvas larger than the device supports.
+- A full tile atlas gives up the oldest frames' windows, and the report says so. The first
+  editor render that gives windows up writes one line to the log.
+- In a browser, a Swarm render that can't draw into the host's texture fails, and the page shows
+  its input.
 
 ### Detection and drawing
 
 Detection runs on the CPU: a connected component labeller over a grid, 192 columns by default, fed
-one frame at a time. Swarm draws on the GPU when there is one, every render
-([Swarm draw](../BENCHMARK.md#swarm-draw)), and on the CPU without one. After a lost device it
-fails until the next one draws ([Device loss](#device-loss)).
+one frame at a time. Swarm draws on the GPU every render
+([Swarm draw](../BENCHMARK.md#swarm-draw)). Each analysed frame's tiles are cut into the GPU's tile
+atlas while its pixels are at hand (`tile_cut.wgsl`). Without a device Swarm fails
+([Device loss](#device-loss)).
 
 ## Building
 
@@ -184,18 +193,18 @@ runs the core checks, and the effect through vfx-core's `CpuEffect` interface:
 
 `segcam-motion` takes the same options as the C++ effect's CLI, and the two can be compared on any
 clip. Its Background default is 64 where the C++ CLI's is 16, and its Trail frames default is 60
-where the C++ CLI's is 24. Pass both to compare Swarm, and `--cpu` to draw it on the CPU, the
-reference the C++ matches:
+where the C++ CLI's is 24. Pass both to compare:
 
 ```bash
 cargo build --release -p segcam-motion --bin segcam-motion
 ffmpeg -i in.mov -vf scale=960:540 -f rawvideo -pix_fmt argb - |
-  target/release/segcam-motion 960 540 --mode swarm --background 16 --trail 24 --cpu |
+  target/release/segcam-motion 960 540 --mode overlay --background 16 |
   ffmpeg -f rawvideo -pix_fmt argb -s 960x540 -r 30 -i - -pix_fmt yuv420p out.mp4
 ```
 
-The two match byte for byte in every mode, at sizes up to 1920x1080 and with non default options,
-when the C++ is built with `-ffp-contract=off`. Clang's default fuses multiply adds into single FMA
+Overlay and both mattes match byte for byte, at sizes up to 1920x1080 and with non default options,
+when the C++ is built with `-ffp-contract=off`. Swarm draws on the GPU, so it holds to the stored
+references (`tests/gpu.rs`) rather than to the C++. Clang's default fuses multiply adds into single FMA
 instructions that round once instead of twice. Rust never does that, and against the C++ CLI as
 normally built, a few soft edge pixels in Motion matte and Swarm are one level apart. The CLI's
 `--straight-alpha` selects the straight alpha convention and `--float` renders the same 8 bit stream
@@ -204,7 +213,8 @@ with the float core, for the host comparisons.
 Three options aren't in the C++ CLI. `--preset 1.1` renders segcam 1.1's look (the benchmark's "1.1
 look"), `--fps` gives the clip's frame rate, to analyse as often as the plugins do, and `--keep`
 keeps work between frames as Resolume does, with the same output. On the GPU the CLI always keeps
-it; with `--cpu` and without `--keep` every frame is rendered from scratch, as After Effects does.
+it. Swarm needs a GPU. The other outputs still draw on the CPU. With `SEGCAM_GPU=0` and without
+`--keep`, each of their frames is rendered from scratch, as After Effects does.
 
 ### After Effects
 
