@@ -488,17 +488,11 @@ mod live {
     /// fail at once, as on a lost device, don't ask on every render.
     const FAILED_READ_PACE: Duration = Duration::from_millis(100);
 
-    /// Whether a live Swarm makes face windows from every second answer only, as segcam does: it
-    /// makes a window only for a segment it hasn't seen, and the pictures between its face
-    /// detections reuse the saved segments. On macOS faces are found on every analysis, so this
-    /// keeps that rhythm; elsewhere they are found on every second one. The alternation goes by
-    /// frames: an answer on the frame the held faces are on replaces them and makes windows. A
-    /// face first seen on an answer whose windows wait gets its window from the next answer,
-    /// which makes windows for every face it finds. When a picture stops, its own answer can be
-    /// the one that waits, and a held picture isn't asked about again: the windows made before
-    /// stay, and a face first seen in the stopped picture gets no window until the picture
-    /// moves. Each instance alternates on its own answers, however many share the worker, and
-    /// the first answer after the held faces are dropped makes windows.
+    /// Whether a live Swarm makes face windows only from every second answer, each instance on
+    /// its own answers. On macOS faces are found on every analysis, and this keeps the rhythm
+    /// every second analysis gave. An answer on the held faces' frame makes windows, and so does
+    /// the first after held faces are dropped. A stopped picture is not asked again: if its own
+    /// answer is one that waits, a face first seen there has no window until the picture moves.
     #[cfg(target_os = "macos")]
     const WINDOWS_FROM_EVERY_SECOND_ANSWER: bool = true;
     #[cfg(not(target_os = "macos"))]
@@ -1341,6 +1335,10 @@ impl LiveFaces {
     pub fn windows_cut_on(&mut self, _frame: i64) {}
 
     pub fn forget(&mut self) {}
+
+    pub fn holds_faces(&self) -> bool {
+        false
+    }
 
     pub fn answer_waiting(&self) -> bool {
         false
