@@ -618,10 +618,6 @@ fn new_readback_buffer(gpu: &Gpu, pitch: u32, height: u32) -> wgpu::Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
-    use segcam_motion::SegcamMotion;
-    #[cfg(windows)]
-    use vfx_core::CpuEffect as _;
     use vfx_core::cpu::Channel;
     use vfx_core::{ParamValue, Processor};
 
@@ -636,6 +632,39 @@ mod tests {
     fn faces_on_gpu(gpu: &Gpu) -> bool {
         let software = gpu.device.adapter_info().device_type == wgpu::DeviceType::Cpu;
         cfg!(not(target_os = "macos")) && !software
+    }
+
+    /// segcam's values with motion detection, faces off, a background of 4 frames, then
+    /// `pairs`.
+    fn segcam_values(pairs: &[(&str, ParamValue)]) -> ParamValues {
+        let mut controls = crate::controls::Controls::default();
+        controls.effect = crate::catalog::find("segcam").unwrap();
+        let mut values = controls.values().clone();
+        let base = [
+            ("detect", ParamValue::Int(0)),
+            ("eyes", ParamValue::Bool(false)),
+            ("mouth", ParamValue::Bool(false)),
+            ("background", ParamValue::Int(4)),
+        ];
+        for &(name, value) in base.iter().chain(pairs) {
+            values.set(name, value).expect(name);
+        }
+        values
+    }
+
+    fn segcam_stage(gpu: &Gpu, size: (u32, u32)) -> CpuStage {
+        let effect = crate::catalog::find("segcam").unwrap();
+        let make = crate::catalog::entries()[effect].make;
+        let effect = CpuInstance::new(make, true).expect("a CPU effect");
+        CpuStage::new(gpu, effect, size)
+    }
+
+    /// Writes 8-bit `pixels` into `frame`, a frame of the preview's float format.
+    fn write_pixels(gpu: &Gpu, frame: &Frame, pixels: &[Argb<u8>]) {
+        let float: Vec<f32> = (pixels.iter())
+            .flat_map(|p| [p.red, p.green, p.blue, p.alpha].map(|c| f32::from(c) / 255.0))
+            .collect();
+        frame.write(gpu, bytemuck::cast_slice(&float));
     }
 
     /// A kept CPU effect with a texture on the shared device until `device_lost`.
@@ -819,47 +848,63 @@ mod tests {
                 .collect()
         }
 
-        fn swarm() -> ParamValues {
-            let mut values = ParamValues::new(SegcamMotion::default().params());
-            for (name, value) in [
-                ("output", ParamValue::Int(3)),
-                ("detect", ParamValue::Int(0)),
-                ("eyes", ParamValue::Bool(false)),
-                ("mouth", ParamValue::Bool(false)),
-                ("background", ParamValue::Int(4)),
+        /// What a removal test streams: segcam's output and where its frames come from. On
+        /// WARP, a frame from RAM reaches segcam as pixels and a frame on the GPU reaches it
+        /// as a texture.
+        #[derive(Clone, Copy)]
+        enum Stream {
+            SwarmFromRam,
+            OverlayFromTexture,
+        }
+
+        fn values(stream: Stream) -> ParamValues {
+            let output = match stream {
+                Stream::SwarmFromRam => 3,
+                Stream::OverlayFromTexture => 0,
+            };
+            segcam_values(&[
+                ("output", ParamValue::Int(output)),
                 ("trail", ParamValue::Int(8)),
-            ] {
-                values.set(name, value).expect(name);
-            }
-            values
+            ])
         }
 
         fn stage(gpu: &Gpu) -> CpuStage {
-            let make = || Processor::Cpu(Box::new(SegcamMotion::default()));
-            let effect = CpuInstance::new(make, true).expect("a CPU effect");
-            CpuStage::new(gpu, effect, (SIZE.0 as u32, SIZE.1 as u32))
+            segcam_stage(gpu, (SIZE.0 as u32, SIZE.1 as u32))
         }
 
-        fn render(stage: &mut CpuStage, gpu: &Gpu, f: usize) -> RenderOutcome {
+        fn render(stage: &mut CpuStage, gpu: &Gpu, f: usize, stream: Stream) -> RenderOutcome {
             let time = f as f64 / 60.0;
             let pixels = frame(f);
-            stage.render(gpu, Input::Ram(&pixels), &swarm(), time, Some(60.0))
+            let values = values(stream);
+            match stream {
+                Stream::SwarmFromRam => {
+                    stage.render(gpu, Input::Ram(&pixels), &values, time, Some(60.0))
+                }
+                Stream::OverlayFromTexture => {
+                    let (w, h) = (SIZE.0 as u32, SIZE.1 as u32);
+                    let input = Frame::new(gpu, w, h, crate::effects::FRAME_FORMAT);
+                    write_pixels(gpu, &input, &pixels);
+                    stage.render(gpu, Input::Gpu(&input), &values, time, Some(60.0))
+                }
+            }
         }
 
         /// What the stage showed across the removal: the outcome of the render right after it,
-        /// and the last picture on the next device.
+        /// the last picture on the next device, and whether a render after the first on the
+        /// next device read the frame back.
         struct Removal {
             failed: RenderOutcome,
             recovered: Vec<u8>,
+            read_back: bool,
         }
 
-        fn remove_and_recover() -> Removal {
+        fn remove_and_recover(stream: Stream) -> Removal {
             let gpu = crate::warp_gpu();
             let shared = share_until_drop(&gpu);
             segcam_motion::gpu::status().expect("segcam draws on the shared device");
             let mut stage = stage(&gpu);
             for f in 0..BEFORE {
-                render(&mut stage, &gpu, f);
+                render(&mut stage, &gpu, f, stream);
             }
             let draw = stage.report().draw.unwrap_or_default();
             assert!(
@@ -867,7 +912,7 @@ mod tests {
                 "segcam drew on the {draw}, not on WARP"
             );
             vfx_host::remove_d3d12_device(&gpu.device).expect("removed");
-            let failed = render(&mut stage, &gpu, BEFORE);
+            let failed = render(&mut stage, &gpu, BEFORE, stream);
             stage.device_lost();
             drop(shared);
             let (released, on_device) = stage.release();
@@ -876,8 +921,12 @@ mod tests {
             let _shared = share_until_drop(&gpu);
             segcam_motion::gpu::status().expect("segcam draws on the next device");
             let mut stage = CpuStage::restore(&gpu, released);
-            for f in BEFORE + 1..=BEFORE + AFTER {
-                render(&mut stage, &gpu, f);
+            render(&mut stage, &gpu, BEFORE + 1, stream);
+            // The first render on the next device can read pixels while segcam opens its
+            // drawer, so only the renders after it count as a readback.
+            stage.reader = None;
+            for f in BEFORE + 2..=BEFORE + AFTER {
+                render(&mut stage, &gpu, f, stream);
             }
             let draw = stage.report().draw.unwrap_or_default();
             assert!(
@@ -885,17 +934,21 @@ mod tests {
                 "segcam drew on the {draw} on the next device"
             );
             let recovered = stage.output().read_rgba8(&gpu);
-            Removal { failed, recovered }
+            Removal {
+                failed,
+                recovered,
+                read_back: stage.reader.is_some(),
+            }
         }
 
         /// Renders every frame on one device and returns the last picture.
-        fn uninterrupted() -> Vec<u8> {
+        fn uninterrupted(stream: Stream) -> Vec<u8> {
             let gpu = crate::warp_gpu();
             let _shared = share_until_drop(&gpu);
             segcam_motion::gpu::status().expect("segcam draws on the shared device");
             let mut stage = stage(&gpu);
             for f in 0..=BEFORE + AFTER {
-                render(&mut stage, &gpu, f);
+                render(&mut stage, &gpu, f, stream);
             }
             stage.output().read_rgba8(&gpu)
         }
@@ -904,7 +957,7 @@ mod tests {
         #[ignore = "run by removal::removal_tests_pass_in_child"]
         fn removed_device_fails_render() {
             let _turn = crate::test_gpu().0;
-            let removal = remove_and_recover();
+            let removal = remove_and_recover(Stream::SwarmFromRam);
             assert!(
                 !removal.failed.finished,
                 "the render on the removed device drew"
@@ -916,10 +969,44 @@ mod tests {
         #[ignore = "run by removal::removal_tests_pass_in_child"]
         fn next_device_refills_trail() {
             let _turn = crate::test_gpu().0;
-            let recovered = remove_and_recover().recovered;
+            let recovered = remove_and_recover(Stream::SwarmFromRam).recovered;
             assert!(
-                recovered == uninterrupted(),
+                recovered == uninterrupted(Stream::SwarmFromRam),
                 "the picture after the removal"
+            );
+        }
+
+        #[test]
+        #[ignore = "run by removal::removal_tests_pass_in_child"]
+        fn removed_device_fails_overlay() {
+            let _turn = crate::test_gpu().0;
+            let removal = remove_and_recover(Stream::OverlayFromTexture);
+            assert!(
+                !removal.failed.finished,
+                "the render on the removed device drew"
+            );
+        }
+
+        /// The analysis lags by a render or two, which may differ between runs, so the picture
+        /// is checked for boxes rather than against an uninterrupted run.
+        #[test]
+        #[ignore = "run by removal::removal_tests_pass_in_child"]
+        fn next_device_draws_overlay() {
+            let _turn = crate::test_gpu().0;
+            let removal = remove_and_recover(Stream::OverlayFromTexture);
+            let has_box =
+                (removal.recovered.as_chunks::<4>().0.iter()).any(|p| p[..3] == texture_input::BOX);
+            assert!(has_box, "no box after the removal");
+        }
+
+        #[test]
+        #[ignore = "run by removal::removal_tests_pass_in_child"]
+        fn next_device_keeps_texture_input() {
+            let _turn = crate::test_gpu().0;
+            let removal = remove_and_recover(Stream::OverlayFromTexture);
+            assert!(
+                !removal.read_back,
+                "the frame was read back on the next device"
             );
         }
 
@@ -937,7 +1024,14 @@ mod tests {
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success(), "{stdout}");
-            for test in ["removed_device_fails_render", "next_device_refills_trail"] {
+            let tests = [
+                "removed_device_fails_render",
+                "next_device_refills_trail",
+                "removed_device_fails_overlay",
+                "next_device_draws_overlay",
+                "next_device_keeps_texture_input",
+            ];
+            for test in tests {
                 let passed = format!("removal::{test} ... ok");
                 assert!(stdout.contains(&passed), "{test} didn't run: {stdout}");
             }
@@ -1106,5 +1200,322 @@ mod tests {
             output.as_chunks::<4>().0.iter().any(|t| t[3] != 0),
             "no windows drawn"
         );
+    }
+
+    /// segcam's Overlay, mattes and views drawn through the stage from a frame on the GPU.
+    mod texture_input {
+        use super::*;
+
+        const SIZE: (u32, u32) = (160, 90);
+        /// Renders before the first analysis with a background reaches the picture: its grids
+        /// come back one or two renders late.
+        const WARM_UP: usize = 6;
+        /// The default box colour in 8-bit levels.
+        pub(super) const BOX: [u8; 3] = [64, 255, 102];
+
+        use super::segcam_values as values;
+
+        fn stage(gpu: &Gpu) -> CpuStage {
+            segcam_stage(gpu, SIZE)
+        }
+
+        /// A bright bar over a flat background, 5 pixels further right each frame.
+        fn bar(f: usize) -> Vec<Argb<u8>> {
+            let (w, h) = (SIZE.0 as usize, SIZE.1 as usize);
+            (0..w * h)
+                .map(|i| {
+                    let inside = (8 + f * 5..28 + f * 5).contains(&(i % w));
+                    Argb {
+                        alpha: 255,
+                        red: if inside { 230 } else { 50 },
+                        green: 102,
+                        blue: 153,
+                    }
+                })
+                .collect()
+        }
+
+        /// What the stage showed for frames handed over on the GPU.
+        struct TextureRun {
+            /// The output after each render.
+            outputs: Vec<Vec<u8>>,
+            /// The stage read a frame back for segcam.
+            read_back: bool,
+        }
+
+        fn run_from_texture(values: &ParamValues, frames: &[Vec<Argb<u8>>]) -> TextureRun {
+            let (_turn, gpu) = crate::test_gpu();
+            let _shared = share_until_drop(&gpu);
+            let mut stage = stage(&gpu);
+            segcam_motion::gpu::status().expect("segcam draws on the shared device");
+            let input = Frame::new(&gpu, SIZE.0, SIZE.1, crate::effects::FRAME_FORMAT);
+            let mut outputs = Vec::new();
+            for (f, pixels) in frames.iter().enumerate() {
+                write_pixels(&gpu, &input, pixels);
+                let time = f as f64 / 60.0;
+                stage.render(&gpu, Input::Gpu(&input), values, time, Some(60.0));
+                outputs.push(stage.output().read_rgba8(&gpu));
+            }
+            TextureRun {
+                outputs,
+                read_back: stage.reader.is_some(),
+            }
+        }
+
+        /// The stage's output after each render of `frames` handed over on the GPU. It fails
+        /// if the stage read a frame back.
+        fn from_texture(values: &ParamValues, frames: &[Vec<Argb<u8>>]) -> Vec<Vec<u8>> {
+            let run = run_from_texture(values, frames);
+            assert!(!run.read_back, "the frame was read back");
+            run.outputs
+        }
+
+        /// The stage's last output after rendering `frames` from RAM, as segcam's pixels.
+        fn from_pixels(values: &ParamValues, frames: &[Vec<Argb<u8>>]) -> Vec<u8> {
+            let (_turn, gpu) = crate::test_gpu();
+            let _shared = share_until_drop(&gpu);
+            let mut stage = stage(&gpu);
+            segcam_motion::gpu::status().expect("segcam draws on the shared device");
+            // A software adapter hands segcam a decoded frame's pixels.
+            stage.software = true;
+            for (f, pixels) in frames.iter().enumerate() {
+                let time = f as f64 / 60.0;
+                stage.render(&gpu, Input::Ram(pixels), values, time, Some(60.0));
+            }
+            stage.output().read_rgba8(&gpu)
+        }
+
+        fn has_box(rgba: &[u8]) -> bool {
+            rgba.as_chunks::<4>().0.iter().any(|p| p[..3] == BOX)
+        }
+
+        /// Whether the picture is partly cut out: some pixels opaque, some transparent.
+        fn is_masked(rgba: &[u8]) -> bool {
+            let alphas = || rgba.as_chunks::<4>().0.iter().map(|p| p[3]);
+            alphas().any(|a| a == 0) && alphas().any(|a| a == 255)
+        }
+
+        fn moving_bar() -> Vec<Vec<Argb<u8>>> {
+            Vec::from_fn(20, bar)
+        }
+
+        #[test]
+        fn overlay_draws_boxes_every_frame() {
+            let outputs = from_texture(&values(&[("output", ParamValue::Int(0))]), &moving_bar());
+            for (f, output) in outputs.iter().enumerate().skip(WARM_UP) {
+                assert!(has_box(output), "frame {f} has no box");
+            }
+        }
+
+        #[test]
+        fn motion_matte_masks_every_frame() {
+            let outputs = from_texture(&values(&[("output", ParamValue::Int(1))]), &moving_bar());
+            for (f, output) in outputs.iter().enumerate().skip(WARM_UP) {
+                assert!(is_masked(output), "frame {f} isn't masked");
+            }
+        }
+
+        #[test]
+        fn box_matte_masks_every_frame() {
+            let outputs = from_texture(&values(&[("output", ParamValue::Int(2))]), &moving_bar());
+            for (f, output) in outputs.iter().enumerate().skip(WARM_UP) {
+                assert!(is_masked(output), "frame {f} isn't masked");
+            }
+        }
+
+        #[test]
+        fn threshold_view_draws_boxes() {
+            let threshold = [
+                ("output", ParamValue::Int(0)),
+                ("detect", ParamValue::Int(1)),
+                ("level", ParamValue::Int(120)),
+            ];
+            let outputs = from_texture(&values(&threshold), &moving_bar());
+            for (f, output) in outputs.iter().enumerate().skip(WARM_UP) {
+                assert!(has_box(output), "frame {f} has no box");
+            }
+        }
+
+        /// With eyes and mouth on, the frame is read back only where faces read pixels. macOS
+        /// runs faces in Vision, outside this test.
+        #[cfg(not(target_os = "macos"))]
+        #[test]
+        fn face_overlay_draws_boxes_every_frame() {
+            segcam_motion::faces::start();
+            segcam_motion::faces::wait();
+            assert!(segcam_motion::faces::runs_on().is_some(), "no face models");
+            let faces = [
+                ("output", ParamValue::Int(0)),
+                ("eyes", ParamValue::Bool(true)),
+                ("mouth", ParamValue::Bool(true)),
+            ];
+            let run = run_from_texture(&values(&faces), &moving_bar());
+            let on_gpu = faces_on_gpu(&crate::test_gpu().1);
+            assert_eq!(run.read_back, !on_gpu, "frame read back");
+            for (f, output) in run.outputs.iter().enumerate().skip(WARM_UP) {
+                assert!(has_box(output), "frame {f} has no box");
+            }
+        }
+
+        /// The held frame, frame 10 of the moving bar at 60 fps, after Overlay drew frames 0 to
+        /// 10. Each render's output is read, which waits for the GPU as a host's frame pacing
+        /// does: grids that come back more than two renders late are dropped, and a burst of
+        /// renders would leave the analysis without its background.
+        struct HeldFrame {
+            stage: CpuStage,
+            input: Frame,
+            time: f64,
+        }
+
+        impl HeldFrame {
+            fn after_overlay(gpu: &Gpu) -> Self {
+                let mut stage = stage(gpu);
+                segcam_motion::gpu::status().expect("segcam draws on the shared device");
+                let input = Frame::new(gpu, SIZE.0, SIZE.1, crate::effects::FRAME_FORMAT);
+                let overlay = values(&[("output", ParamValue::Int(0))]);
+                let held = 10;
+                for (f, pixels) in moving_bar().iter().enumerate().take(held + 1) {
+                    write_pixels(gpu, &input, pixels);
+                    let time = f as f64 / 60.0;
+                    stage.render(gpu, Input::Gpu(&input), &overlay, time, Some(60.0));
+                    stage.output().read_rgba8(gpu);
+                }
+                let time = held as f64 / 60.0;
+                Self { stage, input, time }
+            }
+
+            /// Renders Swarm with `mirror`, `level` and `trail`, and returns whether windows show.
+            /// Renders Swarm with `mirror`, `level` and `trail`, and returns the output.
+            fn swarm(&mut self, gpu: &Gpu, mirror: bool, level: i32, trail: i32) -> Vec<u8> {
+                let swarm = values(&[
+                    ("output", ParamValue::Int(3)),
+                    ("mirror", ParamValue::Bool(mirror)),
+                    ("level", ParamValue::Int(level)),
+                    ("trail", ParamValue::Int(trail)),
+                ]);
+                let input = Input::Gpu(&self.input);
+                self.stage.render(gpu, input, &swarm, self.time, Some(60.0));
+                self.stage.output().read_rgba8(gpu)
+            }
+        }
+
+        /// Whether a swarm output shows windows over its transparent backdrop.
+        fn has_windows(rgba: &[u8]) -> bool {
+            rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0)
+        }
+
+        /// Renders on the held frame before a change's windows must show: the grid comes back a
+        /// render or two after it starts.
+        const HELD_TURNS: i32 = 8;
+
+        /// On a held frame after Overlay: Swarm, then Swarm mirrored, then a new detection level,
+        /// each draws windows within a few renders. A trail of 8 or 9 frames by turns makes every
+        /// turn render. A mirrored output must differ from the plain one of the same trail, so a
+        /// plain pile still on screen doesn't pass.
+        #[test]
+        fn held_frame_swarm_draws_windows() {
+            let (_turn, gpu) = crate::test_gpu();
+            let _shared = share_until_drop(&gpu);
+            let mut held = HeldFrame::after_overlay(&gpu);
+            let trail = |turn: i32| 8 + turn % 2;
+            // The plain output of each trail, once windows show.
+            let mut plain = [Vec::new(), Vec::new()];
+            for turn in 0..HELD_TURNS + 1 {
+                let output = held.swarm(&gpu, false, 170, trail(turn));
+                if has_windows(&output) {
+                    plain[(turn % 2) as usize] = output;
+                }
+            }
+            let both = plain.iter().all(|output| !output.is_empty());
+            assert!(
+                both,
+                "no plain windows of both trails in {HELD_TURNS} renders"
+            );
+            let mirrored = (0..HELD_TURNS).any(|turn| {
+                let output = held.swarm(&gpu, true, 170, trail(turn));
+                has_windows(&output) && output != plain[(turn % 2) as usize]
+            });
+            assert!(mirrored, "no mirrored windows in {HELD_TURNS} renders");
+            let level =
+                (0..HELD_TURNS).any(|turn| has_windows(&held.swarm(&gpu, true, 120, trail(turn))));
+            assert!(level, "no windows for a new level in {HELD_TURNS} renders");
+        }
+
+        /// A switch to Mirror on a held frame draws mirrored windows when nothing else changes
+        /// after it. The stage renders an unchanged frame with unchanged values only once, so the
+        /// render of the switch has to draw them.
+        #[test]
+        fn held_frame_mirror_switch_draws_windows() {
+            let (_turn, gpu) = crate::test_gpu();
+            let _shared = share_until_drop(&gpu);
+            let mut held = HeldFrame::after_overlay(&gpu);
+            let plain = (0..HELD_TURNS)
+                .any(|turn| has_windows(&held.swarm(&gpu, false, 170, 8 + turn % 2)));
+            // The plain output of the trail the mirrored renders keep.
+            let before = held.swarm(&gpu, false, 170, 8);
+            assert!(
+                plain && has_windows(&before),
+                "no windows before the switch"
+            );
+            let last = (0..HELD_TURNS)
+                .map(|_| held.swarm(&gpu, true, 170, 8))
+                .last()
+                .expect("renders after the switch");
+            assert!(has_windows(&last), "no windows after the switch to Mirror");
+            assert_ne!(last, before, "the plain pile is still on screen");
+        }
+
+        /// Faces only finds nothing in the bar, so Overlay draws the frame alone.
+        #[test]
+        fn faces_only_view_draws_opaque_frame() {
+            let faces_only = [
+                ("output", ParamValue::Int(0)),
+                ("detect", ParamValue::Int(2)),
+            ];
+            let outputs = from_texture(&values(&faces_only), &moving_bar());
+            let last = outputs.last().unwrap();
+            let opaque = last.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+            assert!(opaque, "the frame isn't the backdrop");
+        }
+
+        /// A still frame gives every analysis the same marks, so the texture path's lag
+        /// doesn't show and its picture equals the pixel path's. Labels would name the
+        /// analysed frame, so they are off.
+        mod still {
+            use super::*;
+
+            fn pictures(output: i32) -> (Vec<u8>, Vec<u8>) {
+                let values = values(&[
+                    ("output", ParamValue::Int(output)),
+                    ("detect", ParamValue::Int(1)),
+                    ("level", ParamValue::Int(120)),
+                    ("labels", ParamValue::Bool(false)),
+                ]);
+                let frames = vec![bar(4); 10];
+                let texture = from_texture(&values, &frames).pop().unwrap();
+                (texture, from_pixels(&values, &frames))
+            }
+
+            #[test]
+            fn overlay_matches_pixel_path() {
+                let (texture, pixels) = pictures(0);
+                assert!(has_box(&pixels), "no box drawn");
+                assert!(texture == pixels, "the pictures differ");
+            }
+
+            #[test]
+            fn motion_matte_matches_pixel_path() {
+                let (texture, pixels) = pictures(1);
+                assert!(is_masked(&pixels), "the picture isn't masked");
+                assert!(texture == pixels, "the pictures differ");
+            }
+
+            #[test]
+            fn box_matte_matches_pixel_path() {
+                let (texture, pixels) = pictures(2);
+                assert!(is_masked(&pixels), "the picture isn't masked");
+                assert!(texture == pixels, "the pictures differ");
+            }
+        }
     }
 }

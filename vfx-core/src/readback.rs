@@ -235,6 +235,11 @@ impl<T> ReadbackRing<T> {
         }
     }
 
+    /// The oldest index [`Self::newest_finished`] can still return. No older result comes back.
+    pub fn oldest_returnable(&self) -> u64 {
+        oldest_within_age(self.next_index, self.returned)
+    }
+
     fn slot_with_index(&self, index: u64) -> Option<&Slot<T>> {
         self.slots.iter().find(|slot| slot.index() == Some(index))
     }
@@ -318,9 +323,14 @@ fn newest_within_age(
     next_index: u64,
     returned: Option<u64>,
 ) -> Option<u64> {
-    let oldest = next_index.saturating_sub(MAX_AGE + 1);
-    let oldest = returned.map_or(oldest, |returned| oldest.max(returned + 1));
+    let oldest = oldest_within_age(next_index, returned);
     finished.filter(|&index| index >= oldest).max()
+}
+
+/// The oldest index [`newest_within_age`] still picks.
+fn oldest_within_age(next_index: u64, returned: Option<u64>) -> u64 {
+    let oldest = next_index.saturating_sub(MAX_AGE + 1);
+    returned.map_or(oldest, |returned| oldest.max(returned + 1))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

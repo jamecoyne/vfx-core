@@ -187,6 +187,14 @@ impl SegcamMotion {
     pub fn drew_into_texture(&self) -> bool {
         self.drew_into_texture
     }
+
+    /// Whether faces from an earlier detection are held for the next live renders. The
+    /// integration tests use it.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn holds_faces(&self) -> bool {
+        self.renderer.lock().holds_faces()
+    }
 }
 
 impl CpuEffect for SegcamMotion {

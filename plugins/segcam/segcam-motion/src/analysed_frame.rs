@@ -140,10 +140,24 @@ impl AnalysedFrames {
         let Some(index) = self.grids.submit(&frame.texture, grid_width)? else {
             return Ok(());
         };
+        self.forget_unreturnable();
         let copy = self.copy_to_argb(frame);
         self.in_flight.insert(index, number);
         self.copies.insert(number, Arc::new(copy));
         Ok(())
+    }
+
+    /// Drops the frames whose grids the ring can no longer return, and lets their copies go.
+    /// A held picture submits one number twice, so a copy a newer grid still needs stays.
+    fn forget_unreturnable(&mut self) {
+        let oldest = self.grids.oldest_returnable();
+        let returnable = self.in_flight.split_off(&oldest);
+        let gone = std::mem::replace(&mut self.in_flight, returnable);
+        for number in gone.into_values() {
+            if !self.in_flight.values().any(|&n| n == number) {
+                self.release_copy(number);
+            }
+        }
     }
 
     /// Copies `frame` into an RGBA8 texture of its ARGB bytes, one released earlier if its size
@@ -234,12 +248,12 @@ impl AnalysedFrames {
     /// [`Self::release`].
     pub(crate) fn newest_finished(&mut self) -> Result<Option<FinishedFrame>, GridError> {
         let Some(finished) = self.grids.newest_finished()? else {
+            self.forget_unreturnable();
             return Ok(None);
         };
-        let Some(number) = self.in_flight.remove(&finished.index) else {
+        let Some(number) = take_in_flight(&mut self.in_flight, finished.index) else {
             return Ok(None);
         };
-        self.in_flight.retain(|_, &mut later| later > number);
         let older: Vec<i64> = self.copies.range(..number).map(|(&n, _)| n).collect();
         for n in older {
             self.release_copy(n);
@@ -283,10 +297,35 @@ impl AnalysedFrames {
     }
 }
 
+/// Removes the grid `index` that came back from `in_flight` and returns its frame number. Grids
+/// submitted before it are dropped too: the ring returns none of them now. A held picture
+/// submits one number on every render, so the grids after it stay whatever their number.
+fn take_in_flight(in_flight: &mut BTreeMap<u64, i64>, index: u64) -> Option<i64> {
+    let number = in_flight.remove(&index)?;
+    in_flight.retain(|&later, _| later > index);
+    Some(number)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::gpu;
+
+    /// A held picture's next grid is still taken after its first one came back.
+    #[test]
+    fn held_frame_keeps_next_grid() {
+        let mut in_flight = BTreeMap::from([(4, 10), (5, 10)]);
+        assert_eq!(take_in_flight(&mut in_flight, 4), Some(10));
+        assert_eq!(take_in_flight(&mut in_flight, 5), Some(10));
+    }
+
+    /// Grids submitted before the one that came back are dropped with it.
+    #[test]
+    fn older_grids_dropped_on_return() {
+        let mut in_flight = BTreeMap::from([(3, 8), (4, 9), (5, 10)]);
+        assert_eq!(take_in_flight(&mut in_flight, 4), Some(9));
+        assert_eq!(in_flight, BTreeMap::from([(5, 10)]));
+    }
 
     /// A frame whose copies are released after each analysis takes one copy from the pool
     /// again and again.
@@ -295,6 +334,47 @@ mod tests {
         let _lock = gpu::gpu_test_lock();
         let context = gpu::test_context();
         let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let frame = small_frame(device);
+        let grids = GridReadback::new(context.swarm.grid_pass());
+        let mut frames = AnalysedFrames::new(device, queue, grids);
+        for number in 0..6 {
+            frames.submit(&frame, number, 16).expect("the grid starts");
+            vfx_core::poll_device(device, wgpu::PollType::wait_indefinitely()).expect("a device");
+            let finished = frames
+                .newest_finished()
+                .expect("a grid")
+                .expect("its frame");
+            frames.release(finished);
+        }
+        assert_eq!(frames.copies_made.get(), 1);
+    }
+
+    /// Every grid comes back 3 submits late, past the ring's age limit, so none is returned.
+    #[test]
+    fn late_grids_release_copies() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let frame = small_frame(device);
+        let grids = GridReadback::new(context.swarm.grid_pass());
+        let mut frames = AnalysedFrames::new(device, queue, grids);
+        for number in 0..102 {
+            // Three submits fill the ring, and the next three are skipped.
+            frames.submit(&frame, number, 16).expect("the grid starts");
+            if number % 6 == 5 {
+                vfx_core::poll_device(device, wgpu::PollType::wait_indefinitely())
+                    .expect("a device");
+                assert!(frames.newest_finished().expect("a grid").is_none());
+            }
+        }
+        assert!(
+            frames.copies.len() <= 3,
+            "{} copies kept",
+            frames.copies.len()
+        );
+    }
+
+    fn small_frame(device: &wgpu::Device) -> vfx_core::Frame {
         let size = wgpu::Extent3d {
             width: 64,
             height: 36,
@@ -310,24 +390,12 @@ mod tests {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let frame = vfx_core::Frame {
+        vfx_core::Frame {
             view: texture.create_view(&Default::default()),
             texture,
             width: size.width,
             height: size.height,
             format: wgpu::TextureFormat::Rgba8Unorm,
-        };
-        let grids = GridReadback::new(context.swarm.grid_pass());
-        let mut frames = AnalysedFrames::new(device, queue, grids);
-        for number in 0..6 {
-            frames.submit(&frame, number, 16).expect("the grid starts");
-            vfx_core::poll_device(device, wgpu::PollType::wait_indefinitely()).expect("a device");
-            let finished = frames
-                .newest_finished()
-                .expect("a grid")
-                .expect("its frame");
-            frames.release(finished);
         }
-        assert_eq!(frames.copies_made.get(), 1);
     }
 }

@@ -1334,6 +1334,9 @@ impl Preview {
             // Nothing paces a hidden window, so wait for the GPU before the next frame. A device
             // lost now is reported on the next draw.
             let _ = vfx_core::poll_device(&self.gpu.device, wgpu::PollType::wait_indefinitely());
+            if !self.effects.last_outcome().new_picture {
+                std::thread::sleep(QUIET_IDLE_WAIT);
+            }
         }
         let stats = {
             let rendered = self.effects.last_outcome();
@@ -2246,6 +2249,12 @@ impl Preview {
 /// the window's events meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
 const OUTAGE_LOOP_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a hidden window's loop waits after a draw with no new picture, such as a video
+/// between its frames. Without it the loop would draw and submit the same picture thousands of
+/// times a second, a load no host puts on the GPU.
+#[cfg(not(target_arch = "wasm32"))]
+const QUIET_IDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// How long a scripted run waits for a new device: its `--frames` would otherwise never come.
 #[cfg(not(target_arch = "wasm32"))]

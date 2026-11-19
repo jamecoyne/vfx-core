@@ -85,6 +85,19 @@ In Resolume on Windows the swarm draws straight into the texture Resolume shows
 (`FrameOut::Texture`), on the device the plugin shares with Resolume. Nothing is read back. The
 output is byte identical to the swarm read back. Overlay and the mattes draw into it the same way.
 
+A live host can also hand the frame over as a texture (`FrameIn::Texture`; the preview does), so
+segcam draws without copying the frame back to the CPU. This works when the host's output is an
+8-bit texture on the device the plugin shares with the host. Motion detection reads a small grid
+of the frame's brightness, which the GPU makes and sends back a render or two later. So every
+output shows the newest analysis that has come back:
+
+- The swarm's windows trail the backdrop.
+- Overlay's boxes and the mattes' masks sit one or two frames behind the picture.
+- After a start, Overlay doesn't draw boxes and the mattes are empty until the first analysis
+  comes back. After a device loss, the analyses kept in RAM draw at once.
+
+Faces still need the pixels on macOS, in the web build and on a software adapter.
+
 ### Device loss
 
 segcam draws on the core's device slot (`vfx_core::device`), which every effect in the plugin file

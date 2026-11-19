@@ -31,7 +31,7 @@ use crate::output_pass::Marks;
 use crate::pixel::{Argb, Channel, Depth, View, ViewMut};
 use crate::render::{
     AnalysisStep, DetectionMode, FaceParts, OutputMode, Pile, PileEntry, RenderSettings,
-    SwarmBackground, downsample, frame_tiles, history_frames,
+    SwarmBackground, downsample, frame_tiles, history_frames, previous_frames_needed,
 };
 use crate::swarm::{self, SwarmMetrics, Tile};
 use crate::swarm_pass::{DrawError, DrawFrame, Layers, Occlusion};
@@ -252,6 +252,30 @@ impl<'a> RenderPlan<'a> {
         }
     }
 
+    /// The plan for rendering `frame` itself, for a live render that analyses `frame` after
+    /// later frames were rendered. Its `window_start` and `to_analyse` follow the count rule
+    /// of a host that hands over every frame it needs, such as the preview. A streaming
+    /// history can start that frame's window elsewhere for a few frames after the background
+    /// grows. The analysis is then kept and looked up under the same key, from this plan.
+    fn at(&self, frame: i64) -> RenderPlan<'a> {
+        let window_start = self.window_start_of(frame);
+        RenderPlan {
+            number: frame,
+            window_start,
+            to_analyse: frames_to_analyse(self.s, frame, window_start),
+            takes_faces_on_held_picture: false,
+            ..*self
+        }
+    }
+
+    /// The first frame the render of `frame` counted: `previous_frames_needed(s)` frames
+    /// back, but not before frame 0, a source's first. If this render starts before frame
+    /// 0, its own start is the floor instead.
+    fn window_start_of(&self, frame: i64) -> i64 {
+        let needed = i64::from(previous_frames_needed(self.s));
+        (frame - needed).max(self.window_start.min(0))
+    }
+
     /// The newest frame this render analyses and the frames of its background
     /// that analysis reads.
     fn newest_analysis_inputs(&self) -> BTreeSet<i64> {
@@ -353,6 +377,12 @@ impl IncrementalRenderer {
         });
     }
 
+    /// Whether faces found by an earlier detection are held for the next live renders.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn holds_faces(&self) -> bool {
+        self.analyser.live_faces.holds_faces()
+    }
+
     /// Returns whether the last render drew into the texture offered for it, and ends the offer.
     pub fn took_texture(&mut self) -> bool {
         self.texture.take().is_some_and(|offer| offer.drawn_into)
@@ -384,8 +414,10 @@ impl IncrementalRenderer {
     }
 
     /// [`Self::render_frame`], with the current frame also as `texture` on the host's device.
-    /// A live swarm with faces off draws from it, its source backdrop and live windows too. It
-    /// asks `source` for no pixels then.
+    /// A live render into an 8-bit texture on the drawer's device draws from it and doesn't
+    /// ask `source` for pixels. Overlay and the mattes then show the newest finished analysis
+    /// over this frame. Faces still need the pixels on macOS, in the web build and on a
+    /// software adapter.
     pub(crate) fn render<C: Depth>(
         &mut self,
         s: &RenderSettings,
@@ -441,13 +473,15 @@ impl IncrementalRenderer {
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));
         let current_hash = self.check_for_restart(&plan, source);
+        if !plan.live || !s.faces.any() {
+            self.analyser.live_faces.forget();
+        }
         // Faces read pixels on macOS, in the web build and on a software adapter.
         let faces_on_gpu = cfg!(not(any(target_os = "macos", target_arch = "wasm32")))
             && self.drawer.as_deref().is_some_and(|drawer| {
                 drawer.adapter().device_type != vfx_core::wgpu::DeviceType::Cpu
             });
-        let from_texture = s.mode == OutputMode::Swarm
-            && (!s.faces.any() || faces_on_gpu)
+        let from_texture = (!s.faces.any() || faces_on_gpu)
             && plan.live
             && self
                 .drawer
@@ -569,9 +603,6 @@ impl IncrementalRenderer {
                 reads.read
             }
         };
-        if !plan.live || !s.faces.any() {
-            self.analyser.live_faces.forget();
-        }
 
         // Frames the host didn't hand over count as empty, as in a cold render. Without
         // a fetch budget nothing computed from one is cached, so it is read again next
@@ -676,9 +707,10 @@ impl IncrementalRenderer {
         drawn
     }
 
-    /// Renders a live swarm from `frame`, the source's texture on the drawer's device, without
-    /// waiting for the GPU. It starts `frame`'s grid, analyses the newest frame whose grid is
-    /// back, cuts that frame's tiles from its copy, and draws into the offered texture.
+    /// Renders live from `frame`, the source's texture on the drawer's device, without waiting
+    /// for the GPU. It starts `frame`'s grid and analyses the newest frame whose grid is back.
+    /// The swarm cuts that frame's tiles from its copy and draws its windows. Overlay and the
+    /// mattes draw the newest analysis over `frame`.
     fn render_from_texture<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
@@ -712,16 +744,26 @@ impl IncrementalRenderer {
                 .submit(frame, number, s.grid_width)
                 .map_err(grid_failure)?;
         }
-        // The source backdrop and live windows show the newest frame.
-        let shows_frame = s.swarm_background == SwarmBackground::Source || s.live_windows;
+        let swarm = s.mode == OutputMode::Swarm;
+        // Overlay, the mattes, the source backdrop and live windows show the newest frame.
+        let shows_frame = !swarm || s.swarm_background == SwarmBackground::Source || s.live_windows;
         let current = shows_frame.then(|| analysed_frames.current(frame, number));
         if let Some(mut analysed) = analysed_frames.newest_finished().map_err(grid_failure)? {
             let kept = self.kept.entry(analysed.number).or_default();
             kept.record.grid = Some(std::mem::take(&mut analysed.grid));
             kept.read = Some(PixelsRead::NotHashed);
-            let key = analysis_key(s, analysed.number, plan.window_start);
-            if plan.to_analyse.contains(&analysed.number)
-                && fresh_analysis(&self.kept, analysed.number, &key).is_none()
+            // The swarm keys analyses under this render's plan. Marks show one frame's
+            // analysis, so they key it under that frame's plan (`plan.at`).
+            let frame_plan = (!swarm).then(|| plan.at(analysed.number));
+            let analysis_plan = frame_plan.as_ref().unwrap_or(plan);
+            let key = analysis_key(s, analysed.number, analysis_plan.window_start);
+            // The key leaves out the output mode and mirror, so a swarm also needs its tiles
+            // cut for this mirror after Overlay or the other mirror analysed the frame.
+            let tiles_cut = cached_tiles(&self.kept, analysed.number, &key, s.mirror).is_some()
+                && self.atlas.cut.contains(&analysed.number);
+            if analysis_plan.to_analyse.contains(&analysed.number)
+                && (fresh_analysis(&self.kept, analysed.number, &key).is_none()
+                    || swarm && !tiles_cut)
             {
                 #[cfg(not(target_arch = "wasm32"))]
                 let face_inputs = s
@@ -734,7 +776,7 @@ impl IncrementalRenderer {
                     face_inputs: face_inputs.as_ref(),
                 };
                 let parts = self.analyser.analyse::<C>(
-                    plan,
+                    analysis_plan,
                     &self.kept,
                     analysed.number,
                     key,
@@ -763,12 +805,18 @@ impl IncrementalRenderer {
                 }
             }
         }
-        self.update_face_readings(s, number, plan.window_start);
         let shadow = swarm::shadow_kernel(SwarmMetrics::new(h).scale);
-        let pile = build_pile(&self.kept, s, count, number, w, h);
-        let mut visible: Vec<PileEntry> = pile.visible_entries().collect();
-        self.atlas.remove_evicted(&mut visible);
-        self.atlas.retain_analysed(&plan.to_analyse);
+        let (analysed, motion) = newest_analysis(&self.kept, plan);
+        let readings = face_readings(s, motion);
+        let marks = Marks::new::<C>(s, motion, analysed, (w, h));
+        self.show_readings(s, readings);
+        let mut visible: Vec<PileEntry> = Vec::new();
+        if swarm {
+            let pile = build_pile(&self.kept, s, count, number, w, h);
+            visible.extend(pile.visible_entries());
+            self.atlas.remove_evicted(&mut visible);
+            self.atlas.retain_analysed(&plan.to_analyse);
+        }
         let windows = visible.iter().filter_map(|p| {
             let allocation = self.atlas.frames.get(&p.frame)?;
             Some((p.tile, allocation.slots[p.index]))
@@ -777,17 +825,24 @@ impl IncrementalRenderer {
             .texture
             .as_mut()
             .expect("from_texture checked the offer");
-        let layers = Layers::Windows(windows, Occlusion::Depth);
+        let layers = match &marks {
+            Some(marks) => Layers::Marks(marks),
+            None => Layers::Windows(windows, Occlusion::Depth),
+        };
         let size = (frame.width as i32, frame.height as i32);
         let shown = match &current {
             Some(view) => DrawFrame::<C>::Texture(view, size),
             None => DrawFrame::None,
         };
-        drawer.draw_into(&offer.frame, layers, shown, s, &shadow)?;
-        offer.drawn_into = true;
-        self.drew_on_gpu = Some(true);
+        let drawn = drawer.draw_into(&offer.frame, layers, shown, s, &shadow);
+        // Trimmed whether or not the draw worked, so failed draws don't keep their records.
         let retention_radius = plan.background + plan.trail_len + 2 * AnalysisStep::MAX_EVERY;
         self.retain_frames(number - retention_radius..=number);
+        drawn?;
+        if let Some(offer) = self.texture.as_mut() {
+            offer.drawn_into = true;
+        }
+        self.drew_on_gpu = Some(true);
         Ok(())
     }
 
@@ -1174,14 +1229,15 @@ impl IncrementalRenderer {
     }
 
     fn update_face_readings(&mut self, s: &RenderSettings, number: i64, window_start: i64) {
+        let (_, motion) = self.displayed_analysis(s, number, window_start);
+        let readings = face_readings(s, motion);
+        self.show_readings(s, readings);
+    }
+
+    /// Keeps what the report shows about faces: whether `s` wants them, and `readings`.
+    fn show_readings(&mut self, s: &RenderSettings, readings: Vec<Reading>) {
         self.faces_wanted = s.faces.any();
-        self.readings = if s.faces.face {
-            let (_, motion) = self.displayed_analysis(s, number, window_start);
-            let models_loaded = crate::faces::runs_on().is_some();
-            crate::faces::readings(models_loaded, &motion.blobs)
-        } else {
-            Vec::new()
-        };
+        self.readings = readings;
     }
 
     /// Drops the drawer if it draws on the slot's lost device `id`. The slot's loss thread
@@ -1696,6 +1752,40 @@ fn cached_analysis<'a>(
 ) -> Option<&'a Segmentation> {
     let analysis = kept.get(&frame)?.record.analysis.as_ref()?;
     (analysis.key == *key).then_some(&analysis.segments)
+}
+
+/// How many analysis steps behind `plan`'s analysis frame [`newest_analysis`] still looks.
+const MAX_ANALYSIS_AGE: i64 = 2;
+
+/// Returns the newest frame up to `plan`'s, at most [`MAX_ANALYSIS_AGE`] analysis steps
+/// behind, whose analysis is cached under the key its own render used, with that analysis.
+/// Returns `plan`'s frame and an empty analysis when there is none. A live render from
+/// textures shows this; [`IncrementalRenderer::displayed_analysis`]
+/// looks for the analysis of `plan`'s own frame, which arrives a render later there.
+fn newest_analysis<'a>(
+    kept: &'a BTreeMap<i64, KeptFrame>,
+    plan: &RenderPlan<'_>,
+) -> (i64, &'a Segmentation) {
+    let s = plan.s;
+    let step = s.analysis_step;
+    let oldest =
+        step.analysis_frame(plan.number, plan.window_start) - MAX_ANALYSIS_AGE * step.every;
+    kept.range(oldest..=plan.number)
+        .rev()
+        .find_map(|(&frame, _)| {
+            let key = analysis_key(s, frame, plan.window_start_of(frame));
+            cached_analysis(kept, frame, &key).map(|motion| (frame, motion))
+        })
+        .unwrap_or((plan.number, &NO_SEGMENTS))
+}
+
+/// What the face readout shows for `motion`'s faces; empty unless the face part is on.
+fn face_readings(s: &RenderSettings, motion: &Segmentation) -> Vec<Reading> {
+    if !s.faces.face {
+        return Vec::new();
+    }
+    let models_loaded = crate::faces::runs_on().is_some();
+    crate::faces::readings(models_loaded, &motion.blobs)
 }
 
 /// [`cached_analysis`] if `frame` isn't stale, which later work may build on.
@@ -4414,6 +4504,111 @@ mod tests {
                 assert!(within_gpu_bound(&cold_render(&frames, n), &edited));
             }
         }
+    }
+
+    /// A live render that analyses a frame late keys the analysis as that frame's own render
+    /// did, near the source's first frame too. Hosts count the frames the settings need, or
+    /// every frame since the first when there are fewer. A streaming history doesn't follow
+    /// this rule for a few frames after the background grows; the key then differs from that
+    /// render's, but storing and looking up still agree.
+    #[test]
+    fn plan_at_keys_like_own_render() {
+        fn plan(s: &RenderSettings, number: i64) -> RenderPlan<'_> {
+            let count = (i64::from(crate::previous_frames_needed(s)) + 1).min(number + 1);
+            RenderPlan::new(s, &Frames(&[]), count as usize, number, (W, H))
+        }
+        let motion = RenderSettings {
+            mode: OutputMode::Overlay,
+            background_frames: 4,
+            ..RenderSettings::default()
+        };
+        let faces = RenderSettings {
+            faces: FaceParts {
+                eyes: true,
+                ..FaceParts::default()
+            },
+            ..motion
+        };
+        for s in [&motion, &faces] {
+            for number in 0..12 {
+                for frame in (number - 2).max(0)..=number {
+                    let own = plan(s, frame);
+                    let late = plan(s, number).at(frame);
+                    let at = format!("frame {frame} in the render of {number}");
+                    assert_eq!(late.window_start, own.window_start, "{at}");
+                    assert_eq!(late.to_analyse, own.to_analyse, "{at}");
+                }
+            }
+        }
+    }
+
+    /// An analysis kept under its own render's key is what the next renders show, one and
+    /// two frames later.
+    #[test]
+    fn newest_analysis_returns_cached_frame() {
+        fn plan(s: &RenderSettings, number: i64) -> RenderPlan<'_> {
+            let count = (i64::from(crate::previous_frames_needed(s)) + 1).min(number + 1);
+            RenderPlan::new(s, &Frames(&[]), count as usize, number, (W, H))
+        }
+        let s = RenderSettings {
+            mode: OutputMode::Overlay,
+            background_frames: 4,
+            ..RenderSettings::default()
+        };
+        let analysed = 10;
+        let mut kept = BTreeMap::new();
+        let key = analysis_key(&s, analysed, plan(&s, analysed).window_start);
+        let segments = Segmentation {
+            width: 1,
+            height: 1,
+            mask: vec![1],
+            ..Segmentation::default()
+        };
+        let entry: &mut KeptFrame = kept.entry(analysed).or_default();
+        entry.record.analysis = Some(Analysis { key, segments });
+        for number in [analysed + 1, analysed + 2] {
+            let (frame, motion) = newest_analysis(&kept, &plan(&s, number));
+            assert_eq!(frame, analysed, "the render of {number}");
+            assert_eq!(motion.mask, [1], "the render of {number}");
+        }
+        let (frame, motion) = newest_analysis(&kept, &plan(&s, analysed + 3));
+        assert_eq!(frame, analysed + 3, "the render 3 frames on");
+        assert!(
+            motion.mask.is_empty(),
+            "the render 3 frames on shows frame {analysed}"
+        );
+    }
+
+    /// With an analysis every 2 frames, one 2 steps old is still shown.
+    #[test]
+    fn newest_analysis_counts_steps() {
+        let s = RenderSettings {
+            mode: OutputMode::Overlay,
+            background_frames: 4,
+            analysis_step: AnalysisStep { every: 2 },
+            ..RenderSettings::default()
+        };
+        let plan = |number: i64| {
+            let count = (i64::from(crate::previous_frames_needed(&s)) + 1).min(number + 1);
+            RenderPlan::new(&s, &Frames(&[]), count as usize, number, (W, H))
+        };
+        let analysed = 10;
+        let mut kept = BTreeMap::new();
+        let key = analysis_key(&s, analysed, plan(analysed).window_start);
+        let segments = Segmentation {
+            width: 1,
+            height: 1,
+            mask: vec![1],
+            ..Segmentation::default()
+        };
+        let entry: &mut KeptFrame = kept.entry(analysed).or_default();
+        entry.record.analysis = Some(Analysis { key, segments });
+        assert_eq!(
+            newest_analysis(&kept, &plan(15)).0,
+            analysed,
+            "the render of 15"
+        );
+        assert_eq!(newest_analysis(&kept, &plan(16)).0, 16, "the render of 16");
     }
 
     /// Which analysis a frame between analyses shows, at 120 frames a second.

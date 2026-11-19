@@ -2596,6 +2596,7 @@ mod tests {
         draw_cases::<u8>(&device, &queue);
         draw_cases::<u16>(&device, &queue);
         draw_cases::<f32>(&device, &queue);
+        assert_marks_from_texture_like_rows(&device, &queue);
         crate::face_inputs::tests::assert_detector_inputs_equal((&device, &queue));
     }
 
@@ -2871,18 +2872,116 @@ mod tests {
         }
     }
 
-    /// A frame given as an RGBA8 texture of its ARGB bytes draws the same picture as its rows,
+    /// A frame in RAM and the same frame as a texture, with a host texture to draw each into.
+    struct FramePair {
+        pixels: Vec<Argb<u8>>,
+        texture: wgpu::TextureView,
+        from_rows: vfx_core::Frame,
+        from_texture: vfx_core::Frame,
+    }
+
+    impl FramePair {
+        const SIZE: (i32, i32) = (320, 180);
+
+        fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+            let (w, h) = Self::SIZE;
+            let pixels = frame_pixels::<u8>(w, h, 12);
+            let texture = frame_texture(device, queue, &pixels, (w, h));
+            let gpu = vfx_core::Gpu::from_parts(device.clone(), queue.clone());
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let target = || vfx_core::Frame::new(&gpu, w as u32, h as u32, format);
+            Self {
+                from_rows: target(),
+                from_texture: target(),
+                pixels,
+                texture,
+            }
+        }
+
+        fn rows(&self) -> View<'_, u8> {
+            View::from_pixels(&self.pixels, Self::SIZE.0, Self::SIZE.1)
+        }
+
+        /// Draws `layers` into `from_rows` from the rows and into `from_texture` from the
+        /// texture, and returns whether the two pictures are equal.
+        fn draws_alike<'m, 't, W: IntoIterator<Item = (&'t Tile, Slot)>>(
+            &self,
+            pass: &mut SwarmPass,
+            layers: impl Fn() -> Layers<'m, W>,
+            s: &RenderSettings,
+        ) -> bool {
+            let shadow = shadow_kernel(SwarmMetrics::new(Self::SIZE.1).scale);
+            let rows = self.rows();
+            pass.submit_into(
+                &self.from_rows,
+                layers(),
+                DrawFrame::Rows(&rows),
+                s,
+                &shadow,
+            )
+            .expect("the draw is accepted");
+            let texture = DrawFrame::<u8>::Texture(&self.texture, Self::SIZE);
+            pass.submit_into(&self.from_texture, layers(), texture, s, &shadow)
+                .expect("the draw is accepted");
+            let (device, queue) = (&pass.shared.device, &pass.shared.queue);
+            read_frame(device, queue, &self.from_rows)
+                == read_frame(device, queue, &self.from_texture)
+        }
+    }
+
+    /// A frame given as an RGBA8 texture of its ARGB bytes draws the same windows as its rows,
     /// the source backdrop and live windows included.
     #[test]
-    fn frame_texture_draws_like_rows() {
+    fn frame_texture_draws_windows_like_rows() {
         let _lock = gpu::gpu_test_lock();
         let context = gpu::test_context();
-        let (device, queue) = (context.swarm.device(), context.swarm.queue());
-        let gpu = vfx_core::Gpu::from_parts(device.clone(), queue.clone());
-        let (w, h) = (320, 180);
-        let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
-        let pixels = frame_pixels::<u8>(w, h, 12);
-        let frame = View::from_pixels(&pixels, w, h);
+        let pair = FramePair::new(context.swarm.device(), context.swarm.queue());
+        let size = FramePair::SIZE;
+        for (name, mut s) in cases() {
+            s.swarm_background = SwarmBackground::Source;
+            s.live_windows = true;
+            let tiles = trail_tiles(size, 12, 3, s.mirror);
+            let windows = visible(&tiles, size, s.max_tiles);
+            let mut pass = SwarmPass::new(context.swarm.clone());
+            let placed = cut_tiles(&mut pass, &tiles, size).expect("the atlas holds the tiles");
+            let slots = || windows.iter().map(|&(i, tile)| (tile, placed.slots[i]));
+            let layers = || Layers::Windows(slots(), Occlusion::Depth);
+            assert!(pair.draws_alike(&mut pass, layers, &s), "{name}");
+        }
+    }
+
+    #[test]
+    fn frame_texture_draws_marks_like_rows() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        assert_marks_from_texture_like_rows(context.swarm.device(), context.swarm.queue());
+    }
+
+    /// Overlay and both mattes drawn from a frame texture equal the same marks drawn from
+    /// the frame's rows.
+    fn assert_marks_from_texture_like_rows(device: &wgpu::Device, queue: &wgpu::Queue) {
+        let pair = FramePair::new(device, queue);
+        let motion = marked_segmentation();
+        for mode in [OutputMode::Overlay, OutputMode::Matte, OutputMode::BoxMatte] {
+            let s = RenderSettings {
+                mode,
+                mirror: true,
+                ..RenderSettings::default()
+            };
+            let marks = Marks::new::<u8>(&s, &motion, 7, FramePair::SIZE).expect("marks");
+            let layers = || Layers::<std::iter::Empty<_>>::Marks(&marks);
+            let mut pass = SwarmPass::new(SwarmPipelines::new(device, queue));
+            assert!(pair.draws_alike(&mut pass, layers, &s), "{mode:?}");
+        }
+    }
+
+    /// An RGBA8 texture holding `pixels`' ARGB bytes, the form [`DrawFrame::Texture`] takes.
+    fn frame_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pixels: &[Argb<u8>],
+        (w, h): (i32, i32),
+    ) -> wgpu::TextureView {
         let size = wgpu::Extent3d {
             width: w as u32,
             height: h as u32,
@@ -2905,34 +3004,11 @@ mod tests {
         };
         queue.write_texture(
             texture.as_image_copy(),
-            bytemuck::cast_slice(&pixels),
+            bytemuck::cast_slice(pixels),
             layout,
             size,
         );
-        let view = texture.create_view(&Default::default());
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let from_rows = vfx_core::Frame::new(&gpu, w as u32, h as u32, format);
-        let from_texture = vfx_core::Frame::new(&gpu, w as u32, h as u32, format);
-        for (name, mut s) in cases() {
-            s.swarm_background = SwarmBackground::Source;
-            s.live_windows = true;
-            let tiles = trail_tiles((w, h), 12, 3, s.mirror);
-            let windows = visible(&tiles, (w, h), s.max_tiles);
-            let mut pass = SwarmPass::new(context.swarm.clone());
-            let placed = cut_tiles(&mut pass, &tiles, (w, h)).expect("the atlas holds the tiles");
-            let slots = || windows.iter().map(|&(i, tile)| (tile, placed.slots[i]));
-            let layers = || Layers::Windows(slots(), Occlusion::Depth);
-            let rows = DrawFrame::Rows(&frame);
-            pass.submit_into(&from_rows, layers(), rows, &s, &shadow)
-                .expect("the draw is accepted");
-            let texture = DrawFrame::<u8>::Texture(&view, (w, h));
-            pass.submit_into(&from_texture, layers(), texture, &s, &shadow)
-                .expect("the draw is accepted");
-            assert!(
-                read_frame(device, queue, &from_rows) == read_frame(device, queue, &from_texture),
-                "{name}"
-            );
-        }
+        texture.create_view(&Default::default())
     }
 
     /// Draws windows of a black picture at `rects` over a `(w, h)` frame of grey `shade`, on
