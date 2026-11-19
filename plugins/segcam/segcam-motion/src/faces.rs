@@ -448,6 +448,10 @@ mod live {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
+    use vfx_core::wgpu;
+
+    use super::AnalysedImage;
+    use crate::analysed_frame::FrameCopy;
     use crate::motion::{Blob, SegmentKind};
     use crate::pixel::{Argb, Channel, View};
     use crate::render::FaceParts;
@@ -479,7 +483,41 @@ mod live {
     /// The detections between keep the last bodies, which move less than faces.
     const BODY_PACE: u32 = 4;
 
-    /// The faces found in one frame, and that frame's pixels.
+    /// The frame a detection's faces were found in, which their windows are cut from.
+    enum DetectionFrame {
+        Pixels {
+            pixels: Arc<dyn Any + Send + Sync>,
+            width: i32,
+            height: i32,
+        },
+        /// An analysed frame's copy, kept on the GPU while the detection runs and while its
+        /// faces are held.
+        Texture(Arc<FrameCopy>),
+    }
+
+    /// An empty frame, for tests' faces.
+    #[cfg(test)]
+    fn no_pixels() -> DetectionFrame {
+        DetectionFrame::Pixels {
+            pixels: Arc::new(()),
+            width: 0,
+            height: 0,
+        }
+    }
+
+    impl DetectionFrame {
+        fn size(&self) -> (i32, i32) {
+            match self {
+                Self::Pixels { width, height, .. } => (*width, *height),
+                Self::Texture(copy) => {
+                    let (width, height) = copy.size();
+                    (width as i32, height as i32)
+                }
+            }
+        }
+    }
+
+    /// The faces found in one frame, and that frame.
     struct Detection {
         blobs: Vec<Blob>,
         /// The parts the render asked for, also when [`BODY_PACE`] left bodies out of this one.
@@ -491,9 +529,7 @@ mod live {
         started: Instant,
         took: Duration,
         body_time: Option<Duration>,
-        pixels: Arc<dyn Any + Send + Sync>,
-        width: i32,
-        height: i32,
+        found_in: DetectionFrame,
     }
 
     /// The newest faces, which every analysis shows until newer ones arrive. They are kept here and
@@ -506,9 +542,7 @@ mod live {
         blobs: Vec<Blob>,
         /// The frame they were found in, which their windows are cut from: a box found a few frames
         /// ago doesn't fit the current frame's picture of a moving face.
-        pixels: Arc<dyn Any + Send + Sync>,
-        width: i32,
-        height: i32,
+        found_in: DetectionFrame,
         /// The newest frame with windows cut for them.
         windows_on: i64,
     }
@@ -523,6 +557,8 @@ mod live {
         requested: Arc<AtomicBool>,
         /// A frame no longer held or asked about, whose allocation the next copy reuses.
         spare_frame: Option<Arc<dyn Any + Send + Sync>>,
+        /// An analysed frame's copy no longer held, for the renderer to put back in its pool.
+        released_copy: Option<Arc<FrameCopy>>,
         held: Option<HeldFaces>,
         /// The parts last asked for.
         parts: FaceParts,
@@ -540,11 +576,11 @@ mod live {
     impl LiveFaces {
         /// Takes the detection finished since the last call, if any, for these `parts`, whose faces
         /// it holds for [`LiveFaces::faces_on`] as attached to `frame` from blob `first_index` on.
-        /// Unless a request is still out, also asks for a detection in the frame's pixels. `cells`
-        /// is as in [`super::find`].
-        pub fn exchange<C: Channel>(
+        /// Unless a request is still out, also asks for a detection in `image`, frame `frame`.
+        /// `cells` is as in [`super::find`].
+        pub(crate) fn exchange<C: Channel>(
             &mut self,
-            view: &View<C>,
+            image: AnalysedImage<'_, C>,
             parts: FaceParts,
             cells: usize,
             frame: i64,
@@ -571,15 +607,16 @@ mod live {
                             .filter(|b| b.kind == SegmentKind::Body);
                         found.blobs.extend(bodies);
                     }
-                    self.spare_frame = Some(replaced.pixels);
+                    match replaced.found_in {
+                        DetectionFrame::Pixels { pixels, .. } => self.spare_frame = Some(pixels),
+                        DetectionFrame::Texture(copy) => self.released_copy = Some(copy),
+                    }
                 }
                 self.held = Some(HeldFaces {
                     frame,
                     first_index,
                     blobs: found.blobs,
-                    pixels: found.pixels,
-                    width: found.width,
-                    height: found.height,
+                    found_in: found.found_in,
                     windows_on: frame,
                 });
             }
@@ -587,8 +624,13 @@ mod live {
             if self.asked_about != Some(frame) && !paced && !self.requested.load(Ordering::Acquire)
             {
                 self.asked_about = Some(frame);
-                self.request(view, parts, cells);
+                self.request(image, parts, cells);
             }
+        }
+
+        /// The analysed frame's copy whose faces were last replaced, to go back in the pool.
+        pub(crate) fn take_released_copy(&mut self) -> Option<Arc<FrameCopy>> {
+            self.released_copy.take()
         }
 
         /// Whether a finished detection waits for the next [`LiveFaces::exchange`].
@@ -609,11 +651,38 @@ mod live {
             })
         }
 
-        /// The frame the held faces were found in, if that was at depth `C`.
+        /// The frame the held faces were found in, if that was pixels at depth `C`.
         pub fn found_in<C: Channel>(&self) -> Option<View<'_, C>> {
             let held = self.held.as_ref()?;
-            let pixels = held.pixels.downcast_ref::<Vec<Argb<C>>>()?;
-            Some(View::from_pixels(pixels, held.width, held.height))
+            let DetectionFrame::Pixels {
+                pixels,
+                width,
+                height,
+            } = &held.found_in
+            else {
+                return None;
+            };
+            let pixels = pixels.downcast_ref::<Vec<Argb<C>>>()?;
+            Some(View::from_pixels(pixels, *width, *height))
+        }
+
+        /// The analysed frame's copy the held faces were found in, if they were found on the
+        /// GPU.
+        pub(crate) fn found_in_copy(&self) -> Option<&wgpu::TextureView> {
+            match &self.held.as_ref()?.found_in {
+                DetectionFrame::Texture(copy) => Some(&copy.view),
+                DetectionFrame::Pixels { .. } => None,
+            }
+        }
+
+        /// The size of the frame the held faces were found in, if that was a copy on the GPU
+        /// or pixels at depth `C`.
+        pub(crate) fn found_in_size<C: Channel>(&self) -> Option<(i32, i32)> {
+            let found_in = &self.held.as_ref()?.found_in;
+            match found_in {
+                DetectionFrame::Pixels { pixels, .. } if !pixels.is::<Vec<Argb<C>>>() => None,
+                _ => Some(found_in.size()),
+            }
         }
 
         /// Whether the held faces' windows leave a trail of `trail_len` frames before frame `next`,
@@ -631,40 +700,74 @@ mod live {
             }
         }
 
-        fn request<C: Channel>(&mut self, frame: &View<C>, parts: FaceParts, cells: usize) {
+        fn request<C: Channel>(
+            &mut self,
+            frame: AnalysedImage<'_, C>,
+            parts: FaceParts,
+            cells: usize,
+        ) {
             // Failed models find nothing, so a copy of the frame would be wasted.
             if super::runs_on().is_none() {
                 return;
             }
             let Some(worker) = worker() else { return };
-            let mut pixels: Vec<Argb<C>> = self
-                .spare_frame
-                .take()
-                .and_then(|spare| spare.downcast::<Vec<Argb<C>>>().ok())
-                .and_then(|spare| Arc::try_unwrap(spare).ok())
-                .unwrap_or_default();
-            pixels.clear();
-            for y in 0..frame.height {
-                pixels.extend_from_slice(frame.row(y));
-            }
-            let (width, height) = (frame.width, frame.height);
             let looked_for_bodies =
                 parts.body && self.next_bodies.is_none_or(|at| Instant::now() >= at);
             let run_parts = FaceParts {
                 body: looked_for_bodies,
                 ..parts
             };
+            // A panic in a broken runtime counts as no faces, so the request still gets an
+            // answer.
+            let find: Box<dyn FnOnce() -> (super::Found, DetectionFrame) + Send> = match frame {
+                AnalysedImage::Pixels(view) => {
+                    let mut pixels: Vec<Argb<C>> = self
+                        .spare_frame
+                        .take()
+                        .and_then(|spare| spare.downcast::<Vec<Argb<C>>>().ok())
+                        .and_then(|spare| Arc::try_unwrap(spare).ok())
+                        .unwrap_or_default();
+                    pixels.clear();
+                    for y in 0..view.height {
+                        pixels.extend_from_slice(view.row(y));
+                    }
+                    let (width, height) = (view.width, view.height);
+                    Box::new(move || {
+                        let image = super::packed_image(&pixels, width, height);
+                        let find = || super::find_in(&image, run_parts, cells);
+                        let found = catch_unwind(AssertUnwindSafe(find)).unwrap_or_default();
+                        let pixels = Arc::new(pixels);
+                        (
+                            found,
+                            DetectionFrame::Pixels {
+                                pixels,
+                                width,
+                                height,
+                            },
+                        )
+                    })
+                }
+                AnalysedImage::Texture {
+                    face_inputs: None, ..
+                } => return,
+                AnalysedImage::Texture {
+                    copy,
+                    face_inputs: Some(inputs),
+                } => {
+                    let (copy, inputs) = (Arc::clone(copy), Arc::clone(inputs));
+                    Box::new(move || {
+                        let find = || super::find_on_gpu(&copy, &inputs, run_parts, cells);
+                        let found = catch_unwind(AssertUnwindSafe(find)).unwrap_or_default();
+                        (found, DetectionFrame::Texture(copy))
+                    })
+                }
+            };
             let answer = Arc::clone(&self.answer);
             let requested = Arc::clone(&self.requested);
             let job = move || {
                 if Arc::strong_count(&answer) > 1 {
-                    // A panic in a broken runtime counts as no faces, so the request still gets an
-                    // answer.
                     let started = Instant::now();
-                    let found = catch_unwind(AssertUnwindSafe(|| {
-                        super::find_in(&pixels, width, height, run_parts, cells)
-                    }))
-                    .unwrap_or_default();
+                    let (found, found_in) = find();
                     if let Ok(mut answer) = answer.lock() {
                         *answer = Some(Detection {
                             blobs: found.blobs,
@@ -673,9 +776,7 @@ mod live {
                             started,
                             took: started.elapsed(),
                             body_time: found.body_time,
-                            pixels: Arc::new(pixels),
-                            width,
-                            height,
+                            found_in,
                         });
                     }
                 }
@@ -693,7 +794,8 @@ mod live {
 
         /// Drops the faces held and any answer on its way: the frames changed, a render stopped
         /// asking for faces, or a render isn't live, so what the next live one holds would be from
-        /// wherever the host was before.
+        /// wherever the host was before. Also drops a replaced copy not yet back in the pool,
+        /// which may be on a device that is gone.
         pub fn forget(&mut self) {
             if Arc::strong_count(&self.answer) > 1 {
                 self.answer = Arc::default();
@@ -701,6 +803,7 @@ mod live {
                 *answer = None;
             }
             self.held = None;
+            self.released_copy = None;
             self.asked_about = None;
             self.next_bodies = None;
         }
@@ -717,9 +820,7 @@ mod live {
                 frame,
                 first_index,
                 blobs,
-                pixels: Arc::new(()),
-                width: 0,
-                height: 0,
+                found_in: no_pixels(),
                 windows_on: frame,
             });
         }
@@ -727,7 +828,12 @@ mod live {
         #[cfg(test)]
         pub fn hold_pixels(&mut self, pixels: Vec<Argb<u8>>, width: i32, height: i32) {
             let held = self.held.as_mut().expect("faces held");
-            (held.pixels, held.width, held.height) = (Arc::new(pixels), width, height);
+            let pixels = Arc::new(pixels);
+            held.found_in = DetectionFrame::Pixels {
+                pixels,
+                width,
+                height,
+            };
         }
 
         /// Leaves an answer as the worker would, with its frame all `found_in`.
@@ -739,7 +845,7 @@ mod live {
             found_in: Argb<u8>,
             (width, height): (i32, i32),
         ) {
-            let pixels = vec![found_in; (width * height) as usize];
+            let pixels = Arc::new(vec![found_in; (width * height) as usize]);
             *self.answer.lock().unwrap() = Some(Detection {
                 blobs,
                 parts,
@@ -747,9 +853,11 @@ mod live {
                 started: Instant::now(),
                 took: Duration::ZERO,
                 body_time: None,
-                pixels: Arc::new(pixels),
-                width,
-                height,
+                found_in: DetectionFrame::Pixels {
+                    pixels,
+                    width,
+                    height,
+                },
             });
         }
 
@@ -769,9 +877,26 @@ mod live {
                 started: Instant::now(),
                 took,
                 body_time: looked_for_bodies.then_some(took),
-                pixels: Arc::new(()),
-                width: 0,
-                height: 0,
+                found_in: no_pixels(),
+            });
+        }
+
+        /// Leaves an answer found in `copy`, an analysed frame's copy, as the worker would.
+        #[cfg(test)]
+        pub(crate) fn answer_in_copy(
+            &mut self,
+            parts: FaceParts,
+            blobs: Vec<Blob>,
+            copy: Arc<FrameCopy>,
+        ) {
+            *self.answer.lock().unwrap() = Some(Detection {
+                blobs,
+                parts,
+                looked_for_bodies: true,
+                started: Instant::now(),
+                took: Duration::ZERO,
+                body_time: None,
+                found_in: DetectionFrame::Texture(copy),
             });
         }
 
@@ -821,7 +946,26 @@ pub fn find<C: Channel>(frame: &View<C>, parts: FaceParts, cells: usize) -> Vec<
     for y in 0..frame.height {
         pixels.extend_from_slice(frame.row(y));
     }
-    find_in(&pixels, frame.width, frame.height, parts, cells).blobs
+    let image = packed_image(&pixels, frame.width, frame.height);
+    find_in(&image, parts, cells).blobs
+}
+
+/// A frame of tightly packed rows as the models read it. The models sample the pixels at
+/// their own sizes, so the frame isn't converted first.
+#[cfg(not(target_arch = "wasm32"))]
+fn packed_image<C: Channel>(pixels: &[Argb<C>], width: i32, height: i32) -> segcam_face::Image<'_> {
+    use segcam_face::{Image, Pixels};
+
+    Image {
+        pixels: match size_of::<C>() {
+            1 => Pixels::Argb8(bytemuck::cast_slice(pixels)),
+            2 => Pixels::Argb16(bytemuck::cast_slice(pixels)),
+            _ => Pixels::ArgbF32(bytemuck::cast_slice(pixels)),
+        },
+        width: width.max(0) as usize,
+        height: height.max(0) as usize,
+        stride: width.max(0) as usize,
+    }
 }
 
 /// What [`find_in`] found, and how long its body detection took if it ran one.
@@ -832,30 +976,135 @@ struct Found {
     body_time: Option<std::time::Duration>,
 }
 
-/// [`find`] in a frame of tightly packed rows, once the models have loaded. The models sample the
-/// pixels at their own sizes, so the frame isn't converted first.
+/// The frame an analysis reads: its pixels, or its RGBA8 copy on the GPU. A live detection
+/// reads the copy through `face_inputs`, the readback that makes the models' inputs; without
+/// one, faces are not looked for in the copy.
+#[derive(Clone, Copy)]
+pub(crate) enum AnalysedImage<'a, C> {
+    Pixels(&'a View<'a, C>),
+    Texture {
+        copy: &'a std::sync::Arc<crate::analysed_frame::FrameCopy>,
+        #[cfg(not(target_arch = "wasm32"))]
+        face_inputs:
+            Option<&'a std::sync::Arc<std::sync::Mutex<crate::face_inputs::FaceInputReadback>>>,
+    },
+}
+
+impl<C> AnalysedImage<'_, C> {
+    pub(crate) fn size(&self) -> (i32, i32) {
+        match self {
+            Self::Pixels(view) => (view.width, view.height),
+            Self::Texture { copy, .. } => {
+                let (width, height) = copy.size();
+                (width as i32, height as i32)
+            }
+        }
+    }
+}
+
+/// How long the face worker waits for model inputs made on the GPU. A wait that runs out
+/// finds nothing in that frame.
 #[cfg(not(target_arch = "wasm32"))]
-fn find_in<C: Channel>(
-    pixels: &[Argb<C>],
-    width: i32,
-    height: i32,
+const INPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`find_in`] in `copy`, an analysed frame's RGBA8 copy. YuNet's and PicoDet's inputs are
+/// made from it on the GPU and read back first, a face's mesh crop when the mesh asks.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_on_gpu(
+    copy: &crate::analysed_frame::FrameCopy,
+    readback: &std::sync::Mutex<crate::face_inputs::FaceInputReadback>,
     parts: FaceParts,
     cells: usize,
 ) -> Found {
-    use segcam_face::{Image, Kind, Parts, Pixels};
+    use crate::face_inputs::ModelInput;
+
+    let faces = parts.face || parts.eyes || parts.mouth;
+    let mut inputs = Vec::new();
+    if faces {
+        inputs.push(ModelInput::YuNet);
+    }
+    if parts.body {
+        inputs.push(ModelInput::PicoDet);
+    }
+    if inputs.is_empty() {
+        return Found::default();
+    }
+    let size = copy.size();
+    let read = lock_readback(readback).read(&copy.view, size, &inputs, INPUT_TIMEOUT);
+    let Ok(bytes) = read else {
+        return Found::default();
+    };
+    let yunet_bytes = if faces {
+        3 * segcam_face::yunet::INPUT.pow(2)
+    } else {
+        0
+    };
+    let (yunet, picodet) = bytes.split_at(yunet_bytes);
+    let frame = GpuModelInputs {
+        size: (size.0 as usize, size.1 as usize),
+        yunet: faces.then_some(yunet),
+        picodet: parts.body.then_some(picodet),
+        copy: &copy.view,
+        readback,
+    };
+    find_in(&frame, parts, cells)
+}
+
+/// Locks `readback` for one read. A read that panicked leaves at most a slot taken, which the
+/// next read frees, so a poisoned lock is still used.
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_readback(
+    readback: &std::sync::Mutex<crate::face_inputs::FaceInputReadback>,
+) -> std::sync::MutexGuard<'_, crate::face_inputs::FaceInputReadback> {
+    readback
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The models' inputs for a frame on the GPU: the detectors' bytes read back, and the
+/// readback that makes a mesh crop's bytes from the frame's copy.
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuModelInputs<'a> {
+    size: (usize, usize),
+    yunet: Option<&'a [u8]>,
+    picodet: Option<&'a [u8]>,
+    copy: &'a vfx_core::wgpu::TextureView,
+    readback: &'a std::sync::Mutex<crate::face_inputs::FaceInputReadback>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl segcam_face::ModelInputs for GpuModelInputs<'_> {
+    fn frame_size(&self) -> (usize, usize) {
+        self.size
+    }
+
+    fn fill_yunet(&self, input: &mut [f32]) -> Option<f64> {
+        segcam_face::yunet::fill_input_from_bytes(self.yunet?, input)?;
+        Some(segcam_face::yunet::scale(self.size.0, self.size.1))
+    }
+
+    fn fill_picodet(&self, input: &mut [f32]) -> Option<()> {
+        segcam_face::picodet::fill_input_from_bytes(self.picodet?, input)
+    }
+
+    fn fill_mesh(&self, crop: &segcam_face::mesh::Crop, input: &mut [f32]) -> Option<()> {
+        use crate::face_inputs::ModelInput;
+
+        let mut readback = lock_readback(self.readback);
+        let size = (self.size.0 as u32, self.size.1 as u32);
+        let crop = [ModelInput::Mesh(crop)];
+        let bytes = readback.read(self.copy, size, &crop, INPUT_TIMEOUT).ok()?;
+        segcam_face::mesh::fill_input_from_bytes(&bytes, input)
+    }
+}
+
+/// [`find`] in `frame`, once the models have loaded.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_in(frame: &dyn segcam_face::ModelInputs, parts: FaceParts, cells: usize) -> Found {
+    use segcam_face::{Kind, Parts};
 
     use crate::motion::{NormRect, SegmentKind};
 
-    let image = Image {
-        pixels: match size_of::<C>() {
-            1 => Pixels::Argb8(bytemuck::cast_slice(pixels)),
-            2 => Pixels::Argb16(bytemuck::cast_slice(pixels)),
-            _ => Pixels::ArgbF32(bytemuck::cast_slice(pixels)),
-        },
-        width: width.max(0) as usize,
-        height: height.max(0) as usize,
-        stride: width.max(0) as usize,
-    };
     let Some(mut slot) = models::lock() else {
         return Found::default();
     };
@@ -870,7 +1119,7 @@ fn find_in<C: Channel>(
         body: parts.body,
     };
     let blobs = segmenter
-        .find(&image, wanted)
+        .find(frame, wanted)
         .iter()
         .map(|s| Blob {
             bounds: NormRect {
@@ -915,9 +1164,9 @@ pub struct LiveFaces;
 
 #[cfg(target_arch = "wasm32")]
 impl LiveFaces {
-    pub fn exchange<C: Channel>(
+    pub(crate) fn exchange<C: Channel>(
         &mut self,
-        _view: &View<C>,
+        _image: AnalysedImage<'_, C>,
         _parts: FaceParts,
         _cells: usize,
         _frame: i64,
@@ -930,6 +1179,20 @@ impl LiveFaces {
     }
 
     pub fn found_in<C: Channel>(&self) -> Option<View<'_, C>> {
+        None
+    }
+
+    pub(crate) fn found_in_copy(&self) -> Option<&vfx_core::wgpu::TextureView> {
+        None
+    }
+
+    pub(crate) fn found_in_size<C: Channel>(&self) -> Option<(i32, i32)> {
+        None
+    }
+
+    pub(crate) fn take_released_copy(
+        &mut self,
+    ) -> Option<std::sync::Arc<crate::analysed_frame::FrameCopy>> {
         None
     }
 
@@ -1043,10 +1306,10 @@ mod tests {
             ..FaceParts::default()
         };
         let mut live = LiveFaces::default();
-        live.exchange(&view, parts, 1, 0, 0);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 0, 0);
         for frame in 1..4 {
             live.forget();
-            live.exchange(&view, parts, 1, frame, 0);
+            live.exchange(AnalysedImage::Pixels(&view), parts, 1, frame, 0);
         }
         assert_eq!(live.requests_sent, 1);
         drop(models);
@@ -1065,12 +1328,12 @@ mod tests {
         };
         let mut slow = LiveFaces::default();
         slow.answer_after(parts, Vec::new(), Duration::from_secs(3600), true);
-        slow.exchange(&view, parts, 1, 0, 0);
-        slow.exchange(&view, parts, 1, 1, 0);
+        slow.exchange(AnalysedImage::Pixels(&view), parts, 1, 0, 0);
+        slow.exchange(AnalysedImage::Pixels(&view), parts, 1, 1, 0);
         assert_eq!(slow.requests_sent, 0, "asked while the device is busy");
         let mut quick = LiveFaces::default();
         quick.answer_after(parts, Vec::new(), Duration::ZERO, true);
-        quick.exchange(&view, parts, 1, 0, 0);
+        quick.exchange(AnalysedImage::Pixels(&view), parts, 1, 0, 0);
         assert_eq!(quick.requests_sent, 1);
         drop(models);
     }
@@ -1095,10 +1358,10 @@ mod tests {
         let mut live = LiveFaces::default();
         live.hold(parts, vec![blob(SegmentKind::Body)], 0, 0);
         live.answer_after(parts, vec![blob(SegmentKind::Face)], busy, false);
-        live.exchange(&view, parts, 1, 1, 0);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 1, 0);
         assert_eq!(kinds(&live), [SegmentKind::Face, SegmentKind::Body]);
         live.answer_after(parts, vec![blob(SegmentKind::Face)], busy, true);
-        live.exchange(&view, parts, 1, 1, 0);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 1, 0);
         assert_eq!(kinds(&live), [SegmentKind::Face]);
     }
 
@@ -1114,13 +1377,13 @@ mod tests {
             ..FaceParts::default()
         };
         let mut live = LiveFaces::default();
-        live.exchange(&view, parts, 1, 0, 0);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 0, 0);
         live.forget();
         drop(models);
         while live.request_out() {
             std::thread::yield_now();
         }
-        live.exchange(&view, parts, 1, 1, 0);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 1, 0);
         assert!(!live.holds_faces());
     }
 
@@ -1151,6 +1414,95 @@ mod tests {
     fn reading_value(readings: &[Reading], name: &str) -> Option<f32> {
         let reading = readings.iter().find(|r| r.name == name)?;
         Some(reading.value)
+    }
+
+    /// A panic while the readback was locked leaves later reads working.
+    #[test]
+    fn poisoned_readback_still_reads() {
+        use crate::face_inputs::tests::{frame_copy, noise};
+        use crate::face_inputs::{FaceInputPass, FaceInputReadback};
+        use segcam_face::ModelInputs;
+
+        let _lock = crate::gpu::gpu_test_lock();
+        let context = crate::gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let size = (64, 36);
+        let copy = frame_copy(device, queue, &noise(size), size);
+        let pass = FaceInputPass::new(device, queue);
+        let readback = std::sync::Mutex::new(FaceInputReadback::new(pass));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = readback.lock();
+            panic!("a read failed");
+        }));
+        assert!(panicked.is_err() && readback.is_poisoned());
+        let inputs = GpuModelInputs {
+            size: (64, 36),
+            yunet: None,
+            picodet: None,
+            copy: &copy.view,
+            readback: &readback,
+        };
+        let crop = segcam_face::mesh::Crop {
+            centre: (32.0, 18.0),
+            size: 30.0,
+            angle: 0.0,
+        };
+        let mut input = vec![0.0; 3 * segcam_face::mesh::INPUT.pow(2)];
+        assert!(inputs.fill_mesh(&crop, &mut input).is_some(), "no crop");
+    }
+
+    /// Face Mesh finds the same landmarks, within a pixel, in a crop made on the GPU as in
+    /// the CPU's crop of the same frame.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    #[ignore = "needs SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
+    fn gpu_crop_landmarks_match_cpu() {
+        use segcam_face::runtime::{Device, OrtFaceMesh, OrtYuNet};
+        use segcam_face::{Detector, FACE_MESH_MODEL, Image, Landmarker, Pixels, YUNET_MODEL};
+
+        use crate::face_inputs::tests::{frame_copy, portrait};
+        use crate::face_inputs::{FaceInputPass, FaceInputReadback};
+
+        let (argb, (width, height)) = portrait();
+        let image = Image {
+            pixels: Pixels::Argb8(&argb),
+            width: width as usize,
+            height: height as usize,
+            stride: width as usize,
+        };
+        let mut yunet = OrtYuNet::new(YUNET_MODEL, Device::Cpu).expect("YuNet loads");
+        let face = yunet.detect(&image).first().copied().expect("a face");
+        let mut mesh = OrtFaceMesh::new(FACE_MESH_MODEL, Device::Cpu).expect("the mesh loads");
+        let cpu = mesh
+            .landmarks(&image, &face)
+            .expect("landmarks from the CPU crop");
+
+        let _lock = crate::gpu::gpu_test_lock();
+        let context = crate::gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let copy = frame_copy(device, queue, &argb, (width, height));
+        let pass = FaceInputPass::new(device, queue);
+        let readback = std::sync::Mutex::new(FaceInputReadback::new(pass));
+        let inputs = GpuModelInputs {
+            size: (width as usize, height as usize),
+            yunet: None,
+            picodet: None,
+            copy: &copy.view,
+            readback: &readback,
+        };
+        let gpu = mesh
+            .landmarks(&inputs, &face)
+            .expect("landmarks from the GPU crop");
+        let pixels = |(x, y): (f64, f64)| (x * f64::from(width), y * f64::from(height));
+        let farthest = cpu
+            .iter()
+            .zip(&gpu)
+            .map(|(&a, &b)| {
+                let (a, b) = (pixels(a), pixels(b));
+                (a.0 - b.0).abs().max((a.1 - b.1).abs())
+            })
+            .fold(0.0, f64::max);
+        assert!(farthest <= 1.0, "a landmark moved {farthest} pixels");
     }
 
     fn face_blob() -> Blob {

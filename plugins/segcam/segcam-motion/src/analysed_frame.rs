@@ -4,9 +4,14 @@
 //! analysis.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 
 use vfx_core::wgpu;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::face_inputs::{FaceInputPass, FaceInputReadback};
 use crate::grid_pass::{GridError, GridReadback};
 use crate::motion::LumaGrid;
 
@@ -14,13 +19,21 @@ use crate::motion::LumaGrid;
 pub(crate) struct FinishedFrame {
     pub number: i64,
     pub grid: LumaGrid,
-    /// RGBA8 holding the frame's ARGB bytes, the layout the tile cut reads.
-    pub copy: wgpu::TextureView,
+    pub copy: Arc<FrameCopy>,
 }
 
-struct FrameCopy {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
+/// An RGBA8 texture holding a frame's ARGB bytes, the layout the tile cut reads. A face
+/// detection keeps its frame's copy, which then stays out of the pool until
+/// [`AnalysedFrames::recycle`] gets it back.
+pub(crate) struct FrameCopy {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+}
+
+impl FrameCopy {
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.texture.width(), self.texture.height())
+    }
 }
 
 /// Copies each analysed frame and reads its grid back through a [`GridReadback`], so a live
@@ -33,11 +46,16 @@ pub(crate) struct AnalysedFrames {
     grids: GridReadback,
     /// Frame numbers by the index of their grid's readback.
     in_flight: BTreeMap<u64, i64>,
-    copies: BTreeMap<i64, FrameCopy>,
+    copies: BTreeMap<i64, Arc<FrameCopy>>,
     /// Copies released, for the next frames of the same size.
     free: Vec<FrameCopy>,
     /// The copy [`Self::current`] made of a frame `submit` didn't copy.
     latest: Option<FrameCopy>,
+    /// Made on the first detection that asks for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    face_inputs: Option<Arc<Mutex<FaceInputReadback>>>,
+    #[cfg(test)]
+    copies_made: std::cell::Cell<usize>,
 }
 
 impl AnalysedFrames {
@@ -95,7 +113,20 @@ impl AnalysedFrames {
             copies: BTreeMap::new(),
             free: Vec::new(),
             latest: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            face_inputs: None,
+            #[cfg(test)]
+            copies_made: Default::default(),
         }
+    }
+
+    /// The readback that makes face model inputs from these frames' copies, on their device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn face_inputs(&mut self) -> &Arc<Mutex<FaceInputReadback>> {
+        self.face_inputs.get_or_insert_with(|| {
+            let pass = FaceInputPass::new(&self.device, &self.queue);
+            Arc::new(Mutex::new(FaceInputReadback::new(pass)))
+        })
     }
 
     /// Starts the grid of `frame`, frame `number`, at `grid_width` cells across, and copies the
@@ -111,7 +142,7 @@ impl AnalysedFrames {
         };
         let copy = self.copy_to_argb(frame);
         self.in_flight.insert(index, number);
-        self.copies.insert(number, copy);
+        self.copies.insert(number, Arc::new(copy));
         Ok(())
     }
 
@@ -151,6 +182,8 @@ impl AnalysedFrames {
     }
 
     fn new_copy(&self, size: wgpu::Extent3d) -> FrameCopy {
+        #[cfg(test)]
+        self.copies_made.set(self.copies_made.get() + 1);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("segcam analysed frame"),
             size,
@@ -209,19 +242,32 @@ impl AnalysedFrames {
         self.in_flight.retain(|_, &mut later| later > number);
         let older: Vec<i64> = self.copies.range(..number).map(|(&n, _)| n).collect();
         for n in older {
-            self.release(n);
+            self.release_copy(n);
         }
         Ok(self.copies.get(&number).map(|copy| FinishedFrame {
             number,
             grid: finished.grid,
-            copy: copy.view.clone(),
+            copy: Arc::clone(copy),
         }))
     }
 
-    /// Lets the copy of frame `number` go. The queue orders a later frame's copy into the same
-    /// texture after the cut that reads it.
-    pub(crate) fn release(&mut self, number: i64) {
+    /// Lets `finished`'s copy go. The queue orders a later frame's copy into the same texture
+    /// after the cut that reads it. A copy a detection keeps stays out of the pool.
+    pub(crate) fn release(&mut self, finished: FinishedFrame) {
+        let FinishedFrame { number, copy, .. } = finished;
+        drop(copy);
+        self.release_copy(number);
+    }
+
+    fn release_copy(&mut self, number: i64) {
         if let Some(copy) = self.copies.remove(&number) {
+            self.recycle(copy);
+        }
+    }
+
+    /// Puts `copy` back in the pool if nothing else holds it.
+    pub(crate) fn recycle(&mut self, copy: Arc<FrameCopy>) {
+        if let Ok(copy) = Arc::try_unwrap(copy) {
             self.free.push(copy);
         }
     }
@@ -232,7 +278,56 @@ impl AnalysedFrames {
         self.in_flight.clear();
         let numbers: Vec<i64> = self.copies.keys().copied().collect();
         for n in numbers {
-            self.release(n);
+            self.release_copy(n);
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::gpu;
+
+    /// A frame whose copies are released after each analysis takes one copy from the pool
+    /// again and again.
+    #[test]
+    fn released_copy_is_reused() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let size = wgpu::Extent3d {
+            width: 64,
+            height: 36,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let frame = vfx_core::Frame {
+            view: texture.create_view(&Default::default()),
+            texture,
+            width: size.width,
+            height: size.height,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+        };
+        let grids = GridReadback::new(context.swarm.grid_pass());
+        let mut frames = AnalysedFrames::new(device, queue, grids);
+        for number in 0..6 {
+            frames.submit(&frame, number, 16).expect("the grid starts");
+            vfx_core::poll_device(device, wgpu::PollType::wait_indefinitely()).expect("a device");
+            let finished = frames
+                .newest_finished()
+                .expect("a grid")
+                .expect("its frame");
+            frames.release(finished);
+        }
+        assert_eq!(frames.copies_made.get(), 1);
     }
 }

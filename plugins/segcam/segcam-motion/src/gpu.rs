@@ -499,16 +499,17 @@ impl Drawer {
     }
 
     /// [`Self::cut_tiles`] from a [`FinishedFrame`](crate::analysed_frame::FinishedFrame)'s
-    /// copy, with no face tiles.
+    /// copy, and face tiles from the copy their faces were found in.
     pub(crate) fn cut_tiles_from_texture(
         &mut self,
         tiles: &[Tile],
         frame: &wgpu::TextureView,
+        faces: Option<&wgpu::TextureView>,
         mirrored: bool,
         canvas_height: i32,
     ) -> Option<AtlasAllocation> {
         self.pass
-            .cut_tiles_from_texture(tiles, frame, mirrored, canvas_height)
+            .cut_tiles_from_texture(tiles, frame, faces, mirrored, canvas_height)
     }
 
     /// Starts the analysed frames of a live source on this drawer's device.

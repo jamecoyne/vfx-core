@@ -1204,6 +1204,8 @@ mod tests {
     /// segcam Overlay on a 64 x 64 still of grey `shade`, rendered once at time 0, with the
     /// picture it gave.
     fn rendered_still(gpu: &Gpu, shade: f32) -> (Effects, Controls, ParamValues, Vec<f32>) {
+        // A live render fails while segcam's device opens, and the first one must finish.
+        segcam_motion::gpu::status().expect("a device for segcam");
         let mut effects = Effects::new(gpu);
         let (controls, values) = segcam_overlay();
         effects.start_stream(gpu, "still".into(), (64, 64), None);

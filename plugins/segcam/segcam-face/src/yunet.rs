@@ -15,7 +15,14 @@ pub struct Face {
     pub score: f32,
 }
 
+/// The scale from a frame of `(width, height)` to YuNet's input: the longer side fits.
+pub fn scale(width: usize, height: usize) -> f64 {
+    INPUT as f64 / width.max(height) as f64
+}
+
 /// Scales the image into the top-left of YuNet's 1x3x640x640 BGR input, nearest pixel, 0 to 255.
+/// The frame fills `(width, height) * 640 / longer side` input pixels, rounded down, and input
+/// pixel `(x, y)` reads frame pixel `(x, y) * longer side / 640`, rounded down. The rest is 0.
 /// Returns the scale used, or `None` for an unusable image.
 pub fn fill_input(image: &Image, input: &mut [f32]) -> Option<f64> {
     let plane = INPUT * INPUT;
@@ -23,28 +30,37 @@ pub fn fill_input(image: &Image, input: &mut [f32]) -> Option<f64> {
         return None;
     }
     let (w, h) = (image.width, image.height);
-    let scale = INPUT as f64 / w.max(h) as f64;
-    let (sw, sh) = (
-        ((w as f64 * scale) as usize).min(INPUT),
-        ((h as f64 * scale) as usize).min(INPUT),
-    );
+    let longer = w.max(h);
     input.fill(0.0);
-    for y in 0..sh {
-        let sy = ((y as f64 / scale) as usize).min(h - 1);
-        for x in 0..sw {
-            let [r, g, b] = image.rgb(((x as f64 / scale) as usize).min(w - 1), sy);
+    for y in 0..h * INPUT / longer {
+        let sy = y * longer / INPUT;
+        for x in 0..w * INPUT / longer {
+            let [r, g, b] = image.rgb(x * longer / INPUT, sy);
             let i = y * INPUT + x;
             (input[i], input[plane + i], input[2 * plane + i]) = (b, g, r);
         }
     }
-    Some(scale)
+    Some(scale(w, h))
 }
 
-/// Faces from YuNet's outputs for an input filled by [`fill_input`] at `scale`, best first.
-/// `outputs` are the class, objectness, box and landmark maps for strides 8, 16 and 32.
+/// Fills YuNet's input from its bytes, three planes of 640 x 640 in [`fill_input`]'s order.
+pub fn fill_input_from_bytes(bytes: &[u8], input: &mut [f32]) -> Option<()> {
+    let len = 3 * INPUT * INPUT;
+    if bytes.len() < len || input.len() < len {
+        return None;
+    }
+    for (value, &byte) in input.iter_mut().zip(&bytes[..len]) {
+        *value = f32::from(byte);
+    }
+    Some(())
+}
+
+/// Faces from YuNet's outputs for an input filled by [`fill_input`] at `scale` from a frame of
+/// `frame_size`, best first. `outputs` are the class, objectness, box and landmark maps for
+/// strides 8, 16 and 32.
 pub fn faces(
     outputs: &[&[f32]; 12],
-    image: &Image,
+    frame_size: (usize, usize),
     scale: f64,
     score_threshold: f32,
     nms_threshold: f32,
@@ -57,7 +73,7 @@ pub fn faces(
         nms_threshold,
         max_faces,
     );
-    let (fw, fh) = (image.width as f64 * scale, image.height as f64 * scale);
+    let (fw, fh) = (frame_size.0 as f64 * scale, frame_size.1 as f64 * scale);
     for face in &mut faces {
         let r = face.rect;
         face.rect = Rect {

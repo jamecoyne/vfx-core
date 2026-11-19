@@ -482,7 +482,7 @@ mod tests {
         let mut from_rows = SwarmPass::new(context.swarm.clone());
         let mut from_copy = SwarmPass::new(context.swarm.clone());
         let rows = from_rows.cut_tiles(&tiles, Some(&view), None, false, h);
-        let copy = from_copy.cut_tiles_from_texture(&tiles, &analysed.copy, false, h);
+        let copy = from_copy.cut_tiles_from_texture(&tiles, &analysed.copy.view, None, false, h);
         let (rows, copy) = (rows.expect("room"), copy.expect("room"));
         let mut compared = 0;
         for (tile, (a, b)) in tiles.iter().zip(rows.slots.iter().zip(&copy.slots)) {

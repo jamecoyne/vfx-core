@@ -29,11 +29,29 @@ pub fn fill_input(image: &Image, input: &mut [f32]) -> Option<()> {
         for x in 0..INPUT {
             let rgb = image.rgb(x * w / INPUT, y * h / INPUT);
             for (c, value) in rgb.into_iter().enumerate() {
-                input[c * plane + y * INPUT + x] = (value / 255.0 - MEAN[c]) / STD[c];
+                input[c * plane + y * INPUT + x] = normalized(value, c);
             }
         }
     }
     Some(())
+}
+
+/// Fills PicoDet's input from its bytes, three planes of 416 x 416 in [`fill_input`]'s order
+/// before normalizing.
+pub fn fill_input_from_bytes(bytes: &[u8], input: &mut [f32]) -> Option<()> {
+    let plane = INPUT * INPUT;
+    if bytes.len() < 3 * plane || input.len() < 3 * plane {
+        return None;
+    }
+    for (i, (value, &byte)) in input.iter_mut().zip(&bytes[..3 * plane]).enumerate() {
+        *value = normalized(f32::from(byte), i / plane);
+    }
+    Some(())
+}
+
+/// A channel value from 0 to 255 normalized with ImageNet's mean and deviation.
+fn normalized(value: f32, channel: usize) -> f32 {
+    (value / 255.0 - MEAN[channel]) / STD[channel]
 }
 
 /// People from PicoDet's outputs, best first: the class maps for strides 8 to 64, then the box maps.

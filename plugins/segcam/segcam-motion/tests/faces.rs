@@ -273,7 +273,8 @@ fn readings_match_model_output() {
         .unwrap();
 
     let report = effect.report();
-    assert_eq!(report.draw.as_deref(), Some("CPU"));
+    let draw = report.draw.as_deref().unwrap_or_default();
+    assert!(draw.starts_with("GPU"), "drawn on {draw:?}");
     assert!(report.faces.is_some());
     let reading_of = |name: &str| {
         let reading = report.readings.iter().find(|r| r.name == name);
