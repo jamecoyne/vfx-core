@@ -145,6 +145,13 @@ pub trait CpuEffect: Send {
     /// the render thread.
     fn values_known(&self, _params: &ParamValues) {}
 
+    /// Gets ready what the first render would otherwise wait for, such as a device and what
+    /// is built on it. A host calls it off the render path, and it may take as long as
+    /// opening a device. It may be called any number of times, and a second call builds
+    /// nothing, or never. The host calls it on an instance that doesn't render, so what it
+    /// builds belongs in state the process shares.
+    fn prepare(&self) {}
+
     /// Renders the last of `count` frames into `out`. `frames` hands out the frames the effect asks
     /// for. The current frame is at `count - 1`, and a frame the host doesn't have comes back as
     /// `None`.

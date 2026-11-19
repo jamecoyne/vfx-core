@@ -181,6 +181,14 @@ impl<T: Send + Sync + 'static> DeviceBuild<T> {
         drop(gone);
     }
 
+    /// The value built on the slot's device, if the build is done. It starts no open or build.
+    pub fn built(&self) -> Option<Arc<T>> {
+        match &*self.state() {
+            State::Ready { value, device } if device.lost().is_none() => Some(value.clone()),
+            _ => None,
+        }
+    }
+
     /// Returns the value on the slot's device, or the reason there isn't one. It never blocks. It
     /// starts a build on a device it hasn't seen yet.
     pub fn try_wait(&'static self) -> Result<Arc<T>, NoDevice> {

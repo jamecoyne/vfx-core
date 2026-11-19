@@ -230,6 +230,11 @@ impl CpuEffect for SegcamMotion {
         }
     }
 
+    fn prepare(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::gpu::prepare();
+    }
+
     fn render(
         &mut self,
         frames: &mut dyn FrameSource,

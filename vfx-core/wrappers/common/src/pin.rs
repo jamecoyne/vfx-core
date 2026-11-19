@@ -4,7 +4,7 @@
 
 /// Pins this DLL for the life of the process. Repeat calls do nothing.
 #[cfg(target_os = "windows")]
-pub(crate) fn pin_module() {
+pub fn pin_module() {
     use std::sync::Once;
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
@@ -28,7 +28,7 @@ pub(crate) fn pin_module() {
 /// Pins this shared library for the life of the process: reopening the already loaded image with
 /// `RTLD_NODELETE` makes every later `dlclose` of it leave it mapped. Repeat calls do nothing.
 #[cfg(unix)]
-pub(crate) fn pin_module() {
+pub fn pin_module() {
     use std::sync::Once;
 
     static PIN: Once = Once::new();
@@ -54,7 +54,7 @@ pub(crate) fn pin_module() {
 }
 
 #[cfg(not(any(target_os = "windows", unix)))]
-pub(crate) fn pin_module() {}
+pub fn pin_module() {}
 
 #[cfg(test)]
 mod tests {

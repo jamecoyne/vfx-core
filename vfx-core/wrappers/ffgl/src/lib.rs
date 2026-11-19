@@ -15,6 +15,8 @@
 //! time running backwards starts the history over.
 
 mod argb_transfer;
+#[cfg(target_os = "macos")]
+mod live_input;
 mod params;
 #[cfg(target_os = "windows")]
 mod shared;
@@ -148,6 +150,12 @@ struct CpuEffectState {
     /// Whether the effect was told the shared device was lost, so it hears once per
     /// loss.
     told_device_lost: bool,
+    /// The last texture input's sampled rows, for detecting a repeat without reading it.
+    #[cfg(target_os = "macos")]
+    last_rows: live_input::RowSample,
+    /// The current frame's pixels, when read on request.
+    #[cfg(target_os = "macos")]
+    input_pixels: Vec<Argb<u8>>,
 }
 
 /// Frames between logging an effect's report while its draw path holds.
@@ -178,6 +186,78 @@ struct Instance {
     renders_until_own_device_loss: Option<u32>,
 }
 
+/// How long FF_DEINITIALISE waits for the thread [`prepare_cpu_effect`] started. Its device
+/// open can take up to the slot's 30 s deadline; a thread still running then is left to finish
+/// on its own.
+#[cfg(target_os = "macos")]
+const PREPARE_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The thread [`prepare_cpu_effect`] starts, with the channel it closes when it's done.
+#[cfg(target_os = "macos")]
+static PREPARING: std::sync::Mutex<
+    Option<(std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>)>,
+> = std::sync::Mutex::new(None);
+
+/// The instance that prepared, kept until FF_DEINITIALISE. An effect may release what it built
+/// on a shared device when its last instance goes: segcam does, through `BuildUser`'s drop and
+/// `DeviceBuild::release_host_shared`.
+#[cfg(target_os = "macos")]
+static PREPARED: std::sync::Mutex<Option<Box<dyn vfx_core::CpuEffect>>> =
+    std::sync::Mutex::new(None);
+
+/// Gets a CPU effect's device and pipelines ready by its first frame. Hosts initialise when
+/// they scan plugins, well before a switch on. The device the surfaces share opens first, so
+/// the effect builds on it once. A second initialise starts nothing.
+#[cfg(target_os = "macos")]
+fn prepare_cpu_effect() {
+    if vfx_host::plugin().kind != Kind::Cpu {
+        return;
+    }
+    let mut preparing = PREPARING.lock().unwrap_or_else(|e| e.into_inner());
+    if preparing.is_some() {
+        return;
+    }
+    // The prepare thread and the threads it starts can outlive FF_DEINITIALISE's join, so the
+    // binary stays mapped, as it does once any instance is made.
+    vfx_host::pin_module();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("vfx ffgl prepare".into())
+        .spawn(move || {
+            let _done = done;
+            if !ram_path_forced()
+                && let Err(e) = surface::share_device_with_cpu_effects()
+            {
+                LOG.note(&format!("warning: no shared device for GPU frames: {e}"));
+            }
+            if let vfx_core::Processor::Cpu(effect) = (vfx_host::plugin().make)() {
+                effect.prepare();
+                *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(effect);
+            }
+        });
+    *preparing = spawned.ok().map(|thread| (thread, finished));
+}
+
+/// Joins the thread [`prepare_cpu_effect`] started, waiting at most [`PREPARE_JOIN_TIMEOUT`],
+/// and drops the instance it kept. An initialise meanwhile waits, so what it prepares isn't
+/// dropped here.
+#[cfg(target_os = "macos")]
+fn finish_preparing() {
+    let mut preparing = PREPARING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((thread, finished)) = preparing.take() {
+        match finished.recv_timeout(PREPARE_JOIN_TIMEOUT) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                LOG.note("warning: the device is still opening at deinitialise, left to finish");
+            }
+            _ => {
+                let _ = thread.join();
+            }
+        }
+    }
+    drop(PREPARED.lock().unwrap_or_else(|e| e.into_inner()).take());
+    drop(preparing);
+}
+
 /// `VFX_FFGL_PATH=ram`: every frame through RAM, the zero-copy paths off.
 fn ram_path_forced() -> bool {
     std::env::var("VFX_FFGL_PATH").as_deref() == Ok("ram")
@@ -195,6 +275,10 @@ impl Instance {
                 last_on_gpu: None,
                 frames_since_report: 0,
                 told_device_lost: false,
+                #[cfg(target_os = "macos")]
+                last_rows: live_input::RowSample::default(),
+                #[cfg(target_os = "macos")]
+                input_pixels: Vec::new(),
             }
         });
         Self {
@@ -281,7 +365,18 @@ unsafe fn dispatch(code: u32, input: FFMixed, instance_ptr: *mut Instance) -> FF
     let table = param_table();
     match code {
         FF_GET_INFO => FFMixed::ptr(&descriptors().info),
-        FF_INITIALISE_V2 | FF_DEINITIALISE => FFMixed::success(),
+        // Windows shares its device at instantiate, as it needs a GL context, so preparing at
+        // the scan would build a second time there.
+        FF_INITIALISE_V2 => {
+            #[cfg(target_os = "macos")]
+            prepare_cpu_effect();
+            FFMixed::success()
+        }
+        FF_DEINITIALISE => {
+            #[cfg(target_os = "macos")]
+            finish_preparing();
+            FFMixed::success()
+        }
         FF_GET_EXTENDED_INFO => FFMixed::ptr(&descriptors().extended),
         FF_GET_PLUGIN_SHORT_NAME => FFMixed::ptr(descriptors().short_name.as_ptr()),
         FF_GET_PLUGIN_CAPS => FFMixed::uint(match index {
@@ -447,6 +542,8 @@ unsafe fn dispatch(code: u32, input: FFMixed, instance_ptr: *mut Instance) -> FF
                     {
                         cpu.history.clear();
                         cpu.effect.clear_history();
+                        #[cfg(target_os = "macos")]
+                        cpu.last_rows.clear();
                     }
                     instance.time = Some(time);
                 }
@@ -542,6 +639,9 @@ unsafe fn process_cpu(
     // SAFETY: the host's context is current.
     #[cfg(target_os = "windows")]
     let gpu_output_ready = unsafe { prepare_gpu_output(instance, (w, h)) };
+    // SAFETY: the host's context is current.
+    #[cfg(target_os = "macos")]
+    let gpu_frames_ready = unsafe { prepare_gpu_frames(instance, (w, h)) };
     let Some(cpu) = instance.cpu_effect.as_mut() else {
         return false;
     };
@@ -570,6 +670,8 @@ unsafe fn process_cpu(
         }
         cpu.history.resize(w as i32, h as i32);
         cpu.effect.clear_history();
+        #[cfg(target_os = "macos")]
+        cpu.last_rows.clear();
         cpu.output_pixels
             .resize(w as usize * h as usize, Argb::default());
     }
@@ -583,16 +685,47 @@ unsafe fn process_cpu(
         unsafe { timing::finish_queued_gl() };
     }
     let started = std::time::Instant::now();
-    // SAFETY: the context is current and the canvas has the declared image size.
-    unsafe {
-        canvas.read(
-            input_texture.Handle,
-            (input_texture.HardwareWidth, input_texture.HardwareHeight),
-            args.HostFBO,
-            cpu.history.push_slot(frames_before, frames_held),
-        )
-    };
-    cpu.history.drop_repeat();
+    // The frame goes in as a texture to an effect whose `frames_held` is 0.
+    #[cfg(target_os = "macos")]
+    let interop = instance.interop.as_ref().filter(|_| gpu_frames_ready);
+    #[cfg(target_os = "macos")]
+    let texture_input = interop.filter(|_| frames_held == 0);
+    #[cfg(not(target_os = "macos"))]
+    let texture_input: Option<()> = None;
+    #[cfg(target_os = "macos")]
+    if let Some(interop) = texture_input {
+        // SAFETY: the context is current and the host supplies its texture and FBO.
+        unsafe {
+            interop.fill_input(
+                input_texture.Handle,
+                (input_texture.HardwareWidth, input_texture.HardwareHeight),
+                args.HostFBO,
+            )
+        };
+        let mut sample = Vec::new();
+        if let Err(e) = interop.sample_input(live_input::sampled_rows(h), &mut sample) {
+            LOG.note(&format!("warning: passing the frame through: {e}"));
+            // SAFETY: the context is current with the host's framebuffer bound.
+            unsafe { draw_input(instance, input_texture) };
+            return true;
+        }
+        // An empty history needs the frame, repeat or not.
+        if !cpu.last_rows.repeats(&mut sample) || cpu.history.is_empty() {
+            cpu.history.push_slot(frames_before, frames_held);
+        }
+    }
+    if texture_input.is_none() {
+        // SAFETY: the context is current and the canvas has the declared image size.
+        unsafe {
+            canvas.read(
+                input_texture.Handle,
+                (input_texture.HardwareWidth, input_texture.HardwareHeight),
+                args.HostFBO,
+                cpu.history.push_slot(frames_before, frames_held),
+            )
+        };
+        cpu.history.drop_repeat();
+    }
     let read_time = started.elapsed();
     let ctx = Context {
         frame: cpu.history.frame_number(),
@@ -612,20 +745,52 @@ unsafe fn process_cpu(
             gpu: interop.gpu(),
             frame: output.frame(),
         });
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    let texture = interop.map(|interop| vfx_core::GpuFrame {
+        gpu: interop.gpu(),
+        frame: interop.output(),
+    });
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let texture: Option<vfx_core::GpuFrame<'_>> = None;
     let on_gpu = texture.is_some();
     let out = match texture {
         Some(texture) => FrameOut::Texture(texture),
         None => FrameOut::Pixels(out),
     };
-    let input = vfx_core::FrameIn::Pixels;
-    let rendered = (cpu.effect).render(&mut cpu.history, frame_count, input, out, &values, &ctx);
+    #[cfg(target_os = "macos")]
+    let rendered = match texture_input {
+        Some(interop) => {
+            let input = vfx_core::FrameIn::Texture(vfx_core::GpuFrame {
+                gpu: interop.gpu(),
+                frame: interop.input(),
+            });
+            let mut read = |pixels: &mut [Argb<u8>]| interop.read_input(pixels);
+            let mut frames =
+                live_input::LiveFrames::new(&mut cpu.history, &mut read, &mut cpu.input_pixels);
+            let rendered = (cpu.effect).render(&mut frames, frame_count, input, out, &values, &ctx);
+            if let Some(e) = frames.failed {
+                LOG.note(&format!("warning: passing the frame through: {e}"));
+                // SAFETY: the context is current with the host's framebuffer bound.
+                unsafe { draw_input(instance, input_texture) };
+                return true;
+            }
+            rendered
+        }
+        None => {
+            let input = vfx_core::FrameIn::Pixels;
+            (cpu.effect).render(&mut cpu.history, frame_count, input, out, &values, &ctx)
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let rendered = {
+        let input = vfx_core::FrameIn::Pixels;
+        (cpu.effect).render(&mut cpu.history, frame_count, input, out, &values, &ctx)
+    };
     if let Err(e) = rendered {
         // The host's input is shown in place of the frame the effect couldn't draw, so a live
         // show never waits on the GPU. A failure inside the effect leaves the texture path in
         // use. A lost device or a panic ends the texture path, and the next frames go through
-        // RAM.
+        // RAM: on macOS through `leave_texture_path`.
         LOG.note(&match &e {
             vfx_host::CpuRenderError::Panicked => {
                 "warning: CPU render panicked, passing the frame through".to_owned()
@@ -647,11 +812,32 @@ unsafe fn process_cpu(
                 instance.interop.record_render_error(error);
             }
         }
+        #[cfg(target_os = "macos")]
+        if on_gpu {
+            // SAFETY: the context is current.
+            unsafe { leave_texture_path(instance, &e) };
+        }
         // SAFETY: the context is current with the host's framebuffer bound.
         unsafe { draw_input(instance, input_texture) };
         return true;
     }
     let render_time = started.elapsed() - read_time;
+    #[cfg(target_os = "macos")]
+    if on_gpu && let Some(interop) = interop {
+        // SAFETY: the context is current with the host's framebuffer bound, and the effect
+        // drew into the output surface.
+        if let Err(e) = unsafe { interop.present() } {
+            LOG.note(&format!("warning: passing the frame through: {e}"));
+            // SAFETY: as above.
+            unsafe {
+                if vfx_core::Gpu::shared_faults().lost().is_some() {
+                    end_sharing(instance);
+                }
+                draw_input(instance, input_texture);
+            }
+            return true;
+        }
+    }
     #[cfg(target_os = "windows")]
     if on_gpu {
         instance.interop.inject_loss_before_present();
@@ -708,8 +894,13 @@ unsafe fn process_cpu(
             LOG.note(&format!("warning: the GPU didn't draw: {fault}"));
         }
     }
+    #[cfg(target_os = "macos")]
+    let on_gpu_path =
+        "render path: CPU effect, frames kept on the GPU (IOSurface shared with OpenGL)";
+    #[cfg(not(target_os = "macos"))]
+    let on_gpu_path = "render path: CPU effect, output kept on the GPU (Vulkan shared with OpenGL)";
     LOG.note(match on_gpu {
-        true => "render path: CPU effect, output kept on the GPU (Vulkan shared with OpenGL)",
+        true => on_gpu_path,
         false => "render path: CPU effect through RAM (texture readback)",
     });
     true
@@ -749,6 +940,92 @@ unsafe fn prepare_gpu_output(instance: &mut Instance, size: (u32, u32)) -> bool 
     };
     shared::OutputFrame::keep_or_make(&mut instance.gpu_output_frame, interop.gpu(), size);
     true
+}
+
+/// Ends the texture path after a render on it failed with `e`: a lost device ends sharing, and
+/// a panic deletes this instance's surfaces, so its next frames go through RAM. Other failures
+/// leave the path in use.
+///
+/// # Safety
+/// The host's context must be current.
+#[cfg(target_os = "macos")]
+unsafe fn leave_texture_path(instance: &mut Instance, e: &vfx_host::CpuRenderError) {
+    match e {
+        vfx_host::CpuRenderError::Render(vfx_core::RenderError::DeviceLost) => {
+            // SAFETY: the caller has the context current.
+            unsafe { end_sharing(instance) };
+        }
+        vfx_host::CpuRenderError::Panicked => {
+            instance.interop_disabled = true;
+            if let Some(interop) = instance.interop.take() {
+                // SAFETY: the caller has the context current; the interop belongs to it.
+                unsafe { interop.delete() };
+            }
+        }
+        vfx_host::CpuRenderError::Render(_) => {}
+    }
+}
+
+/// Ends sharing a lost device: the effect hears of the loss, the surfaces go, and the next
+/// frames go through RAM on the plugin's own device until an FF_INITIALISE_V2 after the next
+/// FF_DEINITIALISE shares a device again.
+///
+/// # Safety
+/// The host's context must be current.
+#[cfg(target_os = "macos")]
+unsafe fn end_sharing(instance: &mut Instance) {
+    if let Some(cpu) = instance.cpu_effect.as_mut() {
+        cpu.effect.device_lost();
+        cpu.told_device_lost = false;
+    }
+    vfx_core::Gpu::unshare();
+    if let Some(interop) = instance.interop.take() {
+        // SAFETY: the caller has the context current; the interop belongs to it.
+        unsafe { interop.delete() };
+    }
+    LOG.note("warning: the shared GPU device was lost, frames go through RAM");
+}
+
+/// Keeps the instance's surfaces on the device shared with CPU effects, at `size`, so the
+/// effect can take its frame from one and draw into the other. False when there is no shared
+/// device yet, or after it was lost.
+///
+/// # Safety
+/// The host's context must be current.
+#[cfg(target_os = "macos")]
+unsafe fn prepare_gpu_frames(instance: &mut Instance, size: (u32, u32)) -> bool {
+    // A poll without waiting lets a loss recorded since the last frame show.
+    let lost = vfx_core::Gpu::shared().is_some_and(|gpu| {
+        let _ = vfx_core::poll_device(&gpu.device, vfx_core::wgpu::PollType::Poll);
+        gpu.faults().lost().is_some()
+    });
+    if lost {
+        // SAFETY: the caller has the context current.
+        unsafe { end_sharing(instance) };
+        return false;
+    }
+    if instance.interop_disabled || vfx_core::Gpu::shared().is_none() {
+        return false;
+    }
+    let Some(device) = vfx_host::try_device(&LOG).filter(|d| d.host_shared()) else {
+        return false;
+    };
+    // SAFETY: the context is current.
+    match unsafe {
+        surface::Interop::keep_or_make(
+            &mut instance.interop,
+            &device,
+            size,
+            surface::SurfaceFormat::Bgra8,
+        )
+    } {
+        Ok(()) => true,
+        Err(e) => {
+            instance.interop_disabled = device.lost().is_none();
+            LOG.note(&format!("warning: GPU frames unavailable, using RAM: {e}"));
+            false
+        }
+    }
 }
 
 /// A GPU effect: GPU-native where the platform allows, else through RAM.
@@ -808,29 +1085,25 @@ unsafe fn process_gpu(
 
     #[cfg(target_os = "macos")]
     if !instance.interop_disabled {
-        if (instance.interop.as_ref()).is_none_or(|i| i.size() != (w, h) || !i.renders_on(&device))
-        {
-            if let Some(old) = instance.interop.take() {
-                // SAFETY: the context is current; the old interop belongs to it.
-                unsafe { old.delete() };
+        // SAFETY: the context is current.
+        if let Err(e) = unsafe {
+            surface::Interop::keep_or_make(
+                &mut instance.interop,
+                &device,
+                (w, h),
+                surface::SurfaceFormat::Rgba32Float,
+            )
+        } {
+            instance.interop_disabled = device.lost().is_none();
+            if device.lost().is_some() {
+                LOG.note(&format!(
+                    "warning: zero-copy path not set up on a lost device, passing frames through: {e}"
+                ));
+                return pass_through(blit);
             }
-            // SAFETY: as above, the context is current.
-            match unsafe { surface::Interop::new(device.clone(), (w, h)) } {
-                Ok(interop) => instance.interop = Some(interop),
-                // A device lost again since it opened: the next replacement builds the interop.
-                Err(e) if device.lost().is_some() => {
-                    LOG.note(&format!(
-                        "warning: zero-copy path not set up on a lost device, passing frames through: {e}"
-                    ));
-                    return pass_through(blit);
-                }
-                Err(e) => {
-                    LOG.note(&format!(
-                        "warning: zero-copy path unavailable, using RAM: {e}"
-                    ));
-                    instance.interop_disabled = true;
-                }
-            }
+            LOG.note(&format!(
+                "warning: zero-copy path unavailable, using RAM: {e}"
+            ));
         }
         if let Some(interop) = &instance.interop {
             LOG.note("render path: GPU-native (IOSurface shared with OpenGL, no CPU copies)");
@@ -932,4 +1205,296 @@ unsafe fn process_gpu(
         blit.draw(instance.output_texture.handle, gl::TEXTURE_2D, [1.0, 1.0]);
     }
     true
+}
+
+// The wrapper prepares CPU effects at initialise on macOS only.
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use vfx_core::{CpuEffect, FrameIn, ParamSpec, Processor, RenderError};
+    use vfx_host::{Info, Plugin};
+
+    use super::*;
+
+    static PREPARE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static DEVICE_LOST_CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// While true, `prepare` waits.
+    static PREPARE_HELD: (Mutex<bool>, std::sync::Condvar) =
+        (Mutex::new(false), std::sync::Condvar::new());
+
+    fn hold_prepare(held: bool) {
+        *PREPARE_HELD.0.lock().unwrap_or_else(|e| e.into_inner()) = held;
+        PREPARE_HELD.1.notify_all();
+    }
+
+    struct CountsPrepare;
+
+    impl CpuEffect for CountsPrepare {
+        fn params(&self) -> &[ParamSpec] {
+            &[]
+        }
+
+        fn prepare(&self) {
+            PREPARE_CALLS.fetch_add(1, Ordering::Relaxed);
+            let held = PREPARE_HELD.0.lock().unwrap_or_else(|e| e.into_inner());
+            drop(PREPARE_HELD.1.wait_while(held, |held| *held));
+        }
+
+        fn device_lost(&mut self) {
+            DEVICE_LOST_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        /// Kept between renders, so the wrapper passes on a device loss.
+        fn keeps_state(&self) -> bool {
+            true
+        }
+
+        fn render(
+            &mut self,
+            _: &mut dyn vfx_core::cpu::FrameSource,
+            _: usize,
+            _: FrameIn<'_>,
+            _: FrameOut<'_>,
+            _: &ParamValues,
+            _: &Context,
+        ) -> Result<(), RenderError> {
+            Ok(())
+        }
+    }
+
+    static TEST_PLUGIN: Plugin = Plugin::new(
+        Info {
+            name: "Test",
+            short_name: "Test",
+            category: "Test",
+            description: "",
+            file: "VfxFfglTest",
+            id: "com.vfx-core.test",
+            ae_match_name: "VfxFfglTest",
+            ffgl_code: "TEST",
+            version: [0, 0, 0],
+        },
+        Kind::Cpu,
+        || Processor::Cpu(Box::new(CountsPrepare)),
+    );
+
+    /// Initialise and deinitialise in one test at a time, since they share the preparing
+    /// thread.
+    static INITIALISE: Mutex<()> = Mutex::new(());
+
+    /// Initialises the test plugin twice, then deinitialises it.
+    fn initialise_twice() {
+        vfx_host::register(&TEST_PLUGIN);
+        // SAFETY: the dispatcher reads neither the input nor an instance for these codes.
+        unsafe {
+            plug_main(FF_INITIALISE_V2, FFMixed::uint(0), std::ptr::null_mut());
+            plug_main(FF_INITIALISE_V2, FFMixed::uint(0), std::ptr::null_mut());
+            plug_main(FF_DEINITIALISE, FFMixed::uint(0), std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn initialise_twice_prepares_once() {
+        let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = PREPARE_CALLS.load(Ordering::Relaxed);
+        initialise_twice();
+        assert_eq!(PREPARE_CALLS.load(Ordering::Relaxed), before + 1);
+    }
+
+    /// After initialise, the slot hands CPU effects the device initialise shared.
+    #[test]
+    fn initialise_shares_device_with_slot() {
+        let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
+        initialise_twice();
+        let shared = vfx_core::Gpu::shared().expect("an adapter: CI has Metal on macOS");
+        let device = vfx_host::try_device(&LOG).expect("the shared device");
+        assert!(device.host_shared());
+        assert!(shared.faults().same_device(&device.gpu().faults()));
+    }
+
+    /// While a device is shared, the slot hands out that one each time and opens none of
+    /// its own.
+    #[test]
+    fn slot_reuses_shared_device() {
+        let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
+        initialise_twice();
+        let device = vfx_host::try_device(&LOG).expect("the shared device");
+        let again = vfx_host::try_device(&LOG).expect("the shared device");
+        assert!(
+            std::sync::Arc::ptr_eq(&device, &again),
+            "the slot opened another device"
+        );
+    }
+
+    /// A shared device lost between frames ends sharing before the next frame, which then goes
+    /// through RAM on the plugin's own device, and the effect hears of the loss.
+    #[test]
+    fn lost_shared_device_ends_sharing() {
+        let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
+        initialise_twice();
+        let shared = vfx_core::Gpu::shared().expect("an adapter: CI has Metal on macOS");
+        let mut instance = Instance::new();
+        shared.device.destroy();
+        let told = DEVICE_LOST_CALLS.load(Ordering::Relaxed);
+        // SAFETY: with the device lost, no GL object is made or deleted.
+        assert!(!unsafe { prepare_gpu_frames(&mut instance, (16, 16)) });
+        assert!(
+            vfx_core::Gpu::shared().is_none(),
+            "the lost device is still shared"
+        );
+        assert_eq!(DEVICE_LOST_CALLS.load(Ordering::Relaxed), told + 1);
+    }
+
+    /// A current offscreen OpenGL 4.1 context, as a host has during a frame.
+    #[expect(
+        deprecated,
+        reason = "FFGL hosts share frames through OpenGL, which Apple deprecated"
+    )]
+    fn current_context() -> objc2_open_gl::CGLContextObj {
+        use objc2_open_gl::{
+            CGLChoosePixelFormat, CGLCreateContext, CGLError, CGLOpenGLProfile,
+            CGLPixelFormatAttribute as A, CGLSetCurrentContext,
+        };
+        let attributes = [
+            A::CGLPFAOpenGLProfile,
+            A(CGLOpenGLProfile::CGLOGLPVersion_GL4_Core.0),
+            A::CGLPFAAccelerated,
+            A(0),
+        ];
+        let mut format = std::ptr::null_mut();
+        let mut formats = 0;
+        let mut context = std::ptr::null_mut();
+        // SAFETY: the attribute list ends with 0 and every pointer is to a local.
+        unsafe {
+            let chose = CGLChoosePixelFormat(
+                std::ptr::NonNull::from(&attributes[0]),
+                std::ptr::NonNull::from(&mut format),
+                std::ptr::NonNull::from(&mut formats),
+            );
+            assert!(
+                chose == CGLError::NoError && !format.is_null(),
+                "a GL pixel format"
+            );
+            let made = CGLCreateContext(
+                format,
+                std::ptr::null_mut(),
+                std::ptr::NonNull::from(&mut context),
+            );
+            assert!(made == CGLError::NoError, "a GL context");
+            assert!(CGLSetCurrentContext(context) == CGLError::NoError);
+        }
+        gl::load().expect("the GL functions");
+        context
+    }
+
+    /// An effect that only uploads pixels into the output it's offered, as
+    /// [`FrameOut::with_pixels`] does, shows them once the frame is presented.
+    #[test]
+    fn uploaded_output_is_presented() {
+        const SIZE: (u32, u32) = (16, 16);
+        let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
+        let _context = current_context();
+        initialise_twice();
+        let device = vfx_host::try_device(&LOG).expect("the shared device");
+        // SAFETY: the context is current for the rest of the test.
+        unsafe {
+            let interop = surface::Interop::new(device, SIZE, surface::SurfaceFormat::Bgra8)
+                .expect("the surfaces");
+            let out = FrameOut::Texture(vfx_core::GpuFrame {
+                gpu: interop.gpu(),
+                frame: interop.output(),
+            });
+            let red = Argb {
+                alpha: 255,
+                red: 255,
+                green: 0,
+                blue: 0,
+            };
+            out.with_pixels(|pixels| {
+                if let ImageMut::U8(mut pixels) = pixels {
+                    for y in pixels.rows() {
+                        pixels.row_mut(y).fill(red);
+                    }
+                }
+            })
+            .expect("the upload");
+            let mut target = gl::Texture::new();
+            target.allocate(SIZE);
+            let framebuffer = gl::TextureFramebuffer::new(target.handle, gl::TEXTURE_2D, SIZE)
+                .expect("a framebuffer");
+            let mut presented = Ok(());
+            framebuffer.draw_into(0, || presented = interop.present());
+            presented.expect("the present");
+            let shown = gl::read_texture(target.handle, SIZE);
+            assert_eq!(
+                &shown[..4],
+                &[1.0, 0.0, 0.0, 1.0],
+                "the upload never reached the surface"
+            );
+            framebuffer.delete();
+            interop.delete();
+        }
+    }
+
+    /// A render that panics on the texture input deletes the instance's surfaces, and its next
+    /// frame goes through RAM.
+    #[test]
+    fn panic_ends_texture_path() {
+        let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
+        let _context = current_context();
+        initialise_twice();
+        let mut instance = Instance::new();
+        // SAFETY: the context is current.
+        unsafe {
+            assert!(
+                prepare_gpu_frames(&mut instance, (16, 16)),
+                "the texture path"
+            );
+            leave_texture_path(&mut instance, &vfx_host::CpuRenderError::Panicked);
+            assert!(instance.interop.is_none(), "the surfaces are still kept");
+            assert!(
+                !prepare_gpu_frames(&mut instance, (16, 16)),
+                "the next frame took the texture path again"
+            );
+        }
+    }
+
+    /// An initialise while a deinitialise waits for the prepare thread waits too, and prepares
+    /// afterwards, so the old teardown can't drop what it prepares.
+    #[test]
+    fn overlapping_initialise_waits() {
+        let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
+        vfx_host::register(&TEST_PLUGIN);
+        let initialise = || {
+            // SAFETY: the dispatcher reads neither the input nor an instance for this code.
+            unsafe { plug_main(FF_INITIALISE_V2, FFMixed::uint(0), std::ptr::null_mut()) };
+        };
+        hold_prepare(true);
+        initialise();
+        let deinitialised = std::thread::spawn(|| {
+            // SAFETY: as above.
+            unsafe { plug_main(FF_DEINITIALISE, FFMixed::uint(0), std::ptr::null_mut()) };
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second = std::thread::spawn({
+            let returned = returned.clone();
+            move || {
+                initialise();
+                returned.store(true, Ordering::Release);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let overlapped = returned.load(Ordering::Acquire);
+        hold_prepare(false);
+        deinitialised.join().expect("the deinitialise");
+        second.join().expect("the second initialise");
+        finish_preparing();
+        assert!(
+            !overlapped,
+            "an initialise ran during the deinitialise's join"
+        );
+    }
 }

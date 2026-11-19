@@ -54,6 +54,19 @@ impl Drop for GpuContext {
 }
 
 impl GpuContext {
+    /// The id of the slot's device this is built on.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn slot_device_id(&self) -> u64 {
+        self.slot_device.id()
+    }
+
+    /// Whether this and `other` are built on the same slot device. Ids are counted per slot, so
+    /// only the handles tell devices of two slots apart.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn same_slot_device(&self, other: &GpuContext) -> bool {
+        Arc::ptr_eq(&self.slot_device, &other.slot_device)
+    }
+
     /// Makes a context on `device` with the 8 bit swarm pipelines built. On a host's device
     /// it also builds the pipelines that draw into the host's RGBA8 and RGBA32F frames.
     #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +86,7 @@ impl GpuContext {
     /// the device's errors and loss.
     #[cfg(not(target_arch = "wasm32"))]
     fn build(device: &Arc<Device>) -> Result<Self, Infallible> {
+        BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let context = Self::new(device);
         eprintln!(
             "segcam Motion: drawing on the GPU ({}, {})",
@@ -166,6 +180,31 @@ const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn status() -> Result<(), NoDevice> {
     SLOT_CONTEXT.wait().map(drop)
 }
+
+/// Waits for the slot's device and builds segcam's pipelines on it. A second call finds them
+/// built and returns at once.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prepare() {
+    let _ = SLOT_CONTEXT.wait();
+}
+
+/// The slot device segcam's pipelines are built on, if the build is done. It starts nothing.
+/// The prepare tests use it.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn prepared_device() -> Option<u64> {
+    SLOT_CONTEXT.built().map(|context| context.slot_device_id())
+}
+
+/// How many times segcam's pipelines were built, on any device. The prepare tests use it.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn builds() -> u64 {
+    BUILDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the slot is still doing its first open, or still building the pipelines on its
 /// current device.
@@ -361,6 +400,12 @@ impl Drawer {
             software: dev.info.device_type == wgpu::DeviceType::Cpu,
             dev,
         })
+    }
+
+    /// Whether this draws on the slot device `context` is built on.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn built_like(&self, context: &GpuContext) -> bool {
+        self.dev.same_slot_device(context)
     }
 
     /// Whether this draws on the slot's device with id `id`.

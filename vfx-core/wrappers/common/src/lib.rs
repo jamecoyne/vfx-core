@@ -20,6 +20,7 @@ pub use device::{
     try_device, wait_for_next_device,
 };
 pub use kept::{CpuInstance, CpuRenderError};
+pub use pin::pin_module;
 pub use plugin::{Info, Kind, Outline, Plugin, map_points, plugin, register, same, served};
 pub use rows::{by_rows, on_workers, worker_threads};
 

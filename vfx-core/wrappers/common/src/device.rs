@@ -104,7 +104,12 @@ fn log_answer(answer: Result<Arc<Device>, NoDevice>, log: &Log) -> Option<Arc<De
     match answer {
         Ok(device) => {
             let (id, key) = (device.id(), pool_key(&device));
-            log.note(&format!("own device {id} open, pool key {key:#x}"));
+            let ownership = if device.host_shared() {
+                "shared"
+            } else {
+                "own"
+            };
+            log.note(&format!("{ownership} device {id} open, pool key {key:#x}"));
             Some(device)
         }
         Err(NoDevice::Opening) => None,
