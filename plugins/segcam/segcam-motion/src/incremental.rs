@@ -828,7 +828,7 @@ impl IncrementalRenderer {
             }
             if let Some(analysed_frames) = self.analysed_frames.as_mut() {
                 analysed_frames.release(analysed);
-                if let Some(copy) = self.analyser.live_faces.take_released_copy() {
+                for copy in self.analyser.live_faces.take_released_copies() {
                     analysed_frames.recycle(copy);
                 }
             }
@@ -2450,7 +2450,7 @@ mod tests {
             state
                 .analyser
                 .live_faces
-                .answer_with(ALL_PARTS, vec![face], found_in, (W, H));
+                .answer_with(ALL_PARTS, vec![face], found_in, (W, H), true);
             let with_faces = show(&mut state, &frames[at]);
             assert!(with_faces.contains(&found_in), "no window at frame {at}");
             assert!(!state.analyser.live_faces.answer_waiting());
@@ -2554,6 +2554,88 @@ mod tests {
                 !faces_due(&faces, &plan),
                 "an analysis runs before the pace"
             );
+        }
+
+        /// A held frame rendered from a texture whose face reads fail asks about its faces on a
+        /// repeat, and reports itself incomplete on every render while no answer comes.
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn failed_read_keeps_asking() {
+            let _lock = gpu_test_lock();
+            crate::faces::wait();
+            assert!(crate::faces::runs_on().is_some(), "no face models");
+            let request = vfx_core::device::DeviceRequest::from_env();
+            let gpu = vfx_core::device::open(&request).expect("a GPU device");
+            assert_ne!(gpu.device.adapter_info().device_type, wgpu::DeviceType::Cpu);
+            gpu.share();
+            let _unshare = std::mem::DropGuard::new((), |()| vfx_core::Gpu::unshare());
+            crate::gpu::status().expect("segcam draws on the shared device");
+            let s = RenderSettings {
+                mode: OutputMode::Overlay,
+                faces: FaceParts {
+                    face: true,
+                    ..FaceParts::default()
+                },
+                ..RenderSettings::default()
+            };
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let input = vfx_core::Frame::new(&gpu, W as u32, H as u32, format);
+            let output = vfx_core::Frame::new(&gpu, W as u32, H as u32, format);
+            let mut history = vfx_core::cpu::History::<u8>::default();
+            history.resize(W, H);
+            let mut canvas = vec![Argb::<u8>::default(); (W * H) as usize];
+            let frames = crossing();
+            let mut state = IncrementalRenderer::default();
+            let mut render = |state: &mut IncrementalRenderer, new_frame: Option<usize>| {
+                if let Some(f) = new_frame {
+                    let before = crate::previous_frames_needed(&s) as usize;
+                    history
+                        .push_slot(before, before)
+                        .copy_from_slice(&frames[f]);
+                    let rgba = Vec::from_iter(
+                        (frames[f].iter()).flat_map(|p| [p.red, p.green, p.blue, p.alpha]),
+                    );
+                    input.write(&gpu, &rgba);
+                }
+                state.offer_texture(vfx_core::GpuFrame {
+                    gpu: &gpu,
+                    frame: &output,
+                });
+                let (count, number) = (history.len(), history.frame_number());
+                let texture = vfx_core::GpuFrame {
+                    gpu: &gpu,
+                    frame: &input,
+                };
+                let view = &mut ViewMut::from_pixels(&mut canvas, W, H);
+                (state.render(&s, Some(texture), &mut history, count, number, view))
+                    .expect("a render");
+            };
+            for f in 0..6 {
+                render(&mut state, Some(f));
+            }
+            let analysed = state.analysed_frames.as_mut().expect("a texture render");
+            lock_inputs(analysed.face_inputs()).times_out = true;
+            // An even frame finds its own faces; an odd one reuses the frame before's.
+            render(&mut state, Some(6));
+            let asked = state.analyser.live_faces.requests_sent;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while state.analyser.live_faces.requests_sent < asked + 2 {
+                assert!(Instant::now() < deadline, "the held frame stopped asking");
+                assert!(
+                    state.report().incomplete,
+                    "the held frame settled without faces"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+                render(&mut state, None);
+            }
+        }
+
+        fn lock_inputs(
+            inputs: &std::sync::Mutex<crate::face_inputs::FaceInputReadback>,
+        ) -> std::sync::MutexGuard<'_, crate::face_inputs::FaceInputReadback> {
+            inputs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
     }
 
@@ -3082,7 +3164,7 @@ mod tests {
                 let pixels = [Argb::<u8>::default(); 4];
                 let view = View::from_pixels(&pixels, 2, 2);
                 let faces = &mut state.analyser.live_faces;
-                faces.answer_in_copy(ALL_PARTS, vec![motion::Blob::default()], copy);
+                faces.answer_in_copy(ALL_PARTS, vec![motion::Blob::default()], copy, true);
                 faces.exchange(AnalysedImage::Pixels(&view), ALL_PARTS, 1, frame, 0);
             }
 
@@ -3107,7 +3189,7 @@ mod tests {
                 let mut state = IncrementalRenderer::default();
                 let blobs = vec![motion::Blob::default()];
                 let faces = &mut state.analyser.live_faces;
-                faces.answer_in_copy(ALL_PARTS, blobs, copy_on(&context));
+                faces.answer_in_copy(ALL_PARTS, blobs, copy_on(&context), true);
                 state.device_lost();
                 let waiting = state.analyser.live_faces.answer_waiting();
                 assert!(!waiting, "an answer from the lost device waits");
@@ -3124,7 +3206,7 @@ mod tests {
                     hold_faces_in_copy(&mut state, copy_on(&context), frame);
                 }
                 state.device_lost();
-                let released = state.analyser.live_faces.take_released_copy();
+                let released = state.analyser.live_faces.take_released_copies().next();
                 assert!(
                     released.is_none(),
                     "a copy on the lost device waits for the pool"

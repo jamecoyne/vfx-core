@@ -10,7 +10,7 @@ use crate::motion::{
     Blob, LumaGrid, MotionSettings, NormRect, SegmentKind, Segmentation, ThresholdSettings,
 };
 use crate::pixel::{Argb, Channel, Color, Depth, View, ViewMut};
-use crate::swarm::{self, SwarmMetrics, Tile};
+use crate::swarm::{self, SwarmMetrics, Tile, TileFrame};
 use vfx_core::cpu::FrameSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,7 +369,7 @@ impl OverlayLayout {
 }
 
 /// The tiles a frame's blobs become, titled with their labels, cut from a frame of
-/// `frame_size` or, for faces, `faces_size`. They go bottom to top as segcam 1.1 stacks
+/// `frame_size` or, for faces and bodies, `faces_size`. They go bottom to top as segcam 1.1 stacks
 /// one analysis: faces and their parts, bodies, then motion or threshold regions,
 /// biggest first.
 /// Reused faces already have windows from their own frame, so they get tiles only if
@@ -397,10 +397,12 @@ pub fn frame_tiles(
         .map(|b| {
             let blob = &blobs[b];
             let title = format!("LO.FI.SCI.FI {}", blob_label(blob, number, b));
-            let from_faces = !is_region(b) && faces_size.is_some();
-            let size = if from_faces { faces_size } else { frame_size };
+            let (cut_from, size) = match faces_size {
+                Some(size) if !is_region(b) => (TileFrame::Faces, Some(size)),
+                _ => (TileFrame::Analysed, frame_size),
+            };
             let mut tile = Tile::new(blob, size, title, canvas_w, canvas_h, mirrored);
-            tile.from_faces = from_faces;
+            tile.cut_from = cut_from;
             tile
         })
         .collect()
