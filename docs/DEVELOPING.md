@@ -155,6 +155,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `Context::frame_rate` | vfx-core |
 | `Region`, `Processor`, `EffectChain`, `Frame`, `Readback` | vfx-core |
 | `ReadbackRing` reads small GPU results back through three mapped buffers. `newest_finished` is for live callers and never blocks. `wait` is for exports, native only. A result is at most two submissions old, and never older than one already returned. `ReadbackError`, `readback::Finished` | vfx-core |
+| `ReadbackRing<T, P>`: `submit_with` gives one submission a payload `P`, any value the caller picks. It comes back with the result, in the `payload` field of `readback::Finished` (and of segcam's `FinishedGrid`). A result that is never returned hands its payload to `take_expired`, and `forget_submitted` does that for every pending submission. `oldest_returnable` is gone | vfx-core |
 | `FrameSource`: `with_frame`; `History` | vfx-core |
 | `FrameSource::held`; `History::push_slot(before, held)` | vfx-core |
 | `FrameSource::live` (true for `History`) | vfx-core |

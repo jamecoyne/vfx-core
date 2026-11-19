@@ -196,18 +196,21 @@ impl GridPass {
     }
 }
 
-/// A grid that was read back, with the index [`GridReadback::submit`] returned for it.
+/// A grid that was read back, with the index [`GridReadback::submit`] returned for it and
+/// the payload its submit gave.
 #[derive(Debug)]
-pub struct FinishedGrid {
+pub struct FinishedGrid<P = ()> {
     pub index: u64,
     pub grid: LumaGrid,
+    pub payload: P,
 }
 
-impl From<Finished<LumaGrid>> for FinishedGrid {
-    fn from(finished: Finished<LumaGrid>) -> Self {
+impl<P> From<Finished<LumaGrid, P>> for FinishedGrid<P> {
+    fn from(finished: Finished<LumaGrid, P>) -> Self {
         Self {
             index: finished.index,
             grid: finished.value,
+            payload: finished.payload,
         }
     }
 }
@@ -271,25 +274,40 @@ impl GridTarget {
 }
 
 /// Draws grids with [`GridPass`] and reads them back through a [`ReadbackRing`], so
-/// a live caller can take the newest finished grid without waiting.
-pub struct GridReadback {
+/// a live caller can take the newest finished grid without waiting. Each grid carries a
+/// `P` from its submit to its result, or to [`Self::take_expired`] when it can't be returned.
+pub struct GridReadback<P = ()> {
     pass: Arc<GridPass>,
-    ring: ReadbackRing<GridTarget>,
+    ring: ReadbackRing<GridTarget, P>,
 }
 
 impl GridReadback {
+    /// Draws the grid of `frame`, RGBA as [`vfx_core::Frame`] holds it, and starts its
+    /// readback. Returns the grid's index, or `None` with nothing drawn when every readback
+    /// slot is busy. An sRGB frame returns [`GridError::Format`].
+    pub fn submit(
+        &mut self,
+        frame: &wgpu::Texture,
+        target_width: i32,
+    ) -> Result<Option<u64>, GridError> {
+        self.submit_with(frame, target_width, || ())
+    }
+}
+
+impl<P> GridReadback<P> {
     pub fn new(pass: Arc<GridPass>) -> Self {
         let ring = ReadbackRing::new(pass.device.clone());
         Self { pass, ring }
     }
 
-    /// Draws the grid of `frame`, RGBA as [`vfx_core::Frame`] holds it, and
-    /// starts its readback, as [`ReadbackRing::submit`] does. An sRGB frame returns
-    /// [`GridError::Format`].
-    pub fn submit(
+    /// Like [`GridReadback::submit`], with a payload for this grid. `payload` runs only when a
+    /// readback slot is free. Its value comes back with the grid, or from
+    /// [`Self::take_expired`].
+    pub fn submit_with(
         &mut self,
         frame: &wgpu::Texture,
         target_width: i32,
+        payload: impl FnOnce() -> P,
     ) -> Result<Option<u64>, GridError> {
         let pass = &self.pass;
         GridPass::check_format(frame.format())?;
@@ -297,7 +315,7 @@ impl GridReadback {
         let size = grid_size(frame_size, target_width).ok_or(GridError::Empty)?;
         let padded_row = GridTarget::padded_row(size);
         let bytes = u64::from(padded_row) * u64::from(size.1);
-        let index = self.ring.submit(&pass.queue, bytes, |kept, buffer| {
+        let index = self.ring.submit_with(&pass.queue, bytes, |kept, buffer| {
             let target = match kept {
                 Some(target) if target.size == size => target,
                 _ => GridTarget::new(&pass.device, size),
@@ -324,28 +342,35 @@ impl GridReadback {
                 },
                 target.texture.size(),
             );
-            (target, encoder.finish())
+            (target, encoder.finish(), payload())
         })?;
         Ok(index)
     }
 
-    /// Returns the newest grid whose readback has finished, the way
-    /// [`ReadbackRing::newest_finished`] picks it. It never waits.
-    pub fn newest_finished(&mut self) -> Result<Option<FinishedGrid>, GridError> {
+    /// Returns the newest grid whose readback has finished, if it is at most two submits old
+    /// and newer than any grid returned before. It never waits. Older grids are freed, and
+    /// their payloads go to [`Self::take_expired`].
+    pub fn newest_finished(&mut self) -> Result<Option<FinishedGrid<P>>, GridError> {
         let finished = self.ring.newest_finished(GridTarget::read)?;
         Ok(finished.map(FinishedGrid::from))
     }
 
-    /// The oldest grid index [`Self::newest_finished`] can still return, as
-    /// [`ReadbackRing::oldest_returnable`] gives it.
-    pub fn oldest_returnable(&self) -> u64 {
-        self.ring.oldest_returnable()
+    /// Takes the payloads of grids that can't be returned: too old, older than a grid
+    /// returned, forgotten, or failed to read.
+    pub fn take_expired(&mut self) -> impl Iterator<Item = P> + '_ {
+        self.ring.take_expired()
+    }
+
+    /// Forgets every grid submitted so far: none of them is returned, and their payloads go
+    /// to [`Self::take_expired`].
+    pub fn forget_submitted(&mut self) {
+        self.ring.forget_submitted();
     }
 
     /// Waits up to `timeout` for the newest submitted grid that hasn't been returned yet,
-    /// and returns it. Older grids are dropped.
+    /// and returns it. Older grids are freed, and their payloads go to [`Self::take_expired`].
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn wait(&mut self, timeout: Duration) -> Result<FinishedGrid, GridError> {
+    pub fn wait(&mut self, timeout: Duration) -> Result<FinishedGrid<P>, GridError> {
         Ok(self.ring.wait(timeout, GridTarget::read)?.into())
     }
 }

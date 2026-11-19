@@ -352,8 +352,8 @@ impl IncrementalRenderer {
 
     fn set_drawer(&mut self, drawer: Option<Box<Drawer>>) {
         self.drawer = drawer;
-        self.atlas.frames.clear();
-        self.atlas.cut.clear();
+        // The placements, and the frames a full atlas left out, belong to the old drawer.
+        self.atlas = AtlasPlacements::default();
         self.analysed_frames = None;
         // Faces found on the GPU are held in a copy on the old device.
         self.analyser.live_faces.forget();
@@ -3558,6 +3558,23 @@ mod tests {
         let mut state = on_device(&dev);
         assert!(render_faulting(&mut state, &dev, &frames, 0).is_err());
         assert!(!state.atlas.cut.contains(&0), "the faulted frame stays cut");
+    }
+
+    /// A new drawer cuts a frame that the old drawer's full atlas left out.
+    #[test]
+    fn new_drawer_cuts_evicted_frame() {
+        let _lock = gpu_test_lock();
+        let dev = own_device();
+        let frames = crossing();
+        let mut state = on_device(&dev);
+        for n in 0..7 {
+            render(&mut state, &frames, n);
+        }
+        // As a full atlas leaves it: frames before 8 are left out.
+        state.atlas.evicted_before = Some(8);
+        state.use_drawer(gpu::Drawer::new(dev.clone()).expect("a drawer on a working device"));
+        render(&mut state, &frames, 7);
+        assert!(state.atlas.frames.contains_key(&7), "frame 7 has no tiles");
     }
 
     /// The next render recuts a frame whose cut faulted.

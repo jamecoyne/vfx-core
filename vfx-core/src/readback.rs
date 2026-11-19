@@ -63,11 +63,13 @@ pub(crate) fn map_read(buffer: &wgpu::Buffer) -> MapOutcome {
     outcome
 }
 
-/// A result read back, with the index [`ReadbackRing::submit`] returned.
+/// A result read back, with the index [`ReadbackRing::submit`] returned and the payload
+/// its submit gave.
 #[derive(Debug)]
-pub struct Finished<R> {
+pub struct Finished<R, P = ()> {
     pub index: u64,
     pub value: R,
+    pub payload: P,
 }
 
 /// A slot's mapped buffer and the caller's state for it. The next submit into the slot
@@ -77,7 +79,7 @@ struct Kept<T> {
     target: T,
 }
 
-enum Slot<T> {
+enum Slot<T, P> {
     /// `Some` holds the last buffer and target so the next submit can reuse them.
     Free(Option<Kept<T>>),
     InFlight {
@@ -87,36 +89,87 @@ enum Slot<T> {
         #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
         submission: wgpu::SubmissionIndex,
         mapped: MapOutcome,
+        /// The submission's payload, `None` once the result is too old to be returned.
+        payload: Option<P>,
     },
     Mapped {
         index: u64,
         kept: Kept<T>,
+        payload: Option<P>,
     },
 }
 
-impl<T> Slot<T> {
+impl<T, P> Slot<T, P> {
     fn index(&self) -> Option<u64> {
         match self {
             Self::InFlight { index, .. } | Self::Mapped { index, .. } => Some(*index),
             Self::Free(_) => None,
         }
     }
+
+    fn has_payload(&self) -> bool {
+        match self {
+            Self::InFlight { payload, .. } | Self::Mapped { payload, .. } => payload.is_some(),
+            Self::Free(_) => false,
+        }
+    }
+
+    fn payload_mut(&mut self) -> Option<&mut Option<P>> {
+        match self {
+            Self::InFlight { payload, .. } | Self::Mapped { payload, .. } => Some(payload),
+            Self::Free(_) => None,
+        }
+    }
 }
 
 /// A ring of [`SLOTS`] buffers that the caller's commands copy results into. Each slot
-/// also keeps a `T` for the caller, such as the texture the result is drawn into.
-pub struct ReadbackRing<T> {
+/// also keeps a `T` for the caller across submissions, such as the texture the result is
+/// drawn into.
+///
+/// The caller gives each submission a `P` from [`Self::submit_with`]'s `record`. The ring
+/// owns it until it hands it back:
+/// - with the submission's result, from [`Self::newest_finished`] or [`Self::wait`];
+/// - from [`Self::take_expired`], once that result can't be returned: it is too old,
+///   older than a result returned, forgotten, or its read failed.
+///
+/// Expired payloads wait in the ring until taken. A caller whose payloads hold resources
+/// drains [`Self::take_expired`] after each `submit_with`, `newest_finished`, `wait` and
+/// `forget_submitted`. A zero sized payload is dropped instead of waiting. When the device
+/// is lost, the ring drops every payload it holds, also those waiting to be taken.
+pub struct ReadbackRing<T, P = ()> {
     device: wgpu::Device,
-    slots: [Slot<T>; SLOTS],
+    slots: [Slot<T, P>; SLOTS],
     /// The index the next [`Self::submit`] returns.
     next_index: u64,
     /// The index of the newest result returned. No older result is returned after it.
     returned: Option<u64>,
     /// Set once a loss is seen. Every later call returns [`ReadbackError::DeviceLost`].
     lost: bool,
+    /// Payloads of submissions whose results can't be returned, for [`Self::take_expired`].
+    expired: Vec<P>,
 }
 
 impl<T> ReadbackRing<T> {
+    /// Submits the commands `record` returns and starts reading the slot's buffer back.
+    /// The commands fill that buffer of `size` bytes. `record` gets the slot's kept
+    /// target, if any, and returns the one to keep.
+    ///
+    /// Returns the result's index, or `None` without calling `record` when every slot holds
+    /// a result that may still be returned. A skipped submit still takes an index.
+    pub fn submit(
+        &mut self,
+        queue: &wgpu::Queue,
+        size: u64,
+        record: impl FnOnce(Option<T>, &wgpu::Buffer) -> (T, wgpu::CommandBuffer),
+    ) -> Result<Option<u64>, ReadbackError> {
+        self.submit_with(queue, size, |kept, buffer| {
+            let (target, commands) = record(kept, buffer);
+            (target, commands, ())
+        })
+    }
+}
+
+impl<T, P> ReadbackRing<T, P> {
     pub fn new(device: wgpu::Device) -> Self {
         Self {
             device,
@@ -124,24 +177,25 @@ impl<T> ReadbackRing<T> {
             next_index: 0,
             returned: None,
             lost: false,
+            expired: Vec::new(),
         }
     }
 
-    /// Submits the commands `record` returns and starts reading the slot's buffer back.
-    /// The commands fill that buffer of `size` bytes. `record` gets the slot's kept
-    /// target, if any, and returns the one to keep.
-    ///
-    /// Returns the result's index, or `None` without calling `record` when every slot is
-    /// in flight. A skipped submit still takes an index.
-    pub fn submit(
+    /// Like [`Self::submit`], and `record` also returns this submission's payload. `record`
+    /// runs only when a slot is free. The payload comes back with the result, or from
+    /// [`Self::take_expired`].
+    pub fn submit_with(
         &mut self,
         queue: &wgpu::Queue,
         size: u64,
-        record: impl FnOnce(Option<T>, &wgpu::Buffer) -> (T, wgpu::CommandBuffer),
+        record: impl FnOnce(Option<T>, &wgpu::Buffer) -> (T, wgpu::CommandBuffer, P),
     ) -> Result<Option<u64>, ReadbackError> {
         self.receive_maps()?;
         let index = self.next_index;
         self.next_index += 1;
+        self.expire();
+        // A mapped result that can't be returned holds its slot until it is freed.
+        self.release_older(oldest_within_age(self.next_index, self.returned));
         let Some(slot) = self.slots.iter_mut().find(|s| matches!(s, Slot::Free(_))) else {
             return Ok(None);
         };
@@ -160,7 +214,7 @@ impl<T> ReadbackRing<T> {
                 kept.map(|kept| kept.target),
             ),
         };
-        let (target, commands) = record(target, &buffer);
+        let (target, commands, payload) = record(target, &buffer);
         let submission = queue.submit(Some(commands));
         let mapped = map_read(&buffer);
         *slot = Slot::InFlight {
@@ -168,17 +222,19 @@ impl<T> ReadbackRing<T> {
             kept: Kept { buffer, target },
             submission,
             mapped,
+            payload: Some(payload),
         };
         Ok(Some(index))
     }
 
     /// Returns `read` of the newest result whose readback has finished, if it's at most
     /// [`MAX_AGE`] submissions old and newer than any result returned before. Otherwise
-    /// returns `None`. Never blocks. Older finished results are dropped.
+    /// returns `None`. Never blocks. Older finished results are freed, and their payloads go
+    /// to [`Self::take_expired`].
     pub fn newest_finished<R>(
         &mut self,
         read: impl FnOnce(&T, &[u8]) -> R,
-    ) -> Result<Option<Finished<R>>, ReadbackError> {
+    ) -> Result<Option<Finished<R, P>>, ReadbackError> {
         self.receive_maps()?;
         let polled = poll_device(&self.device, wgpu::PollType::Poll);
         self.note_loss(polled)?;
@@ -191,24 +247,54 @@ impl<T> ReadbackRing<T> {
             Some(index) => self.take(index, read).map(Some),
             None => {
                 self.release_older(self.next_index);
+                self.expire();
                 Ok(None)
             }
         }
     }
 
-    /// Waits up to `timeout` for the newest submitted result not yet
-    /// returned, and returns `read` of it; older results are dropped.
+    /// Takes the payloads of submissions whose results can't be returned.
+    pub fn take_expired(&mut self) -> impl Iterator<Item = P> + '_ {
+        self.expired.drain(..)
+    }
+
+    /// Lets every submission go: no result submitted so far is returned, and their payloads
+    /// go to [`Self::take_expired`]. Their slots take new submissions once their maps have
+    /// called back.
+    pub fn forget_submitted(&mut self) {
+        self.returned = self.next_index.checked_sub(1).max(self.returned);
+        self.expire();
+    }
+
+    /// Moves the payloads of submissions past returning to `expired`. A
+    /// slot still mapping keeps its buffer until its callback, without the payload.
+    fn expire(&mut self) {
+        let oldest = oldest_within_age(self.next_index, self.returned);
+        for slot in &mut self.slots {
+            if slot.index().is_some_and(|index| index < oldest)
+                && let Some(payload) = slot.payload_mut().and_then(Option::take)
+            {
+                keep_expired(&mut self.expired, payload);
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for the newest submitted result not yet returned, and returns
+    /// `read` of it. Older results are freed, and their payloads go to [`Self::take_expired`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait<R>(
         &mut self,
         timeout: Duration,
         read: impl FnOnce(&T, &[u8]) -> R,
-    ) -> Result<Finished<R>, ReadbackError> {
+    ) -> Result<Finished<R, P>, ReadbackError> {
         let deadline = Instant::now() + timeout;
         self.receive_maps()?;
+        self.expire();
+        // A slot without its payload holds a result too old to be returned.
         let index = self
             .slots
             .iter()
+            .filter(|slot| slot.has_payload())
             .filter_map(Slot::index)
             .filter(|&index| self.returned.is_none_or(|returned| index > returned))
             .max()
@@ -222,7 +308,7 @@ impl<T> ReadbackRing<T> {
             self.note_loss(polled)?;
         }
         // Another poll of this device may hold the callback for a moment.
-        // The maps of the older results called back too, and `take` drops those results.
+        // The maps of the older results called back too, and `take` frees those results.
         loop {
             self.receive_maps()?;
             if let Some(Slot::Mapped { .. }) = self.slot_with_index(index) {
@@ -235,17 +321,12 @@ impl<T> ReadbackRing<T> {
         }
     }
 
-    /// The oldest index [`Self::newest_finished`] can still return. No older result comes back.
-    pub fn oldest_returnable(&self) -> u64 {
-        oldest_within_age(self.next_index, self.returned)
-    }
-
-    fn slot_with_index(&self, index: u64) -> Option<&Slot<T>> {
+    fn slot_with_index(&self, index: u64) -> Option<&Slot<T, P>> {
         self.slots.iter().find(|slot| slot.index() == Some(index))
     }
 
     /// Moves the slots whose map has called back to mapped. A map of the ring's buffers
-    /// fails only when the device is lost, and that frees every slot.
+    /// fails only when the device is lost.
     fn receive_maps(&mut self) -> Result<(), ReadbackError> {
         for slot in &mut self.slots {
             let Slot::InFlight { index, mapped, .. } = slot else {
@@ -254,65 +335,101 @@ impl<T> ReadbackRing<T> {
             let index = *index;
             match mapped.try_recv() {
                 Ok(Ok(())) => {
-                    let Slot::InFlight { kept, .. } = std::mem::replace(slot, Slot::Free(None))
+                    let Slot::InFlight { kept, payload, .. } =
+                        std::mem::replace(slot, Slot::Free(None))
                     else {
                         unreachable!()
                     };
-                    *slot = Slot::Mapped { index, kept };
+                    *slot = Slot::Mapped {
+                        index,
+                        kept,
+                        payload,
+                    };
                 }
                 Ok(Err(_)) | Err(TryRecvError::Disconnected) => self.lost = true,
                 Err(TryRecvError::Empty) => {}
             }
         }
         if self.lost {
-            self.slots = std::array::from_fn(|_| Slot::Free(None));
+            self.lose();
             return Err(ReadbackError::DeviceLost);
         }
         Ok(())
     }
 
+    /// Frees every slot and drops every payload, for a lost device.
+    fn lose(&mut self) {
+        self.lost = true;
+        self.slots = std::array::from_fn(|_| Slot::Free(None));
+        self.expired.clear();
+    }
+
     /// Returns a poll's result, and remembers if it reported a loss.
-    fn note_loss<P>(&mut self, polled: Result<P, PollFailure>) -> Result<P, ReadbackError> {
+    fn note_loss<S>(&mut self, polled: Result<S, PollFailure>) -> Result<S, ReadbackError> {
         polled.map_err(|failure| {
             let err = ReadbackError::from(failure);
             if matches!(err, ReadbackError::DeviceLost) {
-                self.lost = true;
+                self.lose();
             }
             err
         })
     }
 
-    /// Reads the mapped result `index`, then frees its slot and every older mapped slot.
+    /// Reads the mapped result `index` and takes its payload, then frees its slot and every
+    /// older mapped slot. A failed read expires the payload.
     fn take<R>(
         &mut self,
         index: u64,
         read: impl FnOnce(&T, &[u8]) -> R,
-    ) -> Result<Finished<R>, ReadbackError> {
-        let value = match self.slot_with_index(index) {
-            Some(Slot::Mapped { kept, .. }) => kept
-                .buffer
-                .slice(..)
-                .get_mapped_range()
-                .map(|bytes| read(&kept.target, &bytes)),
+    ) -> Result<Finished<R, P>, ReadbackError> {
+        let (value, payload) = match self.slots.iter_mut().find(|s| s.index() == Some(index)) {
+            Some(Slot::Mapped { kept, payload, .. }) => {
+                let value = (kept.buffer.slice(..).get_mapped_range())
+                    .map(|bytes| read(&kept.target, &bytes));
+                (value, payload.take())
+            }
             _ => unreachable!("take is called with a mapped index"),
         };
         self.returned = self.returned.max(Some(index));
         self.release_older(index + 1);
-        let value = value.map_err(ReadbackError::MappedRange)?;
-        Ok(Finished { index, value })
+        self.expire();
+        let payload = payload.expect("a result newer than any returned keeps its payload");
+        let value = match value {
+            Ok(value) => value,
+            Err(err) => {
+                keep_expired(&mut self.expired, payload);
+                return Err(ReadbackError::MappedRange(err));
+            }
+        };
+        Ok(Finished {
+            index,
+            value,
+            payload,
+        })
     }
 
-    /// Unmaps and frees the mapped slots older than `index`.
+    /// Unmaps and frees the mapped slots older than `index`. Their payloads expire.
     fn release_older(&mut self, index: u64) {
         for slot in &mut self.slots {
             if matches!(slot, Slot::Mapped { index: i, .. } if *i < index) {
-                let Slot::Mapped { kept, .. } = std::mem::replace(slot, Slot::Free(None)) else {
+                let Slot::Mapped { kept, payload, .. } = std::mem::replace(slot, Slot::Free(None))
+                else {
                     unreachable!()
                 };
                 kept.buffer.unmap();
+                if let Some(payload) = payload {
+                    keep_expired(&mut self.expired, payload);
+                }
                 *slot = Slot::Free(Some(kept));
             }
         }
+    }
+}
+
+/// Keeps `payload` for [`ReadbackRing::take_expired`], unless it is zero sized.
+fn keep_expired<P>(expired: &mut Vec<P>, payload: P) {
+    if size_of::<P>() > 0 {
+        expired.push(payload);
     }
 }
 
@@ -386,22 +503,45 @@ mod tests {
         u32::from_le_bytes(bytes.try_into().unwrap())
     }
 
-    /// Waits until every map in flight has called back. Another test's poll
-    /// can hold a callback after the queue is idle, so this loops.
-    fn wait_mapped(gpu: &Gpu, ring: &mut ReadbackRing<()>) {
+    /// Polls the device until `done` holds. Another test's poll can hold a callback after
+    /// the queue is idle, so this loops.
+    fn poll_until<P>(
+        gpu: &Gpu,
+        ring: &mut ReadbackRing<(), P>,
+        mut done: impl FnMut(&ReadbackRing<(), P>) -> bool,
+    ) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             gpu.device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .unwrap();
             ring.receive_maps().unwrap();
-            let in_flight = |s: &Slot<()>| matches!(s, Slot::InFlight { .. });
-            if !ring.slots.iter().any(in_flight) {
+            if done(ring) {
                 return;
             }
             assert!(Instant::now() < deadline, "maps didn't call back");
             std::thread::yield_now();
         }
+    }
+
+    /// Holds back the ring's view of result `index`'s map. Returns a sender that reports it
+    /// mapped, and the map's real outcome.
+    fn hold_map<P>(
+        ring: &mut ReadbackRing<(), P>,
+        index: u64,
+    ) -> (mpsc::Sender<Result<(), wgpu::BufferAsyncError>>, MapOutcome) {
+        let (sender, held) = mpsc::channel();
+        let slot = ring.slots.iter_mut().find(|s| s.index() == Some(index));
+        let Some(Slot::InFlight { mapped, .. }) = slot else {
+            unreachable!("the result was just submitted")
+        };
+        (sender, std::mem::replace(mapped, held))
+    }
+
+    /// Waits until every map in flight has called back.
+    fn wait_mapped(gpu: &Gpu, ring: &mut ReadbackRing<()>) {
+        let in_flight = |s: &Slot<(), ()>| matches!(s, Slot::InFlight { .. });
+        poll_until(gpu, ring, |ring| !ring.slots.iter().any(in_flight));
     }
 
     mod newest_finished {
@@ -456,12 +596,19 @@ mod tests {
             let gpu = gpu();
             let sources = sources(gpu, 1);
             let mut ring = ring(gpu);
-            // Three results, then three skipped submits, so the newest result is 3
-            // behind.
-            for _ in 0..6 {
+            // Three results whose maps are held, then three skipped submits, so the newest
+            // result is 3 behind.
+            let mut held = Vec::new();
+            for index in 0..3 {
                 submit(gpu, &mut ring, &sources[0]);
+                held.push(hold_map(&mut ring, index));
             }
-            wait_mapped(gpu, &mut ring);
+            for _ in 3..6 {
+                assert_eq!(submit(gpu, &mut ring, &sources[0]), None);
+            }
+            for (send_mapped, _) in held {
+                send_mapped.send(Ok(())).unwrap();
+            }
             assert!(ring.newest_finished(word).unwrap().is_none());
             assert!(ring.slots.iter().all(|s| matches!(s, Slot::Free(_))));
         }
@@ -493,11 +640,28 @@ mod tests {
             let gpu = gpu();
             let sources = sources(gpu, 1);
             let mut ring = ring(gpu);
-            let indices: Vec<_> = (0..4)
-                .map(|_| submit(gpu, &mut ring, &sources[0]))
-                .collect();
-            // A slot stays taken after its map calls back, until a result is read.
-            assert_eq!(indices, [Some(0), Some(1), Some(2), None]);
+            let mut held = Vec::new();
+            for index in 0..3 {
+                assert_eq!(submit(gpu, &mut ring, &sources[0]), Some(index));
+                held.push(hold_map(&mut ring, index));
+            }
+            assert_eq!(submit(gpu, &mut ring, &sources[0]), None);
+        }
+
+        /// After `forget_submitted`, the forgotten results' slots take new submissions once
+        /// their maps called back, with no `newest_finished` between.
+        #[test]
+        fn reuses_forgotten_slots() {
+            let gpu = gpu();
+            let sources = sources(gpu, 1);
+            let mut ring = ring(gpu);
+            for _ in 0..3 {
+                submit(gpu, &mut ring, &sources[0]);
+            }
+            ring.forget_submitted();
+            wait_mapped(gpu, &mut ring);
+            assert_eq!(submit(gpu, &mut ring, &sources[0]), Some(3));
+            assert_eq!(ring.wait(TIMEOUT, word).unwrap().index, 3);
         }
 
         #[test]
@@ -517,6 +681,110 @@ mod tests {
                 ring.wait(TIMEOUT, |_, _| ()).unwrap();
             }
             assert_eq!(kept_targets, [None, Some(7)]);
+        }
+    }
+
+    mod payload {
+        use super::*;
+
+        fn submit_numbered(
+            gpu: &Gpu,
+            ring: &mut ReadbackRing<(), u32>,
+            source: &wgpu::Buffer,
+            number: u32,
+        ) -> Option<u64> {
+            ring.submit_with(&gpu.queue, 4, |_, buffer| {
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(source, 0, buffer, 0, 4);
+                ((), encoder.finish(), number)
+            })
+            .unwrap()
+        }
+
+        /// Two results of one held frame each hand back their own index and payload, the
+        /// second after the first was returned.
+        #[test]
+        fn results_return_own_payload() {
+            let gpu = gpu();
+            let sources = sources(gpu, 2);
+            let mut ring = ReadbackRing::new(gpu.device.clone());
+            submit_numbered(gpu, &mut ring, &sources[0], 10);
+            let second = submit_numbered(gpu, &mut ring, &sources[1], 10).unwrap();
+            let (send_mapped, real_map) = hold_map(&mut ring, second);
+            let mut second_mapped = false;
+            poll_until(gpu, &mut ring, |ring| {
+                second_mapped |= real_map.try_recv().is_ok();
+                let first_mapped = matches!(ring.slot_with_index(0), Some(Slot::Mapped { .. }));
+                first_mapped && second_mapped
+            });
+            let first = ring.newest_finished(word).unwrap().unwrap();
+            assert_eq!((first.index, first.payload), (0, 10));
+            send_mapped.send(Ok(())).unwrap();
+            let next = ring.newest_finished(word).unwrap().unwrap();
+            assert_eq!((next.index, next.payload), (1, 10));
+        }
+
+        /// Results past the age limit hand their payloads to `take_expired`.
+        #[test]
+        fn old_results_expire() {
+            let gpu = gpu();
+            let sources = sources(gpu, 1);
+            let mut ring = ReadbackRing::new(gpu.device.clone());
+            // Three results whose maps are held, then three skipped submits, so every result is
+            // too old.
+            let mut held = Vec::new();
+            for number in 0..3 {
+                let index = submit_numbered(gpu, &mut ring, &sources[0], number).unwrap();
+                held.push(hold_map(&mut ring, index));
+            }
+            for number in 3..6 {
+                assert_eq!(submit_numbered(gpu, &mut ring, &sources[0], number), None);
+            }
+            for (send_mapped, _) in held {
+                send_mapped.send(Ok(())).unwrap();
+            }
+            assert!(ring.newest_finished(word).unwrap().is_none());
+            let expired: Vec<u32> = ring.take_expired().collect();
+            assert_eq!(expired, [0, 1, 2]);
+        }
+
+        /// A forgotten submission returns no result, and its payload is taken back.
+        #[test]
+        fn forgotten_results_expire() {
+            let gpu = gpu();
+            let sources = sources(gpu, 1);
+            let mut ring = ReadbackRing::new(gpu.device.clone());
+            submit_numbered(gpu, &mut ring, &sources[0], 7);
+            ring.forget_submitted();
+            assert_eq!(ring.take_expired().collect::<Vec<_>>(), [7]);
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            assert!(ring.newest_finished(word).unwrap().is_none());
+        }
+
+        #[test]
+        fn zero_sized_never_waits() {
+            let gpu = gpu();
+            let sources = sources(gpu, 1);
+            let mut ring = ring(gpu);
+            submit(gpu, &mut ring, &sources[0]);
+            ring.forget_submitted();
+            assert!(ring.expired.is_empty());
+        }
+
+        #[test]
+        fn loss_drops_expired() {
+            let gpu = gpu();
+            let sources = sources(gpu, 1);
+            let mut ring = ReadbackRing::new(gpu.device.clone());
+            submit_numbered(gpu, &mut ring, &sources[0], 7);
+            ring.forget_submitted();
+            let lost = submit_numbered(gpu, &mut ring, &sources[0], 8).unwrap();
+            let (send_mapped, _) = hold_map(&mut ring, lost);
+            send_mapped.send(Err(wgpu::BufferAsyncError)).unwrap();
+            assert!(ring.newest_finished(word).is_err());
+            assert_eq!(ring.take_expired().count(), 0);
         }
     }
 

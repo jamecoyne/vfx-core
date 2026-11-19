@@ -1,9 +1,9 @@
 //! The analysed frames of a live source whose frames are textures. The newest finished grid
 //! is analysed, one or two renders after its frame, so the frame is kept as an RGBA8 copy
 //! until its tiles are cut from it: windows trail the backdrop, crops never trail their
-//! analysis.
+//! analysis. Each grid's readback owns its frame's copy until the grid comes back or can't
+//! be returned.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
@@ -36,30 +36,28 @@ impl FrameCopy {
     }
 }
 
-/// Copies each analysed frame and reads its grid back through a [`GridReadback`], so a live
-/// render takes the newest finished grid without waiting.
-pub(crate) struct AnalysedFrames {
+/// What a grid's readback carries from its submit to its result: the frame it was drawn from.
+pub(crate) struct GridFrame {
+    number: i64,
+    copy: Arc<FrameCopy>,
+}
+
+/// Makes the frames' RGBA8 copies, and keeps the released ones for the next frames of the same
+/// size.
+struct CopyPool {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    grids: GridReadback,
-    /// Frame numbers by the index of their grid's readback.
-    in_flight: BTreeMap<u64, i64>,
-    copies: BTreeMap<i64, Arc<FrameCopy>>,
-    /// Copies released, for the next frames of the same size.
     free: Vec<FrameCopy>,
-    /// The copy [`Self::current`] made of a frame `submit` didn't copy.
-    latest: Option<FrameCopy>,
-    /// Made on the first detection that asks for it.
-    #[cfg(not(target_arch = "wasm32"))]
-    face_inputs: Option<Arc<Mutex<FaceInputReadback>>>,
+    /// The copy [`Self::scratch_copy`] draws into.
+    scratch: Option<FrameCopy>,
     #[cfg(test)]
     copies_made: std::cell::Cell<usize>,
 }
 
-impl AnalysedFrames {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, grids: GridReadback) -> Self {
+impl CopyPool {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("segcam analysed frame"),
             source: wgpu::ShaderSource::Wgsl(include_str!("analysed_frame.wgsl").into()),
@@ -108,90 +106,31 @@ impl AnalysedFrames {
             queue: queue.clone(),
             layout,
             pipeline,
-            grids,
-            in_flight: BTreeMap::new(),
-            copies: BTreeMap::new(),
             free: Vec::new(),
-            latest: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            face_inputs: None,
+            scratch: None,
             #[cfg(test)]
             copies_made: Default::default(),
         }
     }
 
-    /// The readback that makes face model inputs from these frames' copies, on their device.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn face_inputs(&mut self) -> &Arc<Mutex<FaceInputReadback>> {
-        self.face_inputs.get_or_insert_with(|| {
-            let pass = FaceInputPass::new(&self.device, &self.queue);
-            Arc::new(Mutex::new(FaceInputReadback::new(pass)))
-        })
-    }
-
-    /// Starts the grid of `frame`, frame `number`, at `grid_width` cells across, and copies the
-    /// frame for its cut. When every readback slot is busy, the frame gets neither.
-    pub(crate) fn submit(
-        &mut self,
-        frame: &vfx_core::Frame,
-        number: i64,
-        grid_width: i32,
-    ) -> Result<(), GridError> {
-        let Some(index) = self.grids.submit(&frame.texture, grid_width)? else {
-            return Ok(());
-        };
-        self.forget_unreturnable();
-        let copy = self.copy_to_argb(frame);
-        self.in_flight.insert(index, number);
-        self.copies.insert(number, Arc::new(copy));
-        Ok(())
-    }
-
-    /// Drops the frames whose grids the ring can no longer return, and lets their copies go.
-    /// A held picture submits one number twice, so a copy a newer grid still needs stays.
-    fn forget_unreturnable(&mut self) {
-        let oldest = self.grids.oldest_returnable();
-        let returnable = self.in_flight.split_off(&oldest);
-        let gone = std::mem::replace(&mut self.in_flight, returnable);
-        for number in gone.into_values() {
-            if !self.in_flight.values().any(|&n| n == number) {
-                self.release_copy(number);
-            }
-        }
-    }
-
-    /// Copies `frame` into an RGBA8 texture of its ARGB bytes, one released earlier if its size
-    /// fits.
-    fn copy_to_argb(&mut self, frame: &vfx_core::Frame) -> FrameCopy {
-        let size = wgpu::Extent3d {
-            width: frame.width,
-            height: frame.height,
-            depth_or_array_layers: 1,
-        };
+    /// An RGBA8 texture for a copy of `frame`, one released earlier if its size fits. Nothing
+    /// is drawn into it yet.
+    fn copy_target(&mut self, frame: &vfx_core::Frame) -> FrameCopy {
+        let size = extent(frame);
         self.free.retain(|copy| copy.texture.size() == size);
-        let copy = self.free.pop().unwrap_or_else(|| self.new_copy(size));
-        self.draw_copy(frame, &copy.view);
-        copy
+        self.free.pop().unwrap_or_else(|| self.new_copy(size))
     }
 
-    /// The RGBA8 copy of `frame`, frame `number`, for a draw that reads the current frame:
-    /// the one [`Self::submit`] made, or one kept for draws.
-    pub(crate) fn current(&mut self, frame: &vfx_core::Frame, number: i64) -> wgpu::TextureView {
-        if let Some(copy) = self.copies.get(&number) {
-            return copy.view.clone();
-        }
-        let size = wgpu::Extent3d {
-            width: frame.width,
-            height: frame.height,
-            depth_or_array_layers: 1,
-        };
-        let copy = match self.latest.take() {
+    /// A copy of `frame` in the scratch texture, for a draw of a frame no submit copied.
+    fn scratch_copy(&mut self, frame: &vfx_core::Frame) -> wgpu::TextureView {
+        let size = extent(frame);
+        let copy = match self.scratch.take() {
             Some(copy) if copy.texture.size() == size => copy,
             _ => self.new_copy(size),
         };
         self.draw_copy(frame, &copy.view);
         let view = copy.view.clone();
-        self.latest = Some(copy);
+        self.scratch = Some(copy);
         view
     }
 
@@ -243,89 +182,140 @@ impl AnalysedFrames {
         self.queue.submit(Some(encoder.finish()));
     }
 
-    /// Returns the newest frame whose grid is back, without waiting. Frames older than it that
-    /// are still on their way are dropped with their copies. Its own copy stays until
-    /// [`Self::release`].
-    pub(crate) fn newest_finished(&mut self) -> Result<Option<FinishedFrame>, GridError> {
-        let Some(finished) = self.grids.newest_finished()? else {
-            self.forget_unreturnable();
-            return Ok(None);
-        };
-        let Some(number) = take_in_flight(&mut self.in_flight, finished.index) else {
-            return Ok(None);
-        };
-        let older: Vec<i64> = self.copies.range(..number).map(|(&n, _)| n).collect();
-        for n in older {
-            self.release_copy(n);
+    /// Puts `copy` back in the pool if nothing else holds it.
+    fn recycle(&mut self, copy: Arc<FrameCopy>) {
+        if let Ok(copy) = Arc::try_unwrap(copy) {
+            self.free.push(copy);
         }
-        Ok(self.copies.get(&number).map(|copy| FinishedFrame {
-            number,
+    }
+}
+
+fn extent(frame: &vfx_core::Frame) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: frame.width,
+        height: frame.height,
+        depth_or_array_layers: 1,
+    }
+}
+
+/// Copies each analysed frame and reads its grid back through a [`GridReadback`], so a live
+/// render takes the newest finished grid without waiting.
+pub(crate) struct AnalysedFrames {
+    pool: CopyPool,
+    grids: GridReadback<GridFrame>,
+    /// The frame number and view of the copy the last accepted [`Self::submit`] made.
+    submitted: Option<(i64, wgpu::TextureView)>,
+    /// Made on the first detection that asks for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    face_inputs: Option<Arc<Mutex<FaceInputReadback>>>,
+}
+
+impl AnalysedFrames {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        grids: GridReadback<GridFrame>,
+    ) -> Self {
+        Self {
+            pool: CopyPool::new(device, queue),
+            grids,
+            submitted: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            face_inputs: None,
+        }
+    }
+
+    /// The readback that makes face model inputs from these frames' copies, on their device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn face_inputs(&mut self) -> &Arc<Mutex<FaceInputReadback>> {
+        let pool = &self.pool;
+        self.face_inputs.get_or_insert_with(|| {
+            let pass = FaceInputPass::new(&pool.device, &pool.queue);
+            Arc::new(Mutex::new(FaceInputReadback::new(pass)))
+        })
+    }
+
+    /// Starts the grid of `frame`, frame `number`, at `grid_width` cells across, and copies the
+    /// frame for its cut. When every readback slot is busy, the frame gets neither. The copy
+    /// is drawn after the grid's commands go on the queue, so the grid's readback doesn't wait
+    /// behind it and can come back within the same render.
+    pub(crate) fn submit(
+        &mut self,
+        frame: &vfx_core::Frame,
+        number: i64,
+        grid_width: i32,
+    ) -> Result<(), GridError> {
+        let pool = &mut self.pool;
+        let mut copy = None;
+        let submitted = self.grids.submit_with(&frame.texture, grid_width, || {
+            let grid_copy = Arc::new(pool.copy_target(frame));
+            copy = Some(Arc::clone(&grid_copy));
+            GridFrame {
+                number,
+                copy: grid_copy,
+            }
+        });
+        if let Some(copy) = copy {
+            self.pool.draw_copy(frame, &copy.view);
+            self.submitted = Some((number, copy.view.clone()));
+        }
+        self.recycle_expired();
+        submitted?;
+        Ok(())
+    }
+
+    /// The RGBA8 copy of `frame`, frame `number`, for a draw that reads the current frame:
+    /// the one [`Self::submit`] made, or one kept for draws.
+    pub(crate) fn current(&mut self, frame: &vfx_core::Frame, number: i64) -> wgpu::TextureView {
+        match &self.submitted {
+            Some((submitted, view)) if *submitted == number => view.clone(),
+            _ => self.pool.scratch_copy(frame),
+        }
+    }
+
+    /// Returns the newest frame whose grid is back, without waiting. The copies of older grids
+    /// go back to the pool. Its own copy stays until [`Self::release`].
+    pub(crate) fn newest_finished(&mut self) -> Result<Option<FinishedFrame>, GridError> {
+        let finished = self.grids.newest_finished();
+        self.recycle_expired();
+        Ok(finished?.map(|finished| FinishedFrame {
+            number: finished.payload.number,
             grid: finished.grid,
-            copy: Arc::clone(copy),
+            copy: finished.payload.copy,
         }))
     }
 
     /// Lets `finished`'s copy go. The queue orders a later frame's copy into the same texture
     /// after the cut that reads it. A copy a detection keeps stays out of the pool.
     pub(crate) fn release(&mut self, finished: FinishedFrame) {
-        let FinishedFrame { number, copy, .. } = finished;
-        drop(copy);
-        self.release_copy(number);
-    }
-
-    fn release_copy(&mut self, number: i64) {
-        if let Some(copy) = self.copies.remove(&number) {
-            self.recycle(copy);
-        }
+        self.pool.recycle(finished.copy);
     }
 
     /// Puts `copy` back in the pool if nothing else holds it.
     pub(crate) fn recycle(&mut self, copy: Arc<FrameCopy>) {
-        if let Ok(copy) = Arc::try_unwrap(copy) {
-            self.free.push(copy);
-        }
+        self.pool.recycle(copy);
     }
 
     /// Forgets every frame on its way and lets its copy go. No grid submitted before comes
     /// back from [`Self::newest_finished`].
     pub(crate) fn clear(&mut self) {
-        self.in_flight.clear();
-        let numbers: Vec<i64> = self.copies.keys().copied().collect();
-        for n in numbers {
-            self.release_copy(n);
+        self.grids.forget_submitted();
+        self.submitted = None;
+        self.recycle_expired();
+    }
+
+    /// Puts the copies of grids too old to come back in the pool.
+    fn recycle_expired(&mut self) {
+        for expired in self.grids.take_expired() {
+            self.pool.recycle(expired.copy);
         }
     }
-}
-
-/// Removes the grid `index` that came back from `in_flight` and returns its frame number. Grids
-/// submitted before it are dropped too: the ring returns none of them now. A held picture
-/// submits one number on every render, so the grids after it stay whatever their number.
-fn take_in_flight(in_flight: &mut BTreeMap<u64, i64>, index: u64) -> Option<i64> {
-    let number = in_flight.remove(&index)?;
-    in_flight.retain(|&later, _| later > index);
-    Some(number)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::gpu;
-
-    /// A held picture's next grid is still taken after its first one came back.
-    #[test]
-    fn held_frame_keeps_next_grid() {
-        let mut in_flight = BTreeMap::from([(4, 10), (5, 10)]);
-        assert_eq!(take_in_flight(&mut in_flight, 4), Some(10));
-        assert_eq!(take_in_flight(&mut in_flight, 5), Some(10));
-    }
-
-    /// Grids submitted before the one that came back are dropped with it.
-    #[test]
-    fn older_grids_dropped_on_return() {
-        let mut in_flight = BTreeMap::from([(3, 8), (4, 9), (5, 10)]);
-        assert_eq!(take_in_flight(&mut in_flight, 4), Some(9));
-        assert_eq!(in_flight, BTreeMap::from([(5, 10)]));
-    }
 
     /// A frame whose copies are released after each analysis takes one copy from the pool
     /// again and again.
@@ -346,10 +336,13 @@ mod tests {
                 .expect("its frame");
             frames.release(finished);
         }
-        assert_eq!(frames.copies_made.get(), 1);
+        assert_eq!(frames.pool.copies_made.get(), 1);
     }
 
-    /// Every grid comes back 3 submits late, past the ring's age limit, so none is returned.
+    /// Grids read back only every sixth submit, most of them past the ring's age limit, give
+    /// their copies back to the pool. At most four copies are made: one for each of the
+    /// ring's three slots, and one for the submit that frees a slot, whose old copy reaches
+    /// the pool after that submit takes its own.
     #[test]
     fn late_grids_release_copies() {
         let _lock = gpu::gpu_test_lock();
@@ -359,18 +352,44 @@ mod tests {
         let grids = GridReadback::new(context.swarm.grid_pass());
         let mut frames = AnalysedFrames::new(device, queue, grids);
         for number in 0..102 {
-            // Three submits fill the ring, and the next three are skipped.
             frames.submit(&frame, number, 16).expect("the grid starts");
             if number % 6 == 5 {
                 vfx_core::poll_device(device, wgpu::PollType::wait_indefinitely())
                     .expect("a device");
-                assert!(frames.newest_finished().expect("a grid").is_none());
+                if let Some(finished) = frames.newest_finished().expect("a grid") {
+                    frames.release(finished);
+                }
             }
         }
-        assert!(
-            frames.copies.len() <= 3,
-            "{} copies kept",
-            frames.copies.len()
+        let made = frames.pool.copies_made.get();
+        assert!(made <= 4, "{made} copies made");
+    }
+
+    /// A held frame's two submissions each carry a copy of their own, and both go back to
+    /// the pool: the older one when the newer comes back, the newer one when released.
+    #[test]
+    fn held_frame_copies_return_to_pool() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let frame = small_frame(device);
+        let grids = GridReadback::new(context.swarm.grid_pass());
+        let mut frames = AnalysedFrames::new(device, queue, grids);
+        for _ in 0..2 {
+            frames.submit(&frame, 10, 16).expect("the grid starts");
+            vfx_core::poll_device(device, wgpu::PollType::wait_indefinitely()).expect("a device");
+        }
+        let finished = frames
+            .newest_finished()
+            .expect("a grid")
+            .expect("its frame");
+        assert_eq!(finished.number, 10);
+        frames.release(finished);
+        assert_eq!(frames.pool.copies_made.get(), 2);
+        assert_eq!(
+            frames.pool.free.len(),
+            2,
+            "a held frame's copy left the pool"
         );
     }
 
