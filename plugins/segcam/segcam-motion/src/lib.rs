@@ -17,6 +17,8 @@ pub mod faces;
 pub mod font;
 pub mod gpu;
 pub mod grid_pass;
+#[cfg(not(target_arch = "wasm32"))]
+mod grid_wait;
 pub mod incremental;
 pub mod motion;
 pub mod output_pass;
@@ -27,6 +29,9 @@ pub mod swarm_pass;
 mod tile_cut;
 
 pub use effect::SegcamMotion;
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub use grid_wait::WaitCounts;
 pub use incremental::IncrementalRenderer;
 
 vfx_plugin::export!(cpu: SegcamMotion);

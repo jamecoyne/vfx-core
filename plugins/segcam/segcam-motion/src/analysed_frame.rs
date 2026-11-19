@@ -245,23 +245,27 @@ impl AnalysedFrames {
     }
 
     /// Starts the grid of `frame`, frame `number`, at `grid_width` cells across, and copies the
-    /// frame for its cut. When every readback slot is busy, the frame gets neither. The copy
-    /// is drawn after the grid's commands go on the queue, so the grid's readback doesn't wait
-    /// behind it and can come back within the same render.
+    /// frame for its cut. Returns the grid's index, for [`Self::wait_for`]. When every readback
+    /// slot is busy, the frame gets neither and this returns `None`. The copy is drawn after
+    /// the grid's commands go on the queue, so the grid's readback doesn't wait behind it and
+    /// can come back within the same render.
     ///
     /// While the grid of a held frame at this width is on its way, submitting the frame again
-    /// starts nothing: that grid serves it, since the other settings apply when the grid is
-    /// analysed. Once it came back, was forgotten or was lost, the next submit starts another.
+    /// starts nothing and returns that grid's index: it serves the frame, since the other
+    /// settings apply when the grid is analysed. Once it came back, was forgotten or was lost,
+    /// the next submit starts another.
     pub(crate) fn submit(
         &mut self,
         frame: &vfx_core::Frame,
         number: i64,
         grid_width: i32,
-    ) -> Result<(), GridError> {
-        if self.last_grid.is_some_and(|(last, width, index)| {
-            last == number && width == grid_width && self.grids.pending(index)
-        }) {
-            return Ok(());
+    ) -> Result<Option<u64>, GridError> {
+        if let Some((last, width, index)) = self.last_grid
+            && last == number
+            && width == grid_width
+            && self.grids.pending(index)
+        {
+            return Ok(Some(index));
         }
         let pool = &mut self.pool;
         let mut copy = None;
@@ -278,14 +282,44 @@ impl AnalysedFrames {
             self.submitted = Some((number, copy.view.clone()));
         }
         self.recycle_expired();
-        if let Some(index) = submitted? {
+        let index = submitted?;
+        if let Some(index) = index {
             self.last_grid = Some((number, grid_width, index));
             #[cfg(test)]
             {
                 self.grids_started += 1;
             }
         }
-        Ok(())
+        Ok(index)
+    }
+
+    /// Waits up to `timeout` for grid `index`, one [`Self::submit`] returned, and returns its
+    /// frame. The copies of older grids go back to the pool. Returns `None` when that grid
+    /// isn't back in time; it then stays for a later [`Self::newest_finished`]. When the
+    /// readback has no submission of that index, this also returns `None`, and the wait counts
+    /// as a timeout. That is deliberate: an error here would fail a render in a show.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn wait_for(
+        &mut self,
+        index: u64,
+        timeout: std::time::Duration,
+    ) -> Result<Option<FinishedFrame>, GridError> {
+        use vfx_core::readback::ReadbackError;
+
+        let waited = self.grids.wait_for(index, timeout);
+        self.recycle_expired();
+        let finished = match waited {
+            Ok(finished) => finished,
+            Err(GridError::Readback(ReadbackError::Timeout | ReadbackError::NoSubmission)) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(Some(FinishedFrame {
+            number: finished.payload.number,
+            grid: finished.grid,
+            copy: finished.payload.copy,
+        }))
     }
 
     /// The RGBA8 copy of `frame`, frame `number`, for a draw that reads the current frame:
@@ -445,6 +479,18 @@ mod tests {
             assert_eq!(frames.grids_started, 1);
         }
 
+        /// A held frame's submit while its grid is on its way returns that grid, for a render
+        /// to wait for.
+        #[test]
+        fn returns_pending_grid() {
+            let _lock = gpu::gpu_test_lock();
+            let (mut frames, frame, _) = frames();
+            let first = frames.submit(&frame, 10, 16).expect("the grid starts");
+            let again = frames.submit(&frame, 10, 16).expect("the grid starts");
+            assert!(first.is_some());
+            assert_eq!(again, first);
+        }
+
         /// Once its grid came back, the held frame's next submit starts another.
         #[test]
         fn starts_after_return() {
@@ -480,6 +526,27 @@ mod tests {
             frames.submit(&frame, 10, 16).expect("the grid starts");
             frames.submit(&frame, 10, 32).expect("the grid starts");
             assert_eq!(frames.grids_started, 2);
+        }
+    }
+
+    /// Each wait gives the frame just submitted while the grid comes back in time.
+    #[test]
+    fn wait_returns_submitted_frame() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let frame = small_frame(device);
+        let grids = GridReadback::new(context.swarm.grid_pass());
+        let mut frames = AnalysedFrames::new(device, queue, grids);
+        for number in 0..20 {
+            let index = frames.submit(&frame, number, 16).expect("the grid starts");
+            let timeout = std::time::Duration::from_secs(10);
+            let finished = frames
+                .wait_for(index.expect("a free slot"), timeout)
+                .expect("a grid")
+                .expect("back in time");
+            assert_eq!(finished.number, number);
+            frames.release(finished);
         }
     }
 

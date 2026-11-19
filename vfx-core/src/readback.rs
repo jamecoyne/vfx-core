@@ -293,7 +293,6 @@ impl<T, P> ReadbackRing<T, P> {
         timeout: Duration,
         read: impl FnOnce(&T, &[u8]) -> R,
     ) -> Result<Finished<R, P>, ReadbackError> {
-        let deadline = Instant::now() + timeout;
         self.receive_maps()?;
         self.expire();
         // A slot without its payload holds a result too old to be returned.
@@ -305,25 +304,56 @@ impl<T, P> ReadbackRing<T, P> {
             .filter(|&index| self.returned.is_none_or(|returned| index > returned))
             .max()
             .ok_or(ReadbackError::NoSubmission)?;
-        if let Some(Slot::InFlight { submission, .. }) = self.slot_with_index(index) {
-            let wait = wgpu::PollType::Wait {
-                submission_index: Some(submission.clone()),
-                timeout: Some(timeout),
-            };
-            let polled = poll_device(&self.device, wait);
-            self.note_loss(polled)?;
+        self.wait_for(index, timeout, read)
+    }
+
+    /// Waits up to `timeout` for result `index`, one [`Self::submit`] returned, and returns
+    /// `read` of it. Older results are freed, and their payloads go to [`Self::take_expired`].
+    /// Returns [`ReadbackError::NoSubmission`] when that result was returned already or
+    /// can't be returned.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for<R>(
+        &mut self,
+        index: u64,
+        timeout: Duration,
+        read: impl FnOnce(&T, &[u8]) -> R,
+    ) -> Result<Finished<R, P>, ReadbackError> {
+        let deadline = Instant::now() + timeout;
+        self.receive_maps()?;
+        self.expire();
+        if !self.slot_with_index(index).is_some_and(Slot::has_payload) {
+            return Err(ReadbackError::NoSubmission);
         }
-        // Another poll of this device may hold the callback for a moment.
-        // The maps of the older results called back too, and `take` frees those results.
+        // The maps of the older results call back too, and `take` frees those results.
+        // Only the deadline ends the wait: a poll that returns before it, timed out or not,
+        // polls again on the time left.
         loop {
+            match self.slot_with_index(index) {
+                Some(Slot::Mapped { .. }) => return self.take(index, read),
+                Some(Slot::InFlight { submission, .. }) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let wait = wgpu::PollType::Wait {
+                        submission_index: Some(submission.clone()),
+                        timeout: Some(remaining),
+                    };
+                    match poll_device(&self.device, wait) {
+                        Err(PollFailure::Other(wgpu::PollError::Timeout)) => {}
+                        polled => {
+                            self.note_loss(polled)?;
+                            // Another poll of this device may hold the callback for a moment.
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                _ => return Err(ReadbackError::NoSubmission),
+            }
             self.receive_maps()?;
-            if let Some(Slot::Mapped { .. }) = self.slot_with_index(index) {
-                return self.take(index, read);
-            }
-            if Instant::now() >= deadline {
-                return Err(ReadbackError::Timeout);
-            }
-            std::thread::yield_now();
+        }
+        match self.slot_with_index(index) {
+            Some(Slot::Mapped { .. }) => self.take(index, read),
+            _ => Err(ReadbackError::Timeout),
         }
     }
 
@@ -808,6 +838,30 @@ mod tests {
             assert_eq!((finished.index, finished.value), (1, 1));
         }
 
+        /// A wait for a named result returns that one, though a newer one is on its way.
+        #[test]
+        fn for_index_returns_that_result() {
+            let gpu = gpu();
+            let sources = sources(gpu, 2);
+            let mut ring = ring(gpu);
+            let first = submit(gpu, &mut ring, &sources[0]).expect("a free slot");
+            submit(gpu, &mut ring, &sources[1]);
+            let finished = ring.wait_for(first, TIMEOUT, word).unwrap();
+            assert_eq!((finished.index, finished.value), (0, 0));
+        }
+
+        /// A wait for a result already returned fails at once.
+        #[test]
+        fn for_returned_index_fails() {
+            let gpu = gpu();
+            let sources = sources(gpu, 1);
+            let mut ring = ring(gpu);
+            let index = submit(gpu, &mut ring, &sources[0]).expect("a free slot");
+            ring.wait_for(index, TIMEOUT, word).unwrap();
+            let err = ring.wait_for(index, TIMEOUT, word).unwrap_err();
+            assert!(matches!(err, ReadbackError::NoSubmission), "{err}");
+        }
+
         #[test]
         fn fails_without_submit() {
             let err = ring(gpu()).wait(TIMEOUT, word).unwrap_err();
@@ -853,6 +907,20 @@ mod tests {
         fn newest_finished_reports_loss() {
             let err = failed_map(gpu()).newest_finished(word).unwrap_err();
             assert!(matches!(err, ReadbackError::DeviceLost), "{err}");
+        }
+
+        /// A wait for a named result on a lost device fails without waiting out its timeout.
+        #[test]
+        fn wait_for_reports_loss() {
+            let mut ring = failed_map(gpu());
+            let started = Instant::now();
+            let err = ring.wait_for(0, TIMEOUT, word).unwrap_err();
+            assert!(matches!(err, ReadbackError::DeviceLost), "{err}");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "fails at once, took {elapsed:?}"
+            );
         }
 
         #[test]

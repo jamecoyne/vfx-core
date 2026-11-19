@@ -90,13 +90,24 @@ it the same way.
 A live host can also hand the frame over as a texture (`FrameIn::Texture`; the preview does), so
 segcam draws without copying the frame back to the CPU. This works when the host's output is an
 8-bit texture on the device the plugin shares with the host. Motion detection reads a small grid
-of the frame's brightness, which the GPU makes and sends back a render or two later. So every
-output shows the newest analysis that has come back:
+of the frame's brightness, which the GPU makes and sends back. A render waits for its own frame's
+grid up to the bound (default 4 ms), then analyses and draws that frame. In every build but the
+web build:
 
-- The swarm's windows trail the backdrop.
-- Overlay's boxes and the mattes' masks sit one or two frames behind the picture.
+- Overlay's boxes and the mattes' masks belong to the frame they are drawn over.
+- A wait that times out draws the newest analysis that has come back, a frame or two behind.
+- After a wait times out or takes longer than the bound, renders don't wait for 1 s.
+- A render that draws without its own frame's analysis reports itself incomplete
+  (`Report::incomplete`), so a host holding the picture renders it again.
+- A render between analyses doesn't wait, nor does one whose grid couldn't start. A bound of 0
+  turns the wait off.
+- When the readback has lost track of a render's grid, the wait returns at once and counts as
+  timed out.
 - After a start, Overlay doesn't draw boxes and the mattes are empty until the first analysis
   comes back. After a device loss, the analyses kept in RAM draw at once.
+
+The web build can't wait, so its Overlay and mattes sit a frame or two behind. The swarm's
+windows trail the backdrop in every build.
 
 Faces still need the pixels on macOS, in the web build and on a software adapter. With faces on,
 once the face models are loaded, segcam reads the frame's pixels from the texture and analyses
@@ -108,9 +119,10 @@ through the CPU. It does so whenever segcam asks the host to hold none of the ea
 faces on or off. The frame comes in through an IOSurface, and its pixels are read only when segcam
 asks for them. A repeated frame is detected from 32 evenly spaced rows at 1080p (scaled by height),
 so a change that touches none of those rows counts as a repeat. The swarm draws frame n with the
-windows of frame n - 1's analysis. The trail (the windows of the last **Trail frames** analyses)
-counts from frame n, so it holds one analysed frame fewer. A source backdrop and live windows (the
-**Live windows** option, windows showing the current frame) show frame n.
+windows of its own analysis when the wait is met. When the wait runs out, it draws them from frame
+n - 1's analysis, and the trail (the windows of the last **Trail frames** analyses) then holds one
+analysed frame fewer. A source backdrop shows frame n. So do live windows (the **Live windows**
+option, windows showing the current frame).
 
 ### Device loss
 
@@ -243,6 +255,15 @@ Two options aren't in the C++ CLI. `--preset 1.1` renders segcam 1.1's look (the
 look"), and `--fps` gives the clip's frame rate, to analyse as often as the plugins do. The CLI keeps
 its work between frames as Resolume does, which gives the same output as rendering each frame from
 scratch.
+
+### The grid wait in tests
+
+`SEGCAM_GRID_WAIT` is the FFGL harness's switch between the two texture paths. segcam reads it
+when the process makes its first renderer:
+
+- `off` turns the wait off, for the path that draws the newest analysis back.
+- `1000` waits up to a second, so every frame gets its own analysis on a slow runner too.
+- `1000,500` also sets the pause after a timed out wait to 500 ms.
 
 ### After Effects
 
