@@ -103,6 +103,52 @@ impl Image<'_> {
     }
 }
 
+/// Where the models read their inputs from: a frame's pixels, or inputs made from the frame
+/// elsewhere, such as on a GPU. YuNet's and PicoDet's fills give exactly the values
+/// [`Image`]'s give. A mesh crop may take a neighbouring pixel where a sample point lies
+/// within a rounding step of a pixel edge. A fill returns `None` when it can't make the
+/// input, for an unusable frame or inputs that never arrived; the model then finds nothing.
+pub trait ModelInputs: Sync {
+    /// The frame's width and height in pixels.
+    fn frame_size(&self) -> (usize, usize);
+
+    /// Fills YuNet's input as [`yunet::fill_input`] does and returns the scale it used.
+    fn fill_yunet(&self, input: &mut [f32]) -> Option<f64>;
+
+    /// Fills PicoDet's input as [`picodet::fill_input`] does.
+    fn fill_picodet(&self, input: &mut [f32]) -> Option<()>;
+
+    /// Fills the mesh's input with `crop` as [`mesh::fill_input`] does.
+    fn fill_mesh(&self, crop: &mesh::Crop, input: &mut [f32]) -> Option<()>;
+
+    /// The frame as pixels, `None` for a GPU frame.
+    fn image(&self) -> Option<&Image<'_>> {
+        None
+    }
+}
+
+impl ModelInputs for Image<'_> {
+    fn frame_size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    fn fill_yunet(&self, input: &mut [f32]) -> Option<f64> {
+        yunet::fill_input(self, input)
+    }
+
+    fn fill_picodet(&self, input: &mut [f32]) -> Option<()> {
+        picodet::fill_input(self, input)
+    }
+
+    fn fill_mesh(&self, crop: &mesh::Crop, input: &mut [f32]) -> Option<()> {
+        mesh::fill_input(self, crop, input)
+    }
+
+    fn image(&self) -> Option<&Image<'_>> {
+        Some(self)
+    }
+}
+
 /// A rectangle normalized to the frame: origin top-left, y down.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -260,22 +306,29 @@ impl Segmenter {
         }
     }
 
-    /// The `parts` in `image`: each face and then its parts, then the bodies.
-    pub fn find(&mut self, image: &Image, parts: Parts) -> &[Segment] {
+    /// The `parts` in `frame`: each face and then its parts, then the bodies. Vision reads
+    /// whole frames, so it finds nothing in a frame without [`ModelInputs::image`].
+    pub fn find(&mut self, frame: &dyn ModelInputs, parts: Parts) -> &[Segment] {
         match self {
             #[cfg(target_os = "macos")]
-            Self::Vision(segmenter) => segmenter.find(image, parts),
+            Self::Vision(segmenter) => match frame.image() {
+                Some(image) => segmenter.find(image, parts),
+                None => &[],
+            },
             #[cfg(feature = "onnx")]
-            Self::Ort(segmenter, _) => segmenter.find(image, parts),
+            Self::Ort(segmenter, _) => segmenter.find(frame, parts),
             #[cfg(not(any(target_os = "macos", feature = "onnx")))]
-            _ => unreachable!("without a backend, best() makes no segmenter: {image:?} {parts:?}"),
+            _ => unreachable!(
+                "without a backend, best() makes no segmenter: {:?} {parts:?}",
+                frame.frame_size()
+            ),
         }
     }
 }
 
 /// Finds faces in a frame, best first.
 pub trait Detector {
-    fn detect(&mut self, image: &Image) -> Vec<Face>;
+    fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Face>;
 
     /// Whether its last few runs all failed.
     fn failing(&self) -> bool {
@@ -285,12 +338,12 @@ pub trait Detector {
 
 /// Face landmarks normalized to the frame, indexed as MediaPipe Face Mesh's.
 pub trait Landmarker {
-    fn landmarks(&mut self, image: &Image, face: &Face) -> Option<Vec<(f64, f64)>>;
+    fn landmarks(&mut self, frame: &dyn ModelInputs, face: &Face) -> Option<Vec<(f64, f64)>>;
 }
 
 /// Finds people in a frame, best first.
 pub trait BodyDetector: Send {
-    fn detect(&mut self, image: &Image) -> Vec<Body>;
+    fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Body>;
 
     /// Whether its last few runs all failed.
     fn failing(&self) -> bool {
@@ -349,16 +402,16 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
         }
     }
 
-    /// The `parts` in `image`: each face and then its parts, then the bodies.
-    pub fn find(&mut self, image: &Image, parts: Parts) -> &[Segment] {
+    /// The `parts` in `frame`: each face and then its parts, then the bodies.
+    pub fn find(&mut self, frame: &dyn ModelInputs, parts: Parts) -> &[Segment] {
         self.segments.clear();
         let mut bodies = self.bodies.take();
         let mut found = Vec::new();
         let mut body_time = None;
         let mut find_faces = || {
             if parts.face || parts.eyes || parts.mouth {
-                for face in &self.detector.detect(image) {
-                    self.push_face(image, face, parts);
+                for face in &self.detector.detect(frame) {
+                    self.push_face(frame, face, parts);
                 }
             }
         };
@@ -369,7 +422,7 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
                     // detector is kept for the next frame.
                     let mut detect = || {
                         let started = Instant::now();
-                        let detect = std::panic::AssertUnwindSafe(|| bodies.detect(image));
+                        let detect = std::panic::AssertUnwindSafe(|| bodies.detect(frame));
                         found = std::panic::catch_unwind(detect).unwrap_or_default();
                         body_time = Some(started.elapsed());
                     };
@@ -402,10 +455,11 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
         &self.segments
     }
 
-    fn push_face(&mut self, image: &Image, face: &Face, parts: Parts) {
+    fn push_face(&mut self, frame: &dyn ModelInputs, face: &Face, parts: Parts) {
         let r = face.rect;
         if parts.face {
-            let w = r.h * image.height as f64 / image.width.max(1) as f64;
+            let (width, height) = frame.frame_size();
+            let w = r.h * height as f64 / width.max(1) as f64;
             let square = Rect {
                 x: r.x + (r.w - w) / 2.0,
                 y: r.y + r.h * FACE_OFFSET_Y,
@@ -419,7 +473,7 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
             }
         }
         let outline = if parts.eyes || parts.mouth {
-            self.mesh.as_mut().and_then(|m| m.landmarks(image, face))
+            self.mesh.as_mut().and_then(|m| m.landmarks(frame, face))
         } else {
             None
         };
@@ -528,7 +582,7 @@ mod tests {
 
     struct OneFace;
     impl Detector for OneFace {
-        fn detect(&mut self, _: &Image) -> Vec<Face> {
+        fn detect(&mut self, _: &dyn ModelInputs) -> Vec<Face> {
             let rect = Rect {
                 x: 0.4,
                 y: 0.4,
@@ -544,14 +598,14 @@ mod tests {
     }
     struct NoMesh;
     impl Landmarker for NoMesh {
-        fn landmarks(&mut self, _: &Image, _: &Face) -> Option<Vec<(f64, f64)>> {
+        fn landmarks(&mut self, _: &dyn ModelInputs, _: &Face) -> Option<Vec<(f64, f64)>> {
             None
         }
     }
     /// Panics on its first run and finds one body after.
     struct PanicsOnce(bool);
     impl BodyDetector for PanicsOnce {
-        fn detect(&mut self, _: &Image) -> Vec<Body> {
+        fn detect(&mut self, _: &dyn ModelInputs) -> Vec<Body> {
             if !self.0 {
                 self.0 = true;
                 panic!("body detector failed");
@@ -593,7 +647,7 @@ mod tests {
     /// Panics on every run.
     struct PanickingFaces;
     impl Detector for PanickingFaces {
-        fn detect(&mut self, _: &Image) -> Vec<Face> {
+        fn detect(&mut self, _: &dyn ModelInputs) -> Vec<Face> {
             panic!("face detector failed")
         }
     }

@@ -618,9 +618,25 @@ fn new_readback_buffer(gpu: &Gpu, pitch: u32, height: u32) -> wgpu::Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use segcam_motion::SegcamMotion;
+    #[cfg(windows)]
+    use vfx_core::CpuEffect as _;
     use vfx_core::cpu::Channel;
-    use vfx_core::{CpuEffect as _, ParamValue, Processor};
+    use vfx_core::{ParamValue, Processor};
+
+    /// Shares `gpu` until the guard drops, so a failed assert leaves later tests unshared.
+    fn share_until_drop(gpu: &Gpu) -> std::mem::DropGuard<(), impl FnOnce(())> {
+        gpu.share();
+        std::mem::DropGuard::new((), |()| Gpu::unshare())
+    }
+
+    /// Whether segcam's face models read inputs made on `gpu`. Otherwise, on macOS and on a
+    /// software adapter, they read the frame's pixels.
+    fn faces_on_gpu(gpu: &Gpu) -> bool {
+        let software = gpu.device.adapter_info().device_type == wgpu::DeviceType::Cpu;
+        cfg!(not(target_os = "macos")) && !software
+    }
 
     /// A kept CPU effect with a texture on the shared device until `device_lost`.
     #[cfg(windows)]
@@ -679,12 +695,12 @@ mod tests {
         let (_turn, other) = crate::test_gpu();
         drop(other);
         let gpu = crate::warp_gpu();
-        gpu.share();
+        let shared = share_until_drop(&gpu);
         let effect = CpuInstance::new(texture_holder, true).expect("a kept CPU effect");
         let stage = CpuStage::new(&gpu, effect, (16, 16));
 
         vfx_host::remove_d3d12_device(&gpu.device).expect("removed");
-        Gpu::unshare();
+        drop(shared);
         let (released, on_device) = stage.release();
         drop((on_device, gpu));
         assert!(!crate::warp_offered(), "the effect doesn't hold the device");
@@ -693,11 +709,14 @@ mod tests {
     }
 
     /// Whether the last render of an [`InputKind`] got its frame as a texture.
+    #[cfg(windows)]
     static TEXTURE_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// A CPU effect that notes the kind of input it renders from.
+    #[cfg(windows)]
     struct InputKind;
 
+    #[cfg(windows)]
     impl vfx_core::CpuEffect for InputKind {
         fn params(&self) -> &[vfx_core::ParamSpec] {
             &[]
@@ -836,7 +855,7 @@ mod tests {
 
         fn remove_and_recover() -> Removal {
             let gpu = crate::warp_gpu();
-            gpu.share();
+            let shared = share_until_drop(&gpu);
             segcam_motion::gpu::status().expect("segcam draws on the shared device");
             let mut stage = stage(&gpu);
             for f in 0..BEFORE {
@@ -850,11 +869,11 @@ mod tests {
             vfx_host::remove_d3d12_device(&gpu.device).expect("removed");
             let failed = render(&mut stage, &gpu, BEFORE);
             stage.device_lost();
-            Gpu::unshare();
+            drop(shared);
             let (released, on_device) = stage.release();
             drop((on_device, gpu));
             let gpu = crate::warp_gpu();
-            gpu.share();
+            let _shared = share_until_drop(&gpu);
             segcam_motion::gpu::status().expect("segcam draws on the next device");
             let mut stage = CpuStage::restore(&gpu, released);
             for f in BEFORE + 1..=BEFORE + AFTER {
@@ -866,24 +885,19 @@ mod tests {
                 "segcam drew on the {draw} on the next device"
             );
             let recovered = stage.output().read_rgba8(&gpu);
-            drop(stage);
-            Gpu::unshare();
             Removal { failed, recovered }
         }
 
         /// Renders every frame on one device and returns the last picture.
         fn uninterrupted() -> Vec<u8> {
             let gpu = crate::warp_gpu();
-            gpu.share();
+            let _shared = share_until_drop(&gpu);
             segcam_motion::gpu::status().expect("segcam draws on the shared device");
             let mut stage = stage(&gpu);
             for f in 0..=BEFORE + AFTER {
                 render(&mut stage, &gpu, f);
             }
-            let picture = stage.output().read_rgba8(&gpu);
-            drop(stage);
-            Gpu::unshare();
-            picture
+            stage.output().read_rgba8(&gpu)
         }
 
         #[test]
@@ -1036,6 +1050,21 @@ mod tests {
     /// readback of the frame.
     #[test]
     fn swarm_draws_from_texture() {
+        draw_swarm_from_texture(false);
+    }
+
+    /// Eyes and mouth on: the frame is not read back where face models read inputs made on
+    /// the GPU.
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn face_swarm_draws_from_texture() {
+        segcam_motion::faces::start();
+        segcam_motion::faces::wait();
+        assert!(segcam_motion::faces::runs_on().is_some(), "no face models");
+        draw_swarm_from_texture(true);
+    }
+
+    fn draw_swarm_from_texture(eyes_and_mouth: bool) {
         let (_turn, gpu) = crate::test_gpu();
         let mut controls = crate::controls::Controls::default();
         controls.effect = crate::catalog::find("segcam").unwrap();
@@ -1043,8 +1072,8 @@ mod tests {
         for (name, value) in [
             ("output", ParamValue::Int(3)),
             ("detect", ParamValue::Int(0)),
-            ("eyes", ParamValue::Bool(false)),
-            ("mouth", ParamValue::Bool(false)),
+            ("eyes", ParamValue::Bool(eyes_and_mouth)),
+            ("mouth", ParamValue::Bool(eyes_and_mouth)),
             ("background", ParamValue::Int(4)),
             ("trail", ParamValue::Int(8)),
         ] {
@@ -1053,7 +1082,7 @@ mod tests {
         let make = crate::catalog::entries()[controls.effect].make;
         let effect = CpuInstance::new(make, true).expect("a CPU effect");
         let (w, h) = (160u32, 90u32);
-        gpu.share();
+        let _shared = share_until_drop(&gpu);
         let mut stage = CpuStage::new(&gpu, effect, (w, h));
         segcam_motion::gpu::status().expect("segcam draws on the shared device");
         let input = Frame::new(&gpu, w, h, crate::effects::FRAME_FORMAT);
@@ -1069,10 +1098,10 @@ mod tests {
             let time = f as f64 / 60.0;
             stage.render(&gpu, Input::Gpu(&input), &values, time, Some(60.0));
         }
-        assert!(stage.reader.is_none(), "the frame was read back");
+        let reads_back = eyes_and_mouth && !faces_on_gpu(&gpu);
+        assert_eq!(stage.reader.is_some(), reads_back, "frame read back");
         let output = stage.output().read_rgba8(&gpu);
         drop(stage);
-        Gpu::unshare();
         assert!(
             output.as_chunks::<4>().0.iter().any(|t| t[3] != 0),
             "no windows drawn"

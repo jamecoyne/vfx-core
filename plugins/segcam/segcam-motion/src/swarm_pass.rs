@@ -1273,17 +1273,19 @@ impl SwarmPass {
         self.cut(tiles, frame, faces, mirrored, canvas_height)
     }
 
-    /// [`Self::cut_tiles`] from `frame`, an RGBA8 texture on this device holding a frame's
-    /// ARGB bytes, with no face tiles.
+    /// [`Self::cut_tiles`] from `frame` and `faces`, RGBA8 textures on this device holding a
+    /// frame's ARGB bytes.
     pub fn cut_tiles_from_texture(
         &mut self,
         tiles: &[Tile],
         frame: &wgpu::TextureView,
+        faces: Option<&wgpu::TextureView>,
         mirrored: bool,
         canvas_height: i32,
     ) -> Option<AtlasAllocation> {
         let frame = Some(CutSource::<u8>::Texture(frame));
-        self.cut(tiles, frame, None, mirrored, canvas_height)
+        let faces = faces.map(CutSource::<u8>::Texture);
+        self.cut(tiles, frame, faces, mirrored, canvas_height)
     }
 
     fn cut<C: Channel>(
@@ -2594,6 +2596,7 @@ mod tests {
         draw_cases::<u8>(&device, &queue);
         draw_cases::<u16>(&device, &queue);
         draw_cases::<f32>(&device, &queue);
+        crate::face_inputs::tests::assert_detector_inputs_equal((&device, &queue));
     }
 
     fn milliseconds(d: Duration) -> f64 {

@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{RangeBounds, RangeInclusive};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use vfx_core::{Reading, RenderError, Report};
 use vfx_plugin::vfx_host::by_rows;
 
 use crate::analysed_frame::AnalysedFrames;
+use crate::faces::AnalysedImage;
 use crate::gpu::{self, AtlasAllocation, Drawer};
 use crate::grid_pass::GridError;
 use crate::motion::{self, LumaGrid, MotionSettings, Segmentation, ThresholdSettings};
@@ -330,6 +331,8 @@ impl IncrementalRenderer {
         self.atlas.frames.clear();
         self.atlas.cut.clear();
         self.analysed_frames = None;
+        // Faces found on the GPU are held in a copy on the old device.
+        self.analyser.live_faces.forget();
     }
 
     /// Offers the next render `texture` to draw into instead of its output. A swarm drawn on
@@ -438,9 +441,13 @@ impl IncrementalRenderer {
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));
         let current_hash = self.check_for_restart(&plan, source);
-        // Faces and the outputs other than the swarm still read the frame's pixels.
+        // Faces read pixels on macOS, in the web build and on a software adapter.
+        let faces_on_gpu = cfg!(not(any(target_os = "macos", target_arch = "wasm32")))
+            && self.drawer.as_deref().is_some_and(|drawer| {
+                drawer.adapter().device_type != vfx_core::wgpu::DeviceType::Cpu
+            });
         let from_texture = s.mode == OutputMode::Swarm
-            && !s.faces.any()
+            && (!s.faces.any() || faces_on_gpu)
             && plan.live
             && self
                 .drawer
@@ -708,22 +715,30 @@ impl IncrementalRenderer {
         // The source backdrop and live windows show the newest frame.
         let shows_frame = s.swarm_background == SwarmBackground::Source || s.live_windows;
         let current = shows_frame.then(|| analysed_frames.current(frame, number));
-        if let Some(analysed) = analysed_frames.newest_finished().map_err(grid_failure)? {
+        if let Some(mut analysed) = analysed_frames.newest_finished().map_err(grid_failure)? {
             let kept = self.kept.entry(analysed.number).or_default();
-            kept.record.grid = Some(analysed.grid);
+            kept.record.grid = Some(std::mem::take(&mut analysed.grid));
             kept.read = Some(PixelsRead::NotHashed);
             let key = analysis_key(s, analysed.number, plan.window_start);
             if plan.to_analyse.contains(&analysed.number)
                 && fresh_analysis(&self.kept, analysed.number, &key).is_none()
             {
-                let frame_size = Some((frame.width as i32, frame.height as i32));
+                #[cfg(not(target_arch = "wasm32"))]
+                let face_inputs = s
+                    .faces
+                    .any()
+                    .then(|| Arc::clone(analysed_frames.face_inputs()));
+                let image = AnalysedImage::Texture {
+                    copy: &analysed.copy,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    face_inputs: face_inputs.as_ref(),
+                };
                 let parts = self.analyser.analyse::<C>(
                     plan,
                     &self.kept,
                     analysed.number,
                     key,
-                    None,
-                    frame_size,
+                    Some(image),
                     &BTreeSet::new(),
                 );
                 let kept = self.kept.entry(analysed.number).or_default();
@@ -734,14 +749,18 @@ impl IncrementalRenderer {
                 if let Some(tiles) = parts.tiles {
                     let tiles = &kept.record.tiles.insert(tiles).tiles;
                     self.atlas.frames.remove(&analysed.number);
-                    let (copy, mirrored) = (&analysed.copy, s.mirror);
+                    let (copy, mirrored) = (&analysed.copy.view, s.mirror);
+                    let faces = self.analyser.live_faces.found_in_copy();
                     let cut_tiles =
-                        |d: &mut Drawer| d.cut_tiles_from_texture(tiles, copy, mirrored, h);
+                        |d: &mut Drawer| d.cut_tiles_from_texture(tiles, copy, faces, mirrored, h);
                     self.atlas.cut(analysed.number, cut_tiles, drawer, true);
                 }
             }
             if let Some(analysed_frames) = self.analysed_frames.as_mut() {
-                analysed_frames.release(analysed.number);
+                analysed_frames.release(analysed);
+                if let Some(copy) = self.analyser.live_faces.take_released_copy() {
+                    analysed_frames.recycle(copy);
+                }
             }
         }
         self.update_face_readings(s, number, plan.window_start);
@@ -975,9 +994,8 @@ impl IncrementalRenderer {
         if !wanted || self.is_cached(frame, &key, s) {
             return false;
         }
-        let frame_size = view.map(|v| (v.width, v.height));
-        let analysed =
-            (self.analyser).analyse(plan, &self.kept, frame, key, view, frame_size, missing);
+        let image = view.map(AnalysedImage::Pixels);
+        let analysed = (self.analyser).analyse(plan, &self.kept, frame, key, image, missing);
         let kept = self.kept.entry(frame).or_default();
         if let Some(analysis) = analysed.analysis {
             kept.record.analysis = Some(analysis);
@@ -1461,32 +1479,27 @@ struct RecordParts {
 }
 
 impl Analyser {
-    /// Analyses `frame` under `key` from its pixels and these records in
+    /// Analyses `frame` under `key` from `image` and these records in
     /// `kept`: the grids of `frame` and of `key`'s background frames, and of
     /// the face source `key` names its grid and, if that entry isn't `stale`,
     /// its analysis. `missing` frames have no grid. Gives an analysis unless a
-    /// fresh one is kept, and the swarm's tiles for a frame of `frame_size`, which is
-    /// `view`'s where there are pixels.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a frame from a texture has a size and no pixels"
-    )]
+    /// fresh one is kept, and the swarm's tiles for a frame of `image`'s size.
     fn analyse<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
         kept: &BTreeMap<i64, KeptFrame>,
         frame: i64,
         key: AnalysisKey,
-        view: Option<&View<C>>,
-        frame_size: Option<(i32, i32)>,
+        image: Option<AnalysedImage<'_, C>>,
         missing: &BTreeSet<i64>,
     ) -> RecordParts {
         let analysis = fresh_analysis(kept, frame, &key)
             .is_none()
             .then(|| Analysis {
                 key,
-                segments: self.find_segments(plan, kept, frame, &key, view, missing),
+                segments: self.find_segments(plan, kept, frame, &key, image, missing),
             });
+        let frame_size = image.map(|image| image.size());
         let segments = match &analysis {
             Some(found) => Some(&found.segments),
             None => fresh_analysis(kept, frame, &key),
@@ -1504,7 +1517,7 @@ impl Analyser {
         kept: &BTreeMap<i64, KeptFrame>,
         frame: i64,
         key: &AnalysisKey,
-        view: Option<&View<C>>,
+        image: Option<AnalysedImage<'_, C>>,
         missing: &BTreeSet<i64>,
     ) -> Segmentation {
         let s = plan.s;
@@ -1541,7 +1554,7 @@ impl Analyser {
             .and_then(|_| fresh_analysis(kept, source_frame, &source_key));
         if let Some(before) = source_motion {
             motion.blobs.extend(reused_faces(before, source_frame));
-        } else if let Some(view) = view.filter(|_| s.faces.any()) {
+        } else if let Some(image) = image.filter(|_| s.faces.any()) {
             #[cfg(test)]
             {
                 self.face_detection_calls += 1;
@@ -1551,9 +1564,9 @@ impl Analyser {
                 // already shown stay until newer ones arrive.
                 let first_face = motion.blobs.len();
                 self.live_faces
-                    .exchange(view, s.faces, cells, frame, first_face);
+                    .exchange(image, s.faces, cells, frame, first_face);
                 motion.blobs.extend(self.live_faces.faces_on(frame));
-            } else {
+            } else if let AnalysedImage::Pixels(view) = image {
                 // Any other render may be exported, so it has this frame's own
                 // faces, however long they take.
                 motion
@@ -1582,11 +1595,10 @@ impl Analyser {
             .live_faces
             .windows_leave_before(next_analysis, plan.trail_len);
         let include_reused_faces = plan.trail_len <= s.analysis_step.every || held_windows_leaving;
-        let size = |v: &View<'_, C>| (v.width, v.height);
         let tiles = frame_tiles(
             motion,
             frame_size,
-            self.live_faces.found_in::<C>().as_ref().map(size),
+            self.live_faces.found_in_size::<C>(),
             frame,
             plan.canvas,
             s.mirror,
@@ -2695,6 +2707,76 @@ mod tests {
     /// driver does.
     mod loss {
         use super::*;
+
+        /// What a loss drops of faces found on the GPU.
+        mod drops {
+            use super::*;
+
+            /// A small analysed frame copy on `context`'s device.
+            fn copy_on(context: &gpu::GpuContext) -> Arc<crate::analysed_frame::FrameCopy> {
+                let (device, queue) = (context.swarm.device(), context.swarm.queue());
+                let copy = crate::face_inputs::tests::frame_copy(device, queue, &[0; 16], (2, 2));
+                Arc::new(copy)
+            }
+
+            /// Leaves `state` holding faces found in a copy, as of frame `frame`.
+            fn hold_faces_in_copy(
+                state: &mut IncrementalRenderer,
+                copy: Arc<crate::analysed_frame::FrameCopy>,
+                frame: i64,
+            ) {
+                let pixels = [Argb::<u8>::default(); 4];
+                let view = View::from_pixels(&pixels, 2, 2);
+                let faces = &mut state.analyser.live_faces;
+                faces.answer_in_copy(ALL_PARTS, vec![motion::Blob::default()], copy);
+                faces.exchange(AnalysedImage::Pixels(&view), ALL_PARTS, 1, frame, 0);
+            }
+
+            /// A loss drops faces held in a copy on the lost device, so no later cut reads it.
+            #[test]
+            fn held_faces() {
+                let _lock = gpu_test_lock();
+                let context = gpu::test_context();
+                let mut state = IncrementalRenderer::default();
+                hold_faces_in_copy(&mut state, copy_on(&context), 0);
+                assert!(state.analyser.live_faces.found_in_copy().is_some());
+                state.device_lost();
+                let held = state.analyser.live_faces.found_in_copy();
+                assert!(held.is_none(), "a copy on the lost device is held");
+            }
+
+            /// A loss drops the answer of a detection made in a copy on the lost device.
+            #[test]
+            fn pending_answer() {
+                let _lock = gpu_test_lock();
+                let context = gpu::test_context();
+                let mut state = IncrementalRenderer::default();
+                let blobs = vec![motion::Blob::default()];
+                let faces = &mut state.analyser.live_faces;
+                faces.answer_in_copy(ALL_PARTS, blobs, copy_on(&context));
+                state.device_lost();
+                let waiting = state.analyser.live_faces.answer_waiting();
+                assert!(!waiting, "an answer from the lost device waits");
+            }
+
+            /// A loss drops a replaced copy not yet back in the pool, since it is on the lost
+            /// device.
+            #[test]
+            fn released_copy() {
+                let _lock = gpu_test_lock();
+                let context = gpu::test_context();
+                let mut state = IncrementalRenderer::default();
+                for frame in 0..2 {
+                    hold_faces_in_copy(&mut state, copy_on(&context), frame);
+                }
+                state.device_lost();
+                let released = state.analyser.live_faces.take_released_copy();
+                assert!(
+                    released.is_none(),
+                    "a copy on the lost device waits for the pool"
+                );
+            }
+        }
 
         /// The renders of `crossing()` across a loss after frame 6. They are frame 7 right
         /// after the loss, frame 8 on the next device, and the CPU's render of each.

@@ -12,7 +12,7 @@ use ort::value::TensorRef;
 
 use crate::{
     Body, BodyDetector, Detector, FACE_MESH_MODEL, Face, FaceSegmenter, Image, Landmarker,
-    PICODET_MODEL, Pixels, Rect, YUNET_MODEL, d3d12_device_lock, mesh, picodet, yunet,
+    ModelInputs, PICODET_MODEL, Pixels, Rect, YUNET_MODEL, d3d12_device_lock, mesh, picodet, yunet,
 };
 
 /// Where the models run.
@@ -444,9 +444,9 @@ impl OrtYuNet {
 }
 
 impl Detector for OrtYuNet {
-    /// Faces in `image`, best first. An unusable image or a failed run gives none.
-    fn detect(&mut self, image: &Image) -> Vec<Face> {
-        let Some(scale) = yunet::fill_input(image, &mut self.input) else {
+    /// Faces in `frame`, best first. An unusable frame or a failed run gives none.
+    fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Face> {
+        let Some(scale) = frame.fill_yunet(&mut self.input) else {
             return Vec::new();
         };
         let Ok(outputs) = self.run() else {
@@ -456,7 +456,7 @@ impl Detector for OrtYuNet {
         self.failed_runs = 0;
         let maps: [&[f32]; 12] = std::array::from_fn(|i| outputs[i].as_slice());
         let (score, nms, max) = (self.score_threshold, self.nms_threshold, self.max_faces);
-        yunet::faces(&maps, image, scale, score, nms, max)
+        yunet::faces(&maps, frame.frame_size(), scale, score, nms, max)
     }
 
     fn failing(&self) -> bool {
@@ -503,9 +503,9 @@ impl OrtPicoDet {
 }
 
 impl BodyDetector for OrtPicoDet {
-    /// People in `image`, best first. An unusable image or a failed run gives none.
-    fn detect(&mut self, image: &Image) -> Vec<Body> {
-        if picodet::fill_input(image, &mut self.input).is_none() {
+    /// People in `frame`, best first. An unusable frame or a failed run gives none.
+    fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Body> {
+        if frame.fill_picodet(&mut self.input).is_none() {
             return Vec::new();
         }
         let Ok(outputs) = self.run() else {
@@ -559,11 +559,11 @@ impl OrtFaceMesh {
 }
 
 impl Landmarker for OrtFaceMesh {
-    fn landmarks(&mut self, image: &Image, face: &Face) -> Option<Vec<(f64, f64)>> {
-        let crop = mesh::crop(image, face);
-        mesh::fill_input(image, &crop, &mut self.input)?;
+    fn landmarks(&mut self, frame: &dyn ModelInputs, face: &Face) -> Option<Vec<(f64, f64)>> {
+        let crop = mesh::crop(frame.frame_size(), face);
+        frame.fill_mesh(&crop, &mut self.input)?;
         let (points, presence) = self.run().ok()?;
-        mesh::landmarks_from(&points, presence, &crop, image)
+        mesh::landmarks_from(&points, presence, &crop, frame.frame_size())
     }
 }
 
