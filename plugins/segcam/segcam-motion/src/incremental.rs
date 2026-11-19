@@ -22,10 +22,12 @@ use vfx_core::cpu::{FrameSource, Image};
 use vfx_core::{Reading, RenderError, Report};
 use vfx_plugin::vfx_host::by_rows;
 
-use crate::analysed_frame::AnalysedFrames;
+use crate::analysed_frame::{AnalysedFrames, FinishedFrame};
 use crate::faces::{AnalysedImage, LiveFaces};
 use crate::gpu::{self, AtlasAllocation, Drawer};
 use crate::grid_pass::GridError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::grid_wait::{GridWait, WaitCounts};
 use crate::motion::{self, LumaGrid, MotionSettings, Segmentation, ThresholdSettings};
 use crate::output_pass::Marks;
 use crate::pixel::{Argb, Channel, Depth, View, ViewMut};
@@ -195,6 +197,9 @@ pub struct IncrementalRenderer {
     analysed_frames: Option<AnalysedFrames>,
     /// The frame the last live render from textures rendered.
     last_texture_frame: Option<i64>,
+    /// When a live render from a frame texture waits for its frame's grid.
+    #[cfg(not(target_arch = "wasm32"))]
+    grid_wait: GridWait,
 }
 
 /// Holds a host's texture output ([`vfx_core::FrameOut::Texture`]) offered to one
@@ -386,6 +391,12 @@ impl IncrementalRenderer {
             },
             drawn_into: false,
         });
+    }
+
+    /// How the live renders' waits for their own grids went.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn grid_waits(&self) -> WaitCounts {
+        self.grid_wait.counts()
     }
 
     /// Whether faces found by an earlier detection are held for the next live renders.
@@ -726,10 +737,11 @@ impl IncrementalRenderer {
         drawn
     }
 
-    /// Renders live from `frame`, the source's texture on the drawer's device, without waiting
-    /// for the GPU. It starts `frame`'s grid and analyses the newest frame whose grid is back.
-    /// The swarm cuts that frame's tiles from its copy and draws its windows. Overlay and the
-    /// mattes draw the newest analysis over `frame`.
+    /// Renders live from `frame`, the source's texture on the drawer's device. It starts
+    /// `frame`'s grid and waits for it up to [`GridWait::bound`], outside the web build. Then
+    /// it analyses `frame`, or the newest frame whose grid is back when the wait timed out or
+    /// paused. The swarm cuts that frame's tiles from its copy and draws its
+    /// windows. Overlay and the mattes draw that analysis over `frame`.
     fn render_from_texture<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
@@ -747,6 +759,46 @@ impl IncrementalRenderer {
         drawn
     }
 
+    /// The frame of grid `submitted`, this render's own, if it comes back within
+    /// [`GridWait::bound`]. `None` when the render submitted no grid, waits are off or paused,
+    /// or the wait timed out. A render that `analyses` its frame and submitted no grid found
+    /// every readback slot busy.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_own_grid(
+        &mut self,
+        analyses: bool,
+        submitted: Option<u64>,
+    ) -> Result<Option<FinishedFrame>, RenderError> {
+        let Some(index) = submitted else {
+            if analyses {
+                self.grid_wait.ring_full();
+            }
+            return Ok(None);
+        };
+        let Some(frames) = self.analysed_frames.as_mut() else {
+            return Ok(None);
+        };
+        let Some(bound) = self.grid_wait.bound(Instant::now()) else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        let finished = frames.wait_for(index, bound).map_err(grid_failure)?;
+        let now = Instant::now();
+        self.grid_wait
+            .record(now - started, finished.is_some(), now);
+        Ok(finished)
+    }
+
+    /// The web build can't block, so it always takes the newest grid back.
+    #[cfg(target_arch = "wasm32")]
+    fn wait_for_own_grid(
+        &mut self,
+        _analyses: bool,
+        _submitted: Option<u64>,
+    ) -> Result<Option<FinishedFrame>, RenderError> {
+        Ok(None)
+    }
+
     fn analyse_and_draw<C: Depth>(
         &mut self,
         drawer: &mut Drawer,
@@ -758,24 +810,38 @@ impl IncrementalRenderer {
         let analysed_frames = self
             .analysed_frames
             .get_or_insert_with(|| drawer.analysed_frames());
-        if plan.to_analyse.contains(&number) {
+        let analyses = plan.to_analyse.contains(&number);
+        let submitted = if analyses {
             analysed_frames
                 .submit(frame, number, s.grid_width)
-                .map_err(grid_failure)?;
-        }
+                .map_err(grid_failure)?
+        } else {
+            None
+        };
         let swarm = s.mode == OutputMode::Swarm;
         // Overlay, the mattes, the source backdrop and live windows show the newest frame.
         let shows_frame = !swarm || s.swarm_background == SwarmBackground::Source || s.live_windows;
         let current = shows_frame.then(|| analysed_frames.current(frame, number));
-        if let Some(mut analysed) = analysed_frames.newest_finished().map_err(grid_failure)? {
+        let waited = self.wait_for_own_grid(analyses, submitted)?;
+        let analysed_frames = self.analysed_frames.as_mut().expect("made above");
+        let finished = match waited {
+            Some(finished) => Some(finished),
+            None => analysed_frames.newest_finished().map_err(grid_failure)?,
+        };
+        // This render's own analysis, when its grid came back in time.
+        let mut own_key = None;
+        if let Some(mut analysed) = finished {
             let kept = self.kept.entry(analysed.number).or_default();
             kept.record.grid = Some(std::mem::take(&mut analysed.grid));
             kept.read = Some(PixelsRead::NotHashed);
-            // The swarm keys analyses under this render's plan. Marks show one frame's
-            // analysis, so they key it under that frame's plan (`plan.at`).
-            let frame_plan = (!swarm).then(|| plan.at(analysed.number));
+            // The swarm and this render's own frame key analyses under this render's plan.
+            // Marks show an earlier frame's analysis, so they key it under that frame's plan
+            // (`plan.at`).
+            let own = analysed.number == number;
+            let frame_plan = (!swarm && !own).then(|| plan.at(analysed.number));
             let analysis_plan = frame_plan.as_ref().unwrap_or(plan);
             let key = analysis_key(s, analysed.number, analysis_plan.window_start);
+            own_key = (own && !swarm).then_some(key);
             // The key leaves out the output mode and mirror, so a swarm also needs its tiles
             // cut for this mirror after Overlay or the other mirror analysed the frame.
             let tiles_cut = cached_tiles(&self.kept, analysed.number, &key, s.mirror).is_some()
@@ -834,7 +900,11 @@ impl IncrementalRenderer {
             }
         }
         let shadow = swarm::shadow_kernel(SwarmMetrics::new(h).scale);
-        let (analysed, motion) = newest_analysis(&self.kept, plan);
+        let own = own_key.and_then(|key| cached_analysis(&self.kept, number, &key));
+        let (analysed, motion) = match own {
+            Some(motion) => (number, motion),
+            None => newest_analysis(&self.kept, plan),
+        };
         self.incomplete |=
             self.awaits_own_grid(plan) || own_faces_pending(&self.analyser.live_faces, plan);
         let readings = face_readings(s, motion);

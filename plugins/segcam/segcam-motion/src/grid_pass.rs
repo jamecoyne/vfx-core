@@ -379,6 +379,18 @@ impl<P> GridReadback<P> {
     pub fn wait(&mut self, timeout: Duration) -> Result<FinishedGrid<P>, GridError> {
         Ok(self.ring.wait(timeout, GridTarget::read)?.into())
     }
+
+    /// Waits up to `timeout` for grid `index`, one [`Self::submit`] returned, and returns it.
+    /// Older grids are freed, and their payloads go to [`Self::take_expired`]. A grid returned
+    /// already or past returning gives [`ReadbackError::NoSubmission`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for(
+        &mut self,
+        index: u64,
+        timeout: Duration,
+    ) -> Result<FinishedGrid<P>, GridError> {
+        Ok(self.ring.wait_for(index, timeout, GridTarget::read)?.into())
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

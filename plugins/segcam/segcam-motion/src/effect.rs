@@ -188,6 +188,14 @@ impl SegcamMotion {
         self.drew_into_texture
     }
 
+    /// How the live renders from a frame texture waited for their own frame's grid. The
+    /// integration tests use it.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn grid_waits(&self) -> crate::grid_wait::WaitCounts {
+        self.renderer.lock().grid_waits()
+    }
+
     /// Whether faces from an earlier detection are held for the next live renders. The
     /// integration tests use it.
     #[doc(hidden)]

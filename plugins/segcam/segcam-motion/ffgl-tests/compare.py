@@ -25,6 +25,15 @@ def sequence(width, height, count):
     return bytes(frames)
 
 
+#: The RAM path, which takes the input's pixels.
+RAM = dict(os.environ, VFX_FFGL_PATH="ram")
+#: The texture path waiting up to a second for each frame's grid, so a slow runner still
+#: draws every frame with its own analysis.
+WAITED = dict(os.environ, SEGCAM_GRID_WAIT="1000")
+#: The texture path without the wait, drawing the newest analysis that is back.
+UNWAITED = dict(os.environ, SEGCAM_GRID_WAIT="off")
+
+
 def premultiply(argb):
     result = bytearray(argb)
     table = [bytes((v * a + 127) // 255 for v in range(256)) for a in range(256)]
@@ -37,10 +46,10 @@ def premultiply(argb):
 
 
 def lagged_swarm(command, segments, size):
-    """What a live swarm from a texture input shows: the analysis of the frame before, so frame n
-    is the CLI's n - 1, and its trail counts from frame n, one analysed frame fewer. The first
-    frame of a run has none before it and shows its own. A source backdrop would show frame n,
-    which the CLI can't, so it isn't compared here."""
+    """What a live swarm from a texture input shows without the grid wait: the analysis of
+    the frame before, so frame n is the CLI's n - 1, and its trail counts from frame n, one
+    analysed frame fewer. The first frame of a run has none before it and shows its own. A
+    source backdrop would show frame n, which the CLI can't, so it isn't compared here."""
     command = command.copy()
     if "--trail" in command:
         i = command.index("--trail") + 1
@@ -89,19 +98,22 @@ def main():
                                      for segment in segments)
                 assert len(reference) == len(raw), "CLI returned the wrong number of frames"
                 expected = premultiply(reference)
-                # The RAM path takes pixels and matches the CLI frame for frame.
-                paths = [("ram", expected)]
-                if name == "swarm" and variant != "source" and sys.platform == "darwin":
-                    paths.append(("texture", premultiply(lagged_swarm(command, segments, size))))
+                # The RAM path takes pixels and matches the CLI frame for frame. So does
+                # the texture path while each render waits for its own frame's grid.
+                paths = [("ram", expected, RAM)]
+                if sys.platform == "darwin":
+                    paths.append(("texture", expected, WAITED))
+                    if name == "swarm" and variant != "source":
+                        lagged = premultiply(lagged_swarm(command, segments, size))
+                        paths.append(("no-wait", lagged, UNWAITED))
                 # Windows' default path shares the output on Vulkan and still takes the input's
                 # pixels, so it matches the CLI too.
                 if sys.platform == "win32":
-                    paths.append(("default", expected))
+                    paths.append(("default", expected, dict(os.environ)))
                 # Both padded and exact allocations exercise the default settings.
                 for padding in ((0, 1) if variant == "default" else (1,)):
-                    for path, want in paths:
+                    for path, want, env in paths:
                         output = directory / "plugin.argb"
-                        env = dict(os.environ, VFX_FFGL_PATH="ram") if path == "ram" else None
                         subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
                                         str(width), str(height), str(mode), str(source), str(output),
                                         str(padding), variant], check=True, env=env)
@@ -112,18 +124,21 @@ def main():
                                                  f"frame {first // size}, got {actual[first:first+4]!r}, expected {want[first:first+4]!r}")
                         cases += 1
                         print(f"IDENTICAL {name:8} {variant:7} padded={padding} {path:7}: {count} frames", flush=True)
-        cases += lagged_marks(args, directory, source, raw, width, height, size)
+        cases += unwaited_marks(args, directory, source, raw, width, height, size)
         cases += held_swarm(args, directory, raw, width, height, size)
     print(f"{cases} sequences, {cases * count} frames: identical 8-bit premultiplied ARGB")
 
 
-def lagged_marks(args, directory, source, raw, width, height, size):
-    """Overlay and the mattes from a texture input draw the newest analysis that is back over the
-    current frame, which no CLI frame shows. Checked here: the first frame is the CLI's, the
-    mattes move with the subject after it, a run repeats exactly, and it differs from the RAM
-    path's, so the texture path was taken. They
-    would compare exactly if the texture path waited for each frame's grid. Returns the number of
-    sequences checked."""
+def unwaited_marks(args, directory, source, raw, width, height, size):
+    """Overlay and the mattes from a texture input without the grid wait draw the newest
+    analysis that is back over the current frame, which no CLI frame shows. Checked here:
+
+    - the first frame is the CLI's;
+    - the mattes move with the subject after it;
+    - a run repeats exactly;
+    - it differs from the RAM path's, so the texture path was taken.
+
+    Returns the number of sequences checked."""
     if sys.platform != "darwin":
         return 0
     checked = 0
@@ -131,7 +146,7 @@ def lagged_marks(args, directory, source, raw, width, height, size):
         command = [str(args.cli.resolve()), str(width), str(height), "--mode", name, "--straight-alpha"]
         first = premultiply(subprocess.run(command, input=raw[:size], capture_output=True, check=True).stdout)
         runs = []
-        for env in (None, None, dict(os.environ, VFX_FFGL_PATH="ram")):
+        for env in (UNWAITED, UNWAITED, RAM):
             output = directory / "plugin.argb"
             subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
                             str(width), str(height), str(mode), str(source), str(output), "1", "default"],
@@ -146,7 +161,8 @@ def lagged_marks(args, directory, source, raw, width, height, size):
             assert not frozen, f"{name}/texture: frames {frozen} repeat the first, the marks don't move"
         assert runs[0] == runs[1], f"{name}/texture: two runs differ"
         assert runs[0] != runs[2], f"{name}/texture: the same as the RAM path, so not drawn from the texture"
-        print(f"IDENTICAL {name:8} default padded=1 texture: first frame, and run to run", flush=True)
+        print(f"IDENTICAL {name:8} default padded=1 no-wait: first frame, and run to run",
+              flush=True)
         checked += 1
     return checked
 
@@ -159,10 +175,13 @@ def held_swarm(args, directory, raw, width, height, size):
     held = raw[:24 * size] + raw[23 * size:24 * size] * 24
     source = directory / "held.argb"
     source.write_bytes(held)
-    paths = [("ram", 23)] + ([("texture", 24)] if sys.platform == "darwin" else [])
-    for path, first_held in paths:
+    # Without the wait, the texture path draws frame 23 with frame 22's analysis, and the
+    # windows stay from frame 24 on.
+    paths = [("ram", 23, RAM)]
+    if sys.platform == "darwin":
+        paths += [("texture", 23, WAITED), ("no-wait", 24, UNWAITED)]
+    for path, first_held, env in paths:
         output = directory / "plugin.argb"
-        env = dict(os.environ, VFX_FFGL_PATH="ram") if path == "ram" else None
         subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
                         str(width), str(height), "3", str(source), str(output), "1", "default"],
                        check=True, env=env)
@@ -178,9 +197,8 @@ def held_swarm(args, directory, raw, width, height, size):
     # texture path draws what the RAM path draws. Overlay shows the frame itself, which a
     # history left empty would not.
     runs = {}
-    for path in ("ram", "texture"):
+    for path, env in (("ram", RAM), ("texture", WAITED)):
         output = directory / "plugin.argb"
-        env = dict(os.environ, VFX_FFGL_PATH="ram") if path == "ram" else None
         subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
                         str(width), str(height), "0", str(source), str(output), "1", "rewind"],
                        check=True, env=env)
