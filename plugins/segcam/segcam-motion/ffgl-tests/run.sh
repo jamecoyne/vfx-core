@@ -3,8 +3,7 @@
 # cases), then its frames against the CLI's. Usage: ./ffgl-tests/run.sh [--quick] [case] [compare args]
 # --quick sends only the default settings through each mode (8 of the 20 sequences), for iterating.
 set -euo pipefail
-# The CPU path, plugin and CLI alike: these checks are byte for byte.
-export SEGCAM_GPU=0
+# Plugin and CLI draw Swarm on the same adapter, so these checks are byte for byte.
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$here/../../../.."
 target="$root/target"

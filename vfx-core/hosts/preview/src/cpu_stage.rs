@@ -709,16 +709,16 @@ mod tests {
 
     /// Runs segcam's swarm on WARP through a device removed by `RemoveDevice`, with the host's
     /// recovery: release the stage, share the next device, restore. The tests run in a child
-    /// process, because segcam draws on a software adapter only where `WGPU_ADAPTER_NAME` names
-    /// one.
+    /// process, with `WGPU_ADAPTER_NAME` naming WARP.
     #[cfg(windows)]
     mod removal {
         use super::*;
 
         const SIZE: (usize, usize) = (160, 90);
-        /// How many frames render before the removal, and again after it on the next device.
+        /// How many frames render before the removal, and again after it on the next device:
+        /// more than the trail, whose tiles go with the removed device.
         const BEFORE: usize = 10;
-        const AFTER: usize = 3;
+        const AFTER: usize = 10;
 
         fn frame(f: usize) -> Vec<Argb<u8>> {
             let (w, h) = SIZE;
@@ -845,7 +845,7 @@ mod tests {
 
         #[test]
         #[ignore = "run by removal::removal_tests_pass_in_child"]
-        fn next_device_draws_whole_trail() {
+        fn next_device_refills_trail() {
             let _turn = crate::test_gpu().0;
             let recovered = remove_and_recover().recovered;
             assert!(
@@ -868,7 +868,7 @@ mod tests {
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success(), "{stdout}");
-            for test in ["failed_render_shows_input", "next_device_draws_whole_trail"] {
+            for test in ["failed_render_shows_input", "next_device_refills_trail"] {
                 let passed = format!("removal::{test} ... ok");
                 assert!(stdout.contains(&passed), "{test} didn't run: {stdout}");
             }
@@ -940,7 +940,9 @@ mod tests {
         let effect = CpuInstance::new(make, true).expect("a CPU effect");
         let mut stage = CpuStage::new(gpu, effect, (32, 32));
         let mut values = ParamValues::new(SegcamMotion::with_gpu(false).params());
+        // Overlay, drawn on the CPU: Swarm draws nothing while the segcam device opens.
         for (name, value) in [
+            ("output", ParamValue::Int(0)),
             ("detect", ParamValue::Int(0)),
             ("eyes", ParamValue::Bool(false)),
             ("mouth", ParamValue::Bool(false)),

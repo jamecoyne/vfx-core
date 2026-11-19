@@ -114,10 +114,29 @@ pub struct Job<'a> {
     pub layer: Option<&'a [f32]>,
 }
 
-/// Renders `job` on `gpu`, with what was prepared under the pool key `device`.
-/// Fails if one of this render's calls causes a validation error.
-pub fn run(gpu: &Gpu, device: usize, job: &Job) -> Result<Vec<f32>, wgpu::Error> {
-    checked(gpu, || render_pixels(gpu, device, job))
+/// How long [`run`] waits for the software draw lock, as long as segcam waits for a render
+/// on a software adapter, which can hold it.
+#[cfg(not(target_arch = "wasm32"))]
+const SOFTWARE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why [`run`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// One of the render's calls caused a validation error.
+    #[error(transparent)]
+    Validation(#[from] wgpu::Error),
+    /// On a software adapter, other draws held the process's software draw lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    SoftwareLock(#[from] vfx_core::device::LockTimeout),
+}
+
+/// Renders `job` on `gpu`, with what was prepared under the pool key `device`. On a
+/// software adapter it holds the process's software draw lock until the readback is done.
+pub fn run(gpu: &Gpu, device: usize, job: &Job) -> Result<Vec<f32>, RunError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _software = vfx_core::device::software_draw_lock(&gpu.device, SOFTWARE_LOCK_TIMEOUT)?;
+    Ok(checked(gpu, || render_pixels(gpu, device, job))?)
 }
 
 /// Runs `render` in a validation error scope and fails with the first error its calls made.

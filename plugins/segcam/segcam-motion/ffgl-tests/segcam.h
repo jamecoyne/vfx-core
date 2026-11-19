@@ -18,6 +18,27 @@ static void segcam_options(void *inst, int mode, int custom) {
     }
 }
 
+/* Swarm passes frames through until its pipelines are built. Returns an instance that has drawn,
+   to be kept until the run ends: the last instance to go releases the build on the host's device. */
+static void *segcam_swarm_ready(int w, int h) {
+    void *inst = instantiate(w, h);
+    segcam_options(inst, 3, 0);
+    Frame f = frame(w, h, w, h);
+    double started = now();
+    while (render(inst, &f) && max_diff(&f) <= 1e-3f && now() - started < 10) {
+#ifdef _WIN32
+        Sleep(5);
+#else
+        struct timespec pause = {0, 5000000};
+        nanosleep(&pause, NULL);
+#endif
+    }
+    CHECK(max_diff(&f) > 1e-3f, "Swarm passed frames through for 10 s");
+    printf("  Swarm drew after %.0f ms\n", (now() - started) * 1000);
+    free_frame(&f);
+    return inst;
+}
+
 /* Raw files are top-down straight ARGB in, top-down premultiplied ARGB out.
    Comparing the latter retains the host's alpha convention, including zero alpha. */
 static int segcam_stream(int argc, char **argv) {
@@ -30,6 +51,7 @@ static int segcam_stream(int argc, char **argv) {
     FILE *in = fopen(argv[6], "rb"), *out = fopen(argv[7], "wb");
     if (!in || !out) { fprintf(stderr, "cannot open sequence files\n"); return 2; }
     int custom = !strcmp(argv[9], "custom"), rewind = !strcmp(argv[9], "rewind");
+    void *ready = mode == 3 ? segcam_swarm_ready(w, h) : NULL;
     void *inst = instantiate(w, h);
     segcam_options(inst, mode, custom);
     if (!strcmp(argv[9], "resize")) {
@@ -73,6 +95,7 @@ static int segcam_stream(int argc, char **argv) {
     printf("  %d frames %dx%d, mode %d, padded %d, %s: %.2f ms/frame (including host readback)\n",
            n, w, h, mode, pad, argv[9], elapsed * 1000 / (n ? n : 1));
     CHECK(call(DEINSTANTIATE_GL, u(0), inst).u == 0, "delete sequence instance");
+    if (ready) CHECK(call(DEINSTANTIATE_GL, u(0), ready).u == 0, "delete warm up instance");
     check_context();
     CHECK(glGetError() == GL_NO_ERROR, "GL error after sequence");
     free_frame(&f); free(raw); free(texels);

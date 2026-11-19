@@ -513,28 +513,21 @@ pub fn apply_matte<C: Channel>(
 
 // ---------------------------------------------------------------------------------------
 
-/// The tiles a frame's blobs become, titled with their labels. They go bottom to top as segcam 1.1
-/// stacks one analysis: faces and their parts, bodies, then motion or threshold regions, biggest
-/// first. Reused faces already have windows from their own frame, so they get tiles only if
+/// The tiles a frame's blobs become, titled with their labels, cut from a frame of
+/// `frame_size` or, for faces, `faces_size`. They go bottom to top as segcam 1.1 stacks
+/// one analysis: faces and their parts, bodies, then motion or threshold regions,
+/// biggest first.
+/// Reused faces already have windows from their own frame, so they get tiles only if
 /// `include_reused_faces` asks for them.
-pub fn cut_frame_tiles<C: Channel>(
+pub fn frame_tiles(
     motion: &Segmentation,
-    frame: Option<&View<C>>,
-    faces_frame: Option<&View<C>>,
+    frame_size: Option<(i32, i32)>,
+    faces_size: Option<(i32, i32)>,
     number: i64,
     (canvas_w, canvas_h): (i32, i32),
     mirrored: bool,
     include_reused_faces: bool,
 ) -> Vec<Tile> {
-    let make = |b: usize| {
-        let blob = &motion.blobs[b];
-        let title = format!("LO.FI.SCI.FI {}", blob_label(blob, number, b));
-        let source = match blob.kind {
-            SegmentKind::Motion | SegmentKind::ThresholdRegion => frame,
-            _ => faces_frame.or(frame),
-        };
-        swarm::cut_tile(blob, source, title, canvas_w, canvas_h, mirrored)
-    };
     let blobs = &motion.blobs;
     let is_region = |b: usize| {
         matches!(
@@ -544,31 +537,18 @@ pub fn cut_frame_tiles<C: Channel>(
     };
     let faces = (0..blobs.len())
         .filter(|&b| !is_region(b) && (include_reused_faces || blobs[b].reused_from.is_none()));
-    let order: Vec<usize> = faces
-        .chain((0..blobs.len()).filter(|&b| is_region(b)))
-        .collect();
-    let count = order.len();
-    // A camera move makes big segments, each copied whole, so they're shared out over a
-    // few threads, as the swarm's drawing is.
-    let threads = vfx_plugin::vfx_host::worker_threads().min(count);
-    if threads < 2 {
-        return order.into_iter().map(make).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let tiles = std::sync::Mutex::new(vec![Tile::default(); count]);
-    vfx_plugin::vfx_host::on_workers(threads, || {
-        loop {
-            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if at >= count {
-                break;
-            }
-            let tile = make(order[at]);
-            if let Ok(mut tiles) = tiles.lock() {
-                tiles[at] = tile;
-            }
-        }
-    });
-    tiles.into_inner().unwrap_or_else(|e| e.into_inner())
+    let order = faces.chain((0..blobs.len()).filter(|&b| is_region(b)));
+    order
+        .map(|b| {
+            let blob = &blobs[b];
+            let title = format!("LO.FI.SCI.FI {}", blob_label(blob, number, b));
+            let from_faces = !is_region(b) && faces_size.is_some();
+            let size = if from_faces { faces_size } else { frame_size };
+            let mut tile = Tile::new(blob, size, title, canvas_w, canvas_h, mirrored);
+            tile.from_faces = from_faces;
+            tile
+        })
+        .collect()
 }
 
 /// A cached tile in a [`Pile`], with its frame and its index in that frame's tiles.
@@ -613,7 +593,10 @@ impl<'a> Pile<'a> {
 
     /// Adds `tile` on top, burying older tiles it covers and trimming the oldest.
     pub fn push(&mut self, entry: PileEntry<'a>) {
-        let tile_pixels = entry.tile.pixels.len();
+        let tile = entry.tile;
+        let tile_pixels = tile
+            .crop
+            .map_or(0, |_| (tile.clipped_rect.w * tile.clipped_rect.h) as usize);
         self.stored_pixels += tile_pixels;
         let cover = swarm::window_rect(entry.tile.content_rect, self.title_height);
         for older in self.tiles.iter_mut().filter(|t| !t.buried) {
@@ -642,44 +625,30 @@ impl<'a> Pile<'a> {
         }
     }
 
-    /// The tiles still drawn, oldest first.
-    pub fn visible(&self) -> impl Iterator<Item = &'a Tile> + '_ {
-        self.visible_entries().map(|entry| entry.tile)
-    }
-
     /// The entries still drawn, oldest first.
     pub fn visible_entries(&self) -> impl Iterator<Item = PileEntry<'a>> + '_ {
         self.tiles.iter().filter(|t| !t.buried).map(|t| t.entry)
     }
 }
 
-/// Draws the output for the current frame from its motion and, for the swarm, the pile's
-/// visible tiles.
-pub fn draw_output<'t, C: Channel>(
+/// Draws the output for the current frame from its motion. For the swarm that is the
+/// backdrop alone: its windows draw on the GPU.
+pub fn draw_output<C: Channel>(
     out: &mut ViewMut<C>,
     s: &RenderSettings,
     frame: Option<View<C>>,
     motion: &Segmentation,
     frame_number: i64,
-    tiles: impl IntoIterator<Item = &'t Tile>,
 ) {
     let canvas = PixelRect::new(0, 0, out.width, out.height);
     match (s.mode, frame) {
-        (OutputMode::Swarm, frame) => {
-            let clear = match (s.swarm_background, frame) {
-                (SwarmBackground::Source, Some(frame)) => {
-                    copy_scaled(&frame, out, s.mirror);
-                    false
-                }
-                (SwarmBackground::Black, _) => {
-                    fill_rect(out, canvas, make_pixel::<C>(Color::default(), 1.0));
-                    false
-                }
-                _ => true,
-            };
-            let live = frame.as_ref().filter(|_| s.live_windows);
-            swarm::draw_swarm(out, tiles, s.straight_alpha, clear, live, s.mirror);
-        }
+        (OutputMode::Swarm, frame) => match (s.swarm_background, frame) {
+            (SwarmBackground::Source, Some(frame)) => copy_scaled(&frame, out, s.mirror),
+            (SwarmBackground::Black, _) => {
+                fill_rect(out, canvas, make_pixel::<C>(Color::default(), 1.0));
+            }
+            _ => fill_rect(out, canvas, Argb::default()),
+        },
         (_, None) => fill_rect(out, canvas, Argb::default()),
         (mode, Some(frame)) => {
             copy_scaled(&frame, out, s.mirror);
@@ -695,15 +664,16 @@ pub fn draw_output<'t, C: Channel>(
 
 /// Renders the last of `frame_count` frames into `out`. `frame_number` is that frame's
 /// number, used for the IDs; the frame `k` before it is `frame_number - k`. Frames at
-/// another depth than `out` count as missing.
+/// another depth than `out` count as missing. The swarm draws on the process's GPU, and
+/// fails while there is none.
 pub fn render<C: Depth>(
     s: &RenderSettings,
     frames: &mut dyn FrameSource,
     frame_count: usize,
     frame_number: i64,
     out: &mut ViewMut<C>,
-) {
-    let rendered =
-        IncrementalRenderer::default().render_frame(s, frames, frame_count, frame_number, out);
-    rendered.expect("a renderer that wants no GPU draws on the CPU, which can't fail");
+) -> Result<(), vfx_core::RenderError> {
+    let mut renderer = IncrementalRenderer::default();
+    renderer.use_gpu(true);
+    renderer.render_frame(s, frames, frame_count, frame_number, out)
 }

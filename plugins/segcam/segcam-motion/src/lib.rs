@@ -20,6 +20,7 @@ pub mod pixel;
 pub mod render;
 pub mod swarm;
 pub mod swarm_pass;
+mod tile_cut;
 
 pub use effect::SegcamMotion;
 pub use incremental::IncrementalRenderer;

@@ -70,7 +70,7 @@ impl FrameSource for Frames<'_> {
 }
 
 fn values(pairs: &[(&str, ParamValue)]) -> ParamValues {
-    let mut values = motion_only::motion_only(SegcamMotion::with_gpu(false).params());
+    let mut values = motion_only::motion_only(SegcamMotion::default().params());
     for &(name, value) in pairs {
         values.set(name, value).expect(name);
     }

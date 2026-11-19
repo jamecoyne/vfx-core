@@ -56,7 +56,7 @@ fn cold(s: &RenderSettings, frames: &[Frame], number: usize) -> Frame {
     let mut out = vec![Argb::default(); (W * H) as usize];
     let clip = &frames[..=number];
     let view = &mut ViewMut::from_pixels(&mut out, W, H);
-    render(s, &mut Frames(clip), clip.len(), number as i64, view);
+    render(s, &mut Frames(clip), clip.len(), number as i64, view).expect("the render draws");
     out
 }
 
@@ -116,7 +116,7 @@ fn as_host(s: &RenderSettings, frames: &[Frame], number: usize) -> Frame {
     let mut out = vec![Argb::default(); (W * H) as usize];
     let clip = &frames[number - previous_frames_needed(s) as usize..=number];
     let view = &mut ViewMut::from_pixels(&mut out, W, H);
-    render(s, &mut Frames(clip), clip.len(), number as i64, view);
+    render(s, &mut Frames(clip), clip.len(), number as i64, view).expect("the render draws");
     out
 }
 
@@ -203,7 +203,7 @@ fn missing_analysis_analyses_current_frame() {
             frames: &frames[..=n],
             missing: n - 1,
         };
-        render(s, &mut source, n + 1, n as i64, view);
+        render(s, &mut source, n + 1, n as i64, view).expect("the render draws");
         out
     };
     let at_120 = at(AnalysisStep::for_frame_rate(Some(120.0)));
@@ -254,6 +254,13 @@ fn background_counts_analyses_not_frames() {
     assert_eq!(previous_frames_needed(&doubled), 13);
 }
 
+/// An effect drawing on the process's device, once it has opened: a live render shows the
+/// input until then.
+fn gpu_effect() -> SegcamMotion {
+    segcam_motion::gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
+    SegcamMotion::with_gpu(true)
+}
+
 /// Renders `frames` through `effect` one at a time, as Resolume and the preview hand them
 /// over, at 120 frames a second.
 fn stream(effect: &mut SegcamMotion, history: &mut History<u8>, frames: &[Frame]) -> Vec<Frame> {
@@ -299,14 +306,14 @@ fn seek_back_restarts_analysis_cadence() {
     let frames = crossing(30);
     // On the CPU, so the device opening between two renders can't put them on different
     // paths.
-    let mut effect = SegcamMotion::with_gpu(false);
+    let mut effect = gpu_effect();
     let mut history = History::default();
     history.resize(W, H);
     let _ = stream(&mut effect, &mut history, &frames[..20]);
     history.clear();
     let after = stream(&mut effect, &mut history, &frames[7..19]);
 
-    let mut fresh = SegcamMotion::with_gpu(false);
+    let mut fresh = gpu_effect();
     let mut new_history = History::default();
     new_history.resize(W, H);
     let want = stream(&mut fresh, &mut new_history, &frames[7..19]);
@@ -325,7 +332,7 @@ fn live(
     rate: Option<f64>,
     held: Option<usize>,
 ) -> Vec<Frame> {
-    let mut effect = SegcamMotion::with_gpu(false);
+    let mut effect = gpu_effect();
     let mut history = History::default();
     history.resize(W, H);
     frames
@@ -363,7 +370,7 @@ fn holding_only_current_frame_matches_full_history() {
     let frames = crossing(40);
     for output in 0..4 {
         for (trail, max_tiles) in [(60, 100), (12, 3)] {
-            let mut values = motion_only(SegcamMotion::with_gpu(false).params());
+            let mut values = motion_only(gpu_effect().params());
             for (name, value) in [
                 ("output", output),
                 ("background", 4),
@@ -391,7 +398,7 @@ fn holding_only_current_frame_matches_full_history() {
 #[test]
 fn live_setting_change_keeps_windows() {
     let frames = crossing(24);
-    let mut effect = SegcamMotion::with_gpu(false);
+    let mut effect = gpu_effect();
     let mut values = motion_only(effect.params());
     values.set("output", ParamValue::Int(3)).expect("a choice");
     values

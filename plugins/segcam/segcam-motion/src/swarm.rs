@@ -1,32 +1,30 @@
-//! The swarm: segcam's desktop collage, drawn into the frame. Every segment of every recent
-//! frame becomes a frozen tile of the frame it was cut from, drawn as the macOS window segcam
-//! makes for it: title bar, buttons, rounded corners and shadow, from pixels baked out of a
-//! real one (`chrome.rs`). The title bar is laid out at 1x and sampled up or down for other
-//! canvas sizes.
+//! The swarm's windows: segcam's desktop collage. Every segment of every recent frame
+//! becomes a frozen tile of the frame it was cut from, drawn as the macOS window segcam
+//! makes for it: title bar, buttons, rounded corners and shadow, from pixels baked out of
+//! a real one (`chrome.rs`). This lays the windows out and makes their title bars and
+//! shadow tables; `swarm_pass` cuts and draws them on the GPU. The title bar is laid out
+//! at 1x and sampled up or down for other canvas sizes.
 
 use crate::chrome::{self, Glyph};
 use crate::font;
 use crate::motion::Blob;
-use crate::pixel::{Argb, Channel, Color, View, ViewMut, convert};
-use crate::render::{
-    PixelRect, fill_rect, fit_text, intersect, norm_rect_to_pixels, text_height, text_width,
-};
+use crate::pixel::Color;
+use crate::render::{PixelRect, fit_text, intersect, norm_rect_to_pixels, text_height, text_width};
 
-/// A tile's pixels are kept at 8 bits whatever depth the render runs at, as segcam's windows
-/// hold 8-bit crops of the camera frame. A 32-bit render would otherwise hold four times the
-/// pixels for a pile that is mostly buried.
-pub type TilePixel = Argb<u8>;
-
-/// One frozen tile of the collage: the pixels of the frame it was cut from, at the size it is
-/// drawn, already clipped to the canvas. Its title bar is made where it is drawn.
+/// One frozen tile of the collage: where it sits on the canvas and what of the frame it
+/// was cut from it shows. Its pixels are cut into the GPU's tile atlas, at the size it is
+/// drawn, clipped to the canvas. Its title bar is made where it is drawn.
 #[derive(Clone, Debug, Default)]
 pub struct Tile {
     /// Where the picture sits on the canvas, before clipping.
     pub content_rect: PixelRect,
     /// The clipped part of `content_rect` whose pixels are kept.
     pub clipped_rect: PixelRect,
-    /// `clipped_rect.w` x `clipped_rect.h`.
-    pub pixels: Vec<TilePixel>,
+    /// The segment's box in the frame the tile is cut from, in that frame's pixels. `None`
+    /// where there is no frame, or where nothing of the tile or the box is left to cut.
+    pub crop: Option<PixelRect>,
+    /// Cut from the frame a live render found its faces in, rather than the analysed frame.
+    pub from_faces: bool,
     pub title: String,
     /// Buried under a later tile or past the pile's end: still counted, never drawn.
     pub hidden: bool,
@@ -66,85 +64,53 @@ impl SwarmMetrics {
     }
 }
 
-pub fn cut_tile<C: Channel>(
-    blob: &Blob,
-    frame: Option<&View<C>>,
-    title: String,
-    canvas_w: i32,
-    canvas_h: i32,
-    mirrored: bool,
-) -> Tile {
-    let m = SwarmMetrics::new(canvas_h);
-    let mut r = norm_rect_to_pixels(&blob.bounds, canvas_w, canvas_h, mirrored);
-    if r.w < m.min_width {
-        r.x -= (m.min_width - r.w) / 2;
-        r.w = m.min_width;
-    }
-    if r.h < m.min_height {
-        r.y -= (m.min_height - r.h) / 2;
-        r.h = m.min_height;
-    }
-    // A window's title bar stays on the canvas. macOS holds segcam 1.1's windows under the menu
-    // bar the same way, moved and never resized; a canvas has no menu bar, so the limit is its top
-    // edge. The other edges stay open: macOS lets a window it moves run off them.
-    r.y = r.y.max(m.title_height);
-    let mut tile = Tile {
-        content_rect: r,
-        clipped_rect: intersect(r, PixelRect::new(0, 0, canvas_w, canvas_h)),
-        title,
-        ..Tile::default()
-    };
-    let Some(frame) = frame.filter(|f| !f.is_empty()) else {
-        return tile;
-    };
-    // The segment's own box, stretched over the (possibly grown) tile, as segcam draws its
-    // snapshot into the window.
-    let crop = intersect(
-        norm_rect_to_pixels(&blob.bounds, frame.width, frame.height, false),
-        PixelRect::new(0, 0, frame.width, frame.height),
-    );
-    let clipped_rect = tile.clipped_rect;
-    if clipped_rect.is_empty() || crop.is_empty() {
-        return tile;
-    }
-    // Which of the crop's `crop_len` pixels tile pixel `t` of `tile_len` shows.
-    let crop_index = |t: i32, crop_len: i32, tile_len: i32| {
-        let at = (f64::from(t) + 0.5) * f64::from(crop_len) / f64::from(tile_len);
-        (crop_len - 1).min(at as i32)
-    };
-    let columns: Vec<usize> = (0..clipped_rect.w)
-        .map(|x| {
-            let mut tx = clipped_rect.x + x - r.x;
-            if mirrored {
-                tx = r.w - 1 - tx;
-            }
-            (crop.x + crop_index(tx, crop.w, r.w)) as usize
-        })
-        .collect();
-    let width = clipped_rect.w as usize;
-    tile.pixels.reserve(width * clipped_rect.h as usize);
-    let mut last = None;
-    for y in 0..clipped_rect.h {
-        let ty = clipped_rect.y + y - r.y;
-        let source = crop.y + crop_index(ty, crop.h, r.h);
-        // A tile taller than its crop shows some source rows twice: copy the row above.
-        if last == Some(source) {
-            let above = tile.pixels.len() - width;
-            tile.pixels.extend_from_within(above..);
-            continue;
+impl Tile {
+    /// The tile segcam makes for `blob` on a `canvas_w` x `canvas_h` canvas, cut from a
+    /// frame of `frame_size`, with no pixels yet.
+    pub fn new(
+        blob: &Blob,
+        frame_size: Option<(i32, i32)>,
+        title: String,
+        canvas_w: i32,
+        canvas_h: i32,
+        mirrored: bool,
+    ) -> Self {
+        let m = SwarmMetrics::new(canvas_h);
+        let mut r = norm_rect_to_pixels(&blob.bounds, canvas_w, canvas_h, mirrored);
+        if r.w < m.min_width {
+            r.x -= (m.min_width - r.w) / 2;
+            r.w = m.min_width;
         }
-        last = Some(source);
-        let input = frame.row(source);
-        // An 8-bit frame's pixels are already tile pixels: converting gives back the same bytes.
-        if std::any::TypeId::of::<C>() == std::any::TypeId::of::<u8>() {
-            let input: &[TilePixel] = bytemuck::cast_slice(input);
-            tile.pixels.extend(columns.iter().map(|&sx| input[sx]));
-        } else {
-            tile.pixels
-                .extend(columns.iter().map(|&sx| convert(&input[sx])));
+        if r.h < m.min_height {
+            r.y -= (m.min_height - r.h) / 2;
+            r.h = m.min_height;
+        }
+        // A window's title bar stays on the canvas. macOS holds segcam 1.1's windows under the
+        // menu bar the same way, moved and never resized; a canvas has no menu bar, so the
+        // limit is its top edge. The other edges stay open: macOS lets a window it moves run
+        // off them.
+        r.y = r.y.max(m.title_height);
+        let clipped_rect = intersect(r, PixelRect::new(0, 0, canvas_w, canvas_h));
+        // The segment's own box, stretched over the (possibly grown) tile, as segcam draws
+        // its snapshot into the window.
+        let crop = frame_size
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| {
+                intersect(
+                    norm_rect_to_pixels(&blob.bounds, w, h, false),
+                    PixelRect::new(0, 0, w, h),
+                )
+            })
+            .filter(|crop| !crop.is_empty() && !clipped_rect.is_empty());
+        Self {
+            content_rect: r,
+            clipped_rect,
+            crop,
+            from_faces: false,
+            title,
+            hidden: false,
         }
     }
-    tile
 }
 
 // ---------------------------------------------------------------------------------------
@@ -163,14 +129,6 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
         r: a.r + (b.r - a.r) * t,
         g: a.g + (b.g - a.g) * t,
         b: a.b + (b.b - a.b) * t,
-    }
-}
-
-fn shade(c: Color, k: f32) -> Color {
-    Color {
-        r: c.r * k,
-        g: c.g * k,
-        b: c.b * k,
     }
 }
 
@@ -442,13 +400,6 @@ pub fn render_title_bar(w: i32, title: &str) -> Vec<Color> {
 // ---------------------------------------------------------------------------------------
 // The window
 
-// The standard library has no erfc.
-use libm::erfc;
-
-fn normal_cdf(z: f64) -> f64 {
-    0.5 * erfc(-z / 2f64.sqrt())
-}
-
 /// The window's shadow: a Gaussian-blurred copy of the window's rounded shape, a little lower,
 /// fitted to a screen capture (within a level of the real one). Away from the corners that is
 /// the blur of a box, which is separable; `corner` holds what the rounded corners take away
@@ -523,63 +474,9 @@ impl ShadowKernel {
             window.h + 2 * self.reach,
         )
     }
-
-    /// Where a pixel centre `o` in from a corner (negative: outside) falls in the corner table.
-    fn corner_index(&self, o: f64) -> i32 {
-        o.floor() as i32 - self.corner_min_offset
-    }
-
-    /// The correction at corner table indices `i`, `j`.
-    fn corner_loss(&self, i: i32, j: i32) -> f32 {
-        if i < 0 || j < 0 || i >= self.corner_size || j >= self.corner_size {
-            return 0.0;
-        }
-        self.corner_table[(j * self.corner_size + i) as usize]
-    }
 }
 
-/// Draws one tile as its window: shadow, then the masked frame, title bar and picture. The
-/// canvas carries alpha: outside the windows it stays clear, the shadows fall on whatever is
-/// behind the layer. `straight_alpha` says how the canvas stores colour under partial alpha.
-pub fn draw_window<C: Channel>(
-    out: &mut ViewMut<C>,
-    tile: &Tile,
-    m: &SwarmMetrics,
-    shadow: &ShadowKernel,
-    straight_alpha: bool,
-) {
-    let bar = TitleBar::new(tile, m);
-    let rows = out.rows();
-    let canvas = PixelRect::new(0, rows.start, out.width, rows.len() as i32);
-    let plan = WindowPlan::new(tile, m, shadow, canvas);
-    draw_prepared_window(out, tile, &bar, &plan, m, shadow, straight_alpha, None);
-}
-
-/// The frame live windows show, laid on the canvas as [`crate::render::copy_scaled`] lays
-/// the source backdrop: scaled to the canvas and mirrored with it.
-#[derive(Clone, Copy)]
-pub struct LiveFrame<'a, C> {
-    pub frame: &'a View<'a, C>,
-    pub mirrored: bool,
-}
-
-impl<C: Channel> LiveFrame<'_, C> {
-    /// The frame's colour under canvas pixel (`x`, `y`) of a `w` x `h` canvas.
-    fn at(&self, x: i32, y: i32, w: i32, h: i32) -> Color {
-        let f = self.frame;
-        let dx = if self.mirrored { w - 1 - x } else { x };
-        let sx = (i64::from(dx) * i64::from(f.width) / i64::from(w)) as usize;
-        let sy = (i64::from(y) * i64::from(f.height) / i64::from(h)) as i32;
-        let p = &f.row(sy)[sx];
-        Color {
-            r: p.red.to_unit(),
-            g: p.green.to_unit(),
-            b: p.blue.to_unit(),
-        }
-    }
-}
-
-/// A tile's title bar, made once and shared by every band of rows.
+/// A tile's title bar at 1x, as the bar atlas holds it.
 #[derive(Clone, Debug, Default)]
 pub struct TitleBar {
     pub(crate) width: i32,
@@ -601,249 +498,6 @@ impl TitleBar {
     }
 }
 
-/// What drawing a window takes that is the same in every band of rows: where it reaches, its
-/// shadow's profiles, and for each column and row its offsets from the corners and the mask.
-pub struct WindowPlan {
-    pub(crate) window_rect: PixelRect,
-    /// The window and its shadow, clipped to the canvas.
-    pub(crate) shadow_rect: PixelRect,
-    pub(crate) profile_x: Vec<f32>,
-    pub(crate) profile_y: Vec<f32>,
-    /// Indices into the shadow's corner table, by column and row of `shadow_rect`.
-    pub(crate) corner_x: Vec<i32>,
-    pub(crate) corner_y: Vec<i32>,
-    /// How far each column and row of `shadow_rect` lies outside the mask's straight edges, read
-    /// only inside the window.
-    pub(crate) mask_x: Vec<f64>,
-    pub(crate) mask_y: Vec<f64>,
-    radius: f64,
-}
-
-impl WindowPlan {
-    pub fn new(tile: &Tile, m: &SwarmMetrics, shadow: &ShadowKernel, canvas: PixelRect) -> Self {
-        let window = window_rect(tile.content_rect, m.title_height);
-        let radius = f64::from(chrome::CORNER_RADIUS) * m.scale;
-        let (sigma, offset_y) = (shadow.sigma, shadow.offset_y);
-        let shadow_rect = intersect(shadow.shadow_rect(window), canvas);
-        let (fx0, fy0) = (f64::from(window.x), f64::from(window.y));
-        let (fw, fh) = (f64::from(window.w), f64::from(window.h));
-        let mid_x = fx0 + fw / 2.0;
-        let mid_y = fy0 + offset_y + fh / 2.0;
-        let columns = || (0..shadow_rect.w.max(0)).map(|i| f64::from(shadow_rect.x + i) + 0.5);
-        let rows = || (0..shadow_rect.h.max(0)).map(|i| f64::from(shadow_rect.y + i) + 0.5);
-        // In from the nearest edge, as the shadow's corner table is laid out.
-        let corner = |o: f64| shadow.corner_index(o);
-        let mask = |c: f64, len: f64| c - c.max(radius).min(len - radius);
-        Self {
-            window_rect: window,
-            shadow_rect,
-            profile_x: columns()
-                .map(|x| {
-                    (normal_cdf((x - fx0) / sigma) - normal_cdf((x - fx0 - fw) / sigma)) as f32
-                })
-                .collect(),
-            profile_y: rows()
-                .map(|y| {
-                    (normal_cdf((y - fy0 - offset_y) / sigma)
-                        - normal_cdf((y - fy0 - fh - offset_y) / sigma)) as f32
-                })
-                .collect(),
-            corner_x: columns()
-                .map(|cx| {
-                    corner(if cx < mid_x {
-                        cx - fx0
-                    } else {
-                        f64::from(window.x + window.w) - cx
-                    })
-                })
-                .collect(),
-            corner_y: rows()
-                .map(|cy| {
-                    corner(if cy < mid_y {
-                        cy - fy0 - offset_y
-                    } else {
-                        fy0 + offset_y + fh - cy
-                    })
-                })
-                .collect(),
-            mask_x: (0..shadow_rect.w.max(0))
-                .map(|i| mask(f64::from(shadow_rect.x + i - window.x) + 0.5, fw))
-                .collect(),
-            mask_y: (0..shadow_rect.h.max(0))
-                .map(|i| mask(f64::from(shadow_rect.y + i - window.y) + 0.5, fh))
-                .collect(),
-            radius,
-        }
-    }
-}
-
-/// Tile channels as units, as [`rgb`] reads them.
-const U8_TO_UNIT: [f32; 256] = {
-    let mut unit = [0.0; 256];
-    let mut i = 0;
-    while i < 256 {
-        unit[i] = i as f32 / 255.0;
-        i += 1;
-    }
-    unit
-};
-
-/// [`draw_window`] with its title bar and plan already made. With `live`, the window shows that
-/// frame where it sits instead of the tile's own pixels.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_prepared_window<C: Channel>(
-    out: &mut ViewMut<C>,
-    tile: &Tile,
-    bar: &TitleBar,
-    plan: &WindowPlan,
-    m: &SwarmMetrics,
-    shadow: &ShadowKernel,
-    straight_alpha: bool,
-    live: Option<LiveFrame<'_, C>>,
-) {
-    let (canvas_w, canvas_h) = (out.width, out.height);
-    let window = plan.window_rect;
-    let radius = plan.radius;
-    let bar_h = chrome::TITLE_BAR_HEIGHT;
-
-    // The title bar at 1x, sampled at the canvas's scale.
-    let (bar_w, bar) = (bar.width, &bar.pixels);
-    let sample_bar = |fx: f64, fy: f64| {
-        let fx = (fx - 0.5).max(0.0).min(f64::from(bar_w) - 1.0);
-        let fy = (fy - 0.5).max(0.0).min(f64::from(bar_h) - 1.0);
-        let (x0, y0) = (fx as i32, fy as i32);
-        let (x1, y1) = ((x0 + 1).min(bar_w - 1), (y0 + 1).min(bar_h - 1));
-        let (tx, ty) = ((fx - f64::from(x0)) as f32, (fy - f64::from(y0)) as f32);
-        let at = |x: i32, y: i32| bar[(y * bar_w + x) as usize];
-        let top = mix(at(x0, y0), at(x1, y0), tx);
-        let bottom = mix(at(x0, y1), at(x1, y1), tx);
-        mix(top, bottom, ty)
-    };
-
-    // The shadow's box blur: one profile per row and per column, then the corners.
-    let area = intersect(
-        plan.shadow_rect,
-        PixelRect::new(0, out.rows().start, out.width, out.rows().len() as i32),
-    );
-    if area.is_empty() {
-        return;
-    }
-    let opacity = chrome::SHADOW_OPACITY as f32;
-    // Mask coverage of a pixel away from the rounded corners.
-    let inner_coverage = (radius + 0.5).clamp(0.0, 1.0) as f32;
-    let first = (area.x - plan.shadow_rect.x) as usize;
-    let columns = first..first + area.w as usize;
-    // Where the mask covers a frozen tile's pixel whole, the window hides the shadow and
-    // whatever was under it. At 8 bits the colour maths gives back the tile's own level, so
-    // that is written straight away; at other depths it can land a rounding step off.
-    let can_copy_opaque_levels = C::MAX == 255.0 && live.is_none() && !tile.pixels.is_empty();
-    let level = |v: u8| C::from_unit(U8_TO_UNIT[usize::from(v)]);
-
-    for y in area.y..area.y + area.h {
-        let i = (y - plan.shadow_rect.y) as usize;
-        let (py, oy) = (plan.profile_y[i], plan.corner_y[i]);
-        let row = &mut out.row_mut(y)[area.x as usize..(area.x + area.w) as usize];
-        let profiles = plan.profile_x[columns.clone()].iter();
-        let corners = plan.corner_x[columns.clone()].iter();
-        for ((j, (&px_profile, &ox)), px) in (0..).zip(profiles.zip(corners)).zip(row.iter_mut()) {
-            let x = area.x + j;
-            if can_copy_opaque_levels {
-                let (lx, ly) = (x - window.x, y - window.y);
-                let (vx, vy, s) = (
-                    x - tile.clipped_rect.x,
-                    y - tile.clipped_rect.y,
-                    tile.clipped_rect,
-                );
-                let (dx, dy) = (plan.mask_x[first + j as usize], plan.mask_y[i]);
-                if ly > m.title_height
-                    && ly < window.h
-                    && lx >= 0
-                    && lx < window.w
-                    && vx >= 0
-                    && vx < s.w
-                    && vy >= 0
-                    && vy < s.h
-                    && (dx == 0.0 && dy == 0.0 && inner_coverage == 1.0
-                        || (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0) as f32 == 1.0)
-                {
-                    let t = tile.pixels[(vy * s.w + vx) as usize];
-                    *px = Argb {
-                        alpha: C::from_unit(1.0),
-                        red: level(t.red),
-                        green: level(t.green),
-                        blue: level(t.blue),
-                    };
-                    continue;
-                }
-            }
-            // Work premultiplied: the shadow is black laid over, the window is laid over that.
-            let mut a = px.alpha.to_unit();
-            let mut p = Color {
-                r: px.red.to_unit(),
-                g: px.green.to_unit(),
-                b: px.blue.to_unit(),
-            };
-            if straight_alpha {
-                p = shade(p, a);
-            }
-            let cast = 0f32.max(opacity * (px_profile * py - shadow.corner_loss(ox, oy)));
-            p = shade(p, 1.0 - cast);
-            a += cast * (1.0 - a);
-
-            let (lx, ly) = (x - window.x, y - window.y);
-            if lx >= 0 && lx < window.w && ly >= 0 && ly < window.h {
-                let c = if ly < m.title_height {
-                    sample_bar(
-                        (f64::from(lx) + 0.5) / m.scale,
-                        (f64::from(ly) + 0.5) * f64::from(bar_h) / f64::from(m.title_height),
-                    )
-                } else {
-                    let (vx, vy) = (x - tile.clipped_rect.x, y - tile.clipped_rect.y);
-                    let s = tile.clipped_rect;
-                    let mut c = Color::default();
-                    if let Some(live) = &live {
-                        c = live.at(x, y, canvas_w, canvas_h);
-                    } else if !tile.pixels.is_empty() && vx >= 0 && vx < s.w && vy >= 0 && vy < s.h
-                    {
-                        let t = &tile.pixels[(vy * s.w + vx) as usize];
-                        c = Color {
-                            r: U8_TO_UNIT[usize::from(t.red)],
-                            g: U8_TO_UNIT[usize::from(t.green)],
-                            b: U8_TO_UNIT[usize::from(t.blue)],
-                        };
-                    }
-                    // The title bar's bottom edge: the content's first row is shaded under it.
-                    if ly - m.title_height < 1 {
-                        c = shade(c, chrome::BAR_EDGE_SHADE);
-                    }
-                    c
-                };
-                let (dx, dy) = (plan.mask_x[first + j as usize], plan.mask_y[i]);
-                let coverage = if dx == 0.0 && dy == 0.0 {
-                    inner_coverage
-                } else {
-                    (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0) as f32
-                };
-                p = mix(p, c, coverage);
-                a += coverage * (1.0 - a);
-            }
-            if straight_alpha && a > 0.0 && a < 1.0 {
-                p = Color {
-                    r: p.r / a,
-                    g: p.g / a,
-                    b: p.b / a,
-                };
-            }
-            *px = Argb {
-                alpha: C::from_unit(a),
-                red: C::from_unit(p.r),
-                green: C::from_unit(p.g),
-                blue: C::from_unit(p.b),
-            };
-        }
-    }
-}
-
 /// The shadow kernel at `scale`. Building the corner table is slow, and hosts alternate between a
 /// few canvas sizes (viewer and output), so the last `CACHE_SIZE` kernels are cached.
 pub fn shadow_kernel(scale: f64) -> std::sync::Arc<ShadowKernel> {
@@ -860,48 +514,4 @@ pub fn shadow_kernel(scale: f64) -> std::sync::Arc<ShadowKernel> {
     }
     cache.push((scale, kernel.clone()));
     kernel
-}
-
-/// Clears the canvas, then draws each visible tile oldest first as segcam's window. Bands of
-/// rows are drawn on a few threads, each band drawing every window in order. With `live`,
-/// windows show that frame (mirrored with `mirrored`) where they sit.
-pub fn draw_swarm<'t, C: Channel>(
-    out: &mut ViewMut<C>,
-    tiles: impl IntoIterator<Item = &'t Tile>,
-    straight_alpha: bool,
-    clear: bool,
-    live: Option<&View<C>>,
-    mirrored: bool,
-) {
-    let live = live.map(|frame| LiveFrame { frame, mirrored });
-    const BANDS_PER_THREAD: usize = 4;
-    let m = SwarmMetrics::new(out.height);
-    let shadow = shadow_kernel(m.scale);
-    let shadow = &*shadow;
-    let canvas = PixelRect::new(0, 0, out.width, out.height);
-    let windows: Vec<(&Tile, TitleBar, WindowPlan)> = tiles
-        .into_iter()
-        .map(|t| {
-            (
-                t,
-                TitleBar::new(t, &m),
-                WindowPlan::new(t, &m, shadow, canvas),
-            )
-        })
-        .collect();
-    let threads = vfx_plugin::vfx_host::worker_threads();
-    let count = (threads * BANDS_PER_THREAD).min((out.height / 32).max(1) as usize);
-    let bands = std::sync::Mutex::new(out.bands(count));
-    let next = || bands.lock().ok().and_then(|mut bands| bands.pop());
-    vfx_plugin::vfx_host::on_workers(threads, || {
-        while let Some(mut band) = next() {
-            if clear {
-                let all = PixelRect::new(0, 0, band.width, band.height);
-                fill_rect(&mut band, all, Argb::default());
-            }
-            for (tile, bar, plan) in &windows {
-                draw_prepared_window(&mut band, tile, bar, plan, &m, shadow, straight_alpha, live);
-            }
-        }
-    });
 }

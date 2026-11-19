@@ -31,7 +31,7 @@ use crate::swarm_pass::{DrawError, Occlusion, SwarmPass, SwarmPipelines};
 pub struct GpuContext {
     pub(crate) device: wgpu::Device,
     pub info: wgpu::AdapterInfo,
-    swarm: Arc<SwarmPipelines>,
+    pub(crate) swarm: Arc<SwarmPipelines>,
     /// A render that sees the device's error count change fails, but the device stays in
     /// use. Once the device is lost, nothing draws on it.
     faults: DeviceFaults,
@@ -160,7 +160,8 @@ const LIVE_READBACK_TIMEOUT: Duration = Duration::from_secs(1);
 /// it can be slow without hanging.
 const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Whether to draw on the GPU where there is one: yes, unless `SEGCAM_GPU=0`.
+/// Whether Swarm may draw on the GPU: yes, unless `SEGCAM_GPU=0`. Swarm needs a GPU; the
+/// other outputs draw on the CPU either way.
 pub fn enabled_by_env() -> bool {
     std::env::var("SEGCAM_GPU").map_or(true, |v| v != "0")
 }
@@ -196,12 +197,10 @@ pub(crate) type SlotContext = DeviceBuild<GpuContext>;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type ContextUser = BuildUser<GpuContext, IncrementalRenderer>;
 
-/// Builds segcam's contexts on the devices `slot` opens. It refuses a software
-/// adapter's device unless `WGPU_ADAPTER_NAME` names an adapter.
+/// Builds segcam's contexts on the devices `slot` opens, software adapters included.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn slot_context(slot: &'static DeviceSlot) -> SlotContext {
-    let declines_software = vfx_core::device::adapter_name_from_env().is_none();
-    DeviceBuild::new(slot, GpuContext::build).declining_software(declines_software)
+    DeviceBuild::new(slot, GpuContext::build)
 }
 
 /// segcam's [`GpuContext`] on the device a browser host shared. It's built in place,
@@ -305,17 +304,16 @@ pub(crate) fn test_slot() -> &'static DeviceSlot {
     Box::leak(Box::new(DeviceSlot::new(vfx_core::device::open)))
 }
 
-/// Makes a [`SlotContext`] on the devices of [`test_slot`], including software ones.
+/// Makes a [`SlotContext`] on the devices of [`test_slot`].
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn test_slot_context() -> &'static SlotContext {
     test_slot_context_on(test_slot())
 }
 
-/// Makes a [`SlotContext`] on `slot`'s devices, including software ones, because CI's
-/// runners have no other adapter.
+/// Makes a [`SlotContext`] on `slot`'s devices.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn test_slot_context_on(slot: &'static DeviceSlot) -> &'static SlotContext {
-    Box::leak(Box::new(DeviceBuild::new(slot, GpuContext::build)))
+    Box::leak(Box::new(slot_context(slot)))
 }
 
 /// Waits until `slot_context` has a context, and returns it.
@@ -346,6 +344,8 @@ pub struct Drawer {
     max_buffer_bytes: u64,
     /// The device's error count when this render began.
     errors_at_render_start: u64,
+    /// Whether this render found the device lost or reporting an error.
+    faulted: bool,
     /// Renders drawn on the GPU.
     pub drawn: u64,
     /// Whether the device is a software adapter. It always waits [`READBACK_TIMEOUT`].
@@ -362,6 +362,7 @@ impl Drawer {
             #[cfg(not(target_arch = "wasm32"))]
             max_buffer_bytes: dev.device.limits().max_buffer_size,
             errors_at_render_start: dev.error_count(),
+            faulted: false,
             drawn: 0,
             software: dev.info.device_type == wgpu::DeviceType::Cpu,
             dev,
@@ -408,6 +409,7 @@ impl Drawer {
             READBACK_TIMEOUT
         };
         self.pass.set_readback_timeout(timeout);
+        self.faulted = false;
         // A browser reports errors in a later task, after this render has finished, so there the
         // count carries over and the next render fails.
         #[cfg(not(target_arch = "wasm32"))]
@@ -447,15 +449,23 @@ impl Drawer {
         self.pass.time_out_next_readback();
     }
 
+    /// Whether a check since [`Self::begin_render`] found the device lost or reporting an
+    /// error. A browser reports an error in a later render than the one that caused it.
+    pub(crate) fn faulted(&self) -> bool {
+        self.faulted
+    }
+
     /// Fails with the device's loss, or with the last error it reported since
     /// [`Self::begin_render`].
-    fn check_device_faults(&mut self) -> Result<(), RenderError> {
+    pub(crate) fn check_device_faults(&mut self) -> Result<(), RenderError> {
         if self.dev.lost().is_some() {
+            self.faulted = true;
             return Err(RenderError::DeviceLost);
         }
         let count = self.dev.error_count();
         if count != self.errors_at_render_start {
             self.errors_at_render_start = count;
+            self.faulted = true;
             // A device reports that it's lost only when it's polled.
             let _ = self.lost();
             return Err(self.dev.failure());
@@ -479,18 +489,33 @@ impl Drawer {
         }
     }
 
-    /// Puts a frame's tiles in the atlases: their pixels as the CPU cut them and
-    /// their title bars for a `canvas` (width, height). `None` if an atlas is full
-    /// or still growing.
-    pub fn upload_tiles(
+    /// Cuts a frame's tiles into the atlases from `frame`, or from `faces` for a tile
+    /// [`Tile::from_faces`], with their title bars for a canvas `canvas_height` high. `None`
+    /// if an atlas is full or still growing. [`Self::check_device_faults`] reports a fault.
+    pub fn cut_tiles<C: Channel>(
         &mut self,
         tiles: &[Tile],
-        canvas: (i32, i32),
-    ) -> Result<Option<AtlasAllocation>, RenderError> {
-        // Made before the check, so a fault gives the room back.
-        let allocation = self.pass.upload_tiles(tiles, canvas.1);
-        self.check_device_faults()?;
-        Ok(allocation)
+        frame: Option<&View<C>>,
+        faces: Option<&View<C>>,
+        mirrored: bool,
+        canvas_height: i32,
+    ) -> Option<AtlasAllocation> {
+        self.pass
+            .cut_tiles(tiles, frame, faces, mirrored, canvas_height)
+    }
+
+    /// Takes the process's software draw lock for one render, when this device is on a
+    /// software adapter. Fails with [`RenderError::Timeout`] if other draws held it for
+    /// [`READBACK_TIMEOUT`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn software_render(&self) -> Result<Option<SoftwareRender>, RenderError> {
+        let lock = vfx_core::device::software_draw_lock(&self.dev.device, READBACK_TIMEOUT)
+            .map_err(|_| RenderError::Timeout)?;
+        Ok(lock.map(|lock| SoftwareRender {
+            device: self.dev.device.clone(),
+            finished: false,
+            _lock: lock,
+        }))
     }
 
     /// Draws the swarm of `windows` (visible tiles, oldest first) into `out`. `frame` is frame
@@ -555,6 +580,58 @@ impl Drawer {
         self.check_device_faults()?;
         self.drawn += 1;
         Ok(())
+    }
+}
+
+/// Takes the software draw lock for an upload into a host's frame on `device`, when
+/// that is on a software adapter. The upload makes WARP resources but submits nothing,
+/// so the guard is dropped without a wait for the device. Fails with
+/// [`RenderError::Timeout`] as a render does.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn software_upload_lock(
+    device: &wgpu::Device,
+) -> Result<Option<vfx_core::device::SoftwareDrawGuard>, RenderError> {
+    vfx_core::device::software_draw_lock(device, READBACK_TIMEOUT).map_err(|_| RenderError::Timeout)
+}
+
+/// The software draw lock held for one render ([`Drawer::software_render`]). Dropped
+/// without [`Self::finish`], it waits for the device as `finish` does.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SoftwareRender {
+    device: wgpu::Device,
+    finished: bool,
+    _lock: vfx_core::device::SoftwareDrawGuard,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SoftwareRender {
+    /// Waits up to [`READBACK_TIMEOUT`] for the device to finish the render's work, then lets
+    /// go of the lock, whether the work finished or not. Fails if it didn't.
+    pub(crate) fn finish(mut self) -> Result<(), RenderError> {
+        self.finished = true;
+        self.wait()
+    }
+
+    fn wait(&self) -> Result<(), RenderError> {
+        let wait = wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(READBACK_TIMEOUT),
+        };
+        match vfx_core::poll_device(&self.device, wait) {
+            Ok(_) => Ok(()),
+            Err(PollFailure::DeviceLost) => Err(RenderError::DeviceLost),
+            Err(PollFailure::Other(wgpu::PollError::Timeout)) => Err(RenderError::Timeout),
+            Err(error) => Err(RenderError::Internal(Box::new(error))),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SoftwareRender {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.wait();
+        }
     }
 }
 

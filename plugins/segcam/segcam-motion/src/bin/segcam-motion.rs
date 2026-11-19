@@ -40,8 +40,7 @@ const USAGE: &str = "usage: segcam-motion WIDTH HEIGHT [options] < argb-frames >
   --live-windows                       (swarm windows show the current frame)
   --mirror  --no-boxes  --no-labels
   --float                              (render in float, still raw 8-bit I/O)
-  --straight-alpha                     (input and output use straight alpha)
-  --cpu                                (draw Swarm on the CPU, the reference; or SEGCAM_GPU=0)";
+  --straight-alpha                     (input and output use straight alpha)";
 
 /// The last few frames, oldest first: ffmpeg's argb is `Argb<u8>` byte for byte.
 struct Ring<C> {
@@ -138,19 +137,18 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let float = args.iter().any(|a| a == "--float");
     let kept = args.iter().any(|a| a == "--keep");
-    let cpu = args.iter().any(|a| a == "--cpu");
-    args.retain(|a| a != "--float" && a != "--keep" && a != "--cpu");
+    args.retain(|a| a != "--float" && a != "--keep");
     let Some((width, height, settings)) = parse(&args) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
 
     // The GPU's state is kept between frames, which renders the same frames as a cold render.
-    // Waiting for the device here puts every frame on it. A first open that fails leaves this run
-    // on the CPU, without waiting for its retries.
-    let opened = (!cpu && segcam_motion::gpu::enabled_by_env()).then(segcam_motion::gpu::status);
+    // Waiting for the device here puts every frame on it. Without a device Swarm fails, and
+    // the other outputs draw on the CPU.
+    let opened = segcam_motion::gpu::enabled_by_env().then(segcam_motion::gpu::status);
     if let Some(Err(why)) = &opened {
-        eprintln!("segcam-motion: drawing on the CPU: {why}");
+        eprintln!("segcam-motion: no GPU: {why}");
     }
     let gpu = matches!(opened, Some(Ok(()))).then(|| {
         let mut state = IncrementalRenderer::default();
@@ -209,10 +207,7 @@ fn run<C: Depth>(
         let mut view = ViewMut::from_pixels(&mut out, width, height);
         let rendered = match &mut kept {
             Some(state) => state.render_frame(&settings, &mut ring, count, frame, &mut view),
-            None => {
-                segcam_motion::render(&settings, &mut ring, count, frame, &mut view);
-                Ok(())
-            }
+            None => segcam_motion::render(&settings, &mut ring, count, frame, &mut view),
         };
         if let Err(e) = rendered {
             eprintln!("segcam-motion: frame {frame}: {e}");

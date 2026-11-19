@@ -51,7 +51,7 @@ fn render_clip() -> Vec<Rendered> {
         .filter(|gpu| gpu.device.adapter_info().device_type != wgpu::DeviceType::Cpu)
         .expect("a hardware GPU adapter");
     segcam_motion::gpu::status().expect("segcam opens a device of its own");
-    let mut params = motion_only::motion_only(SegcamMotion::with_gpu(false).params());
+    let mut params = motion_only::motion_only(SegcamMotion::default().params());
     params
         .set("output", ParamValue::Int(3))
         .expect("segcam's output parameter");

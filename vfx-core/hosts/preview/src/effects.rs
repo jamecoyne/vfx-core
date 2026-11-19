@@ -1087,6 +1087,8 @@ mod tests {
     #[test]
     fn every_effect_renders() {
         let (_turn, gpu) = crate::test_gpu();
+        // segcam's default, Swarm, draws nothing in a live render while its device opens.
+        segcam_motion::gpu::status().expect("a device for segcam");
         let mut effects = Effects::new(&gpu);
         effects.keep_output_in_ram(true);
         for (i, entry) in catalog::entries().iter().enumerate() {
@@ -1147,7 +1149,7 @@ mod tests {
         let (_turn, lost) = crate::test_gpu();
         let mut effects = Effects::new(&lost);
         effects.keep_output_in_ram(true);
-        let (controls, values) = shown("segcam");
+        let (controls, values) = segcam_overlay();
         effects.start_stream(&lost, "still".into(), (64, 64), None);
         effects.write_source(&lost, &vec![0.25; 64 * 64 * 4]);
         let picture = render_to_float(&mut effects, &lost, &controls, &values, 0.0);
@@ -1217,7 +1219,7 @@ mod tests {
         let (_turn, gpu) = crate::test_gpu();
         let mut effects = Effects::new(&gpu);
         effects.keep_output_in_ram(true);
-        let (controls, values) = shown("segcam");
+        let (controls, values) = segcam_overlay();
         let size = (64, 64);
         effects.start_stream(&gpu, "still".into(), size, None);
         let render = |effects: &mut Effects, time| {

@@ -1,6 +1,5 @@
-//! Compares the swarm's GPU path with the CPU path and with stored references, within the
-//! [`Bound`] of each depth. Setting `WGPU_ADAPTER_NAME="Microsoft Basic Render Driver"`
-//! runs it on WARP, as CI does.
+//! Compares the swarm with stored references, within the [`Bound`] of each depth. Setting
+//! `WGPU_ADAPTER_NAME="Microsoft Basic Render Driver"` runs it on WARP, as CI does.
 
 use segcam_motion::pixel::Depth;
 use segcam_motion::{
@@ -26,31 +25,14 @@ impl Bound {
         over_one_in_10_000: 0,
     };
 
-    /// SPEC F8's bound for 8-bit canvases: the two paths round to 8 bits at
-    /// different points, so where windows and their shadows stack they drift
-    /// apart.
-    const AT_8_BITS: Self = Self {
-        levels: 6.0,
+    /// How far any supported adapter's 8 bit draw may be from the stored reference, which
+    /// was drawn on WARP. Adapters round to 8 bits at different points, so where windows
+    /// and their shadows stack they drift apart.
+    const REFERENCE_AT_8_BITS: Self = Self {
+        levels: 8.0,
         over_half_in_10_000: 300,
         over_one_in_10_000: 30,
     };
-
-    /// How far any supported adapter's 8 bit draw may be from the stored reference, which
-    /// was drawn on the reference adapter. Each adapter's draw drifts from the CPU's in a
-    /// different way, so a channel may be further off than [`Self::AT_8_BITS`] allows. The
-    /// pixel counts are the same.
-    const REFERENCE_AT_8_BITS: Self = Self {
-        levels: 8.0,
-        ..Self::AT_8_BITS
-    };
-
-    /// The bound for a GPU draw at depth `C` against the CPU's.
-    fn of<C>() -> Self {
-        match size_of::<C>() {
-            1 => Self::AT_8_BITS,
-            _ => Self::ONE_LEVEL,
-        }
-    }
 
     /// The bound for an adapter's draw at depth `C` against the stored reference.
     fn of_reference<C>() -> Self {
@@ -263,74 +245,6 @@ fn assert_within_bound<C: Channel>(
     }
 }
 
-/// Renders the clip on both paths, frame by frame, and checks each output frame.
-fn compare<C: Depth>(name: &str, s: &RenderSettings, w: i32, h: i32) {
-    let frames = clip::<C>(w, h, 24);
-    let mut cpu = IncrementalRenderer::default();
-    let mut gpu = IncrementalRenderer::default();
-    wait_for_device();
-    gpu.use_gpu(true);
-    let mut a = vec![Argb::<C>::default(); (w * h) as usize];
-    let mut b = a.clone();
-    let mut on_gpu = Vec::with_capacity(frames.len());
-    for n in 0..frames.len() {
-        render(&mut cpu, s, &frames, n, (w, h), &mut a);
-        let drawn = |gpu: &IncrementalRenderer| gpu.drawer().map_or(0, |d| d.drawn);
-        let before = drawn(&gpu);
-        render(&mut gpu, s, &frames, n, (w, h), &mut b);
-        on_gpu.push(drawn(&gpu) > before);
-        let what = format!("{name} {w}x{h} frame {n}");
-        assert_within_bound(&what, &Bound::of::<C>(), &a, &b, w);
-    }
-    let windows = a.iter().filter(|p| p.alpha.to_unit() > 0.0).count();
-    assert!(windows > 0, "{name}: no windows drawn");
-    if let Err(e) = segcam_motion::gpu::status() {
-        panic!("{name}: {e}");
-    }
-    // Frames with no windows draw on the CPU: only those before the first windows.
-    let first_on_gpu = on_gpu.iter().position(|&g| g);
-    let first_on_gpu = first_on_gpu.unwrap_or_else(|| panic!("{name}: no render drawn on the GPU"));
-    assert!(
-        on_gpu[first_on_gpu..].iter().all(|&g| g),
-        "{name}: a render after frame {first_on_gpu} left the GPU: {on_gpu:?}"
-    );
-}
-
-fn each_case<C: Depth>() {
-    for (w, h) in [(320, 180), (640, 360)] {
-        for (name, s) in cases() {
-            compare::<C>(name, &s, w, h);
-        }
-    }
-}
-
-#[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "needs a GPU adapter segcam draws on: hardware, or the software one WGPU_ADAPTER_NAME names"
-)]
-fn gpu_matches_cpu_u8() {
-    each_case::<u8>();
-}
-
-#[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "needs a GPU adapter segcam draws on: hardware, or the software one WGPU_ADAPTER_NAME names"
-)]
-fn gpu_matches_cpu_u16() {
-    each_case::<u16>();
-}
-
-#[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "needs a GPU adapter segcam draws on: hardware, or the software one WGPU_ADAPTER_NAME names"
-)]
-fn gpu_matches_cpu_f32() {
-    each_case::<f32>();
-}
-
 /// Compares the clip's last frame in each case, drawn on WARP and stored in
 /// `tests/references`, with a draw on the adapter segcam picks.
 mod references {
@@ -443,40 +357,34 @@ mod references {
             .join(file)
     }
 
-    /// Renders the clip at `size`, on the GPU when `on_gpu`, and returns its last frame and
-    /// the adapter that drew it.
+    /// Renders the clip at `size` and returns its last frame and the adapter that drew it.
     fn last_frame<C: Depth>(
         s: &RenderSettings,
         size: (i32, i32),
-        on_gpu: bool,
     ) -> (Vec<Argb<C>>, Option<wgpu::AdapterInfo>) {
         let frames = clip::<C>(size.0, size.1, 24);
         let mut renderer = IncrementalRenderer::default();
-        renderer.use_gpu(on_gpu);
+        renderer.use_gpu(true);
         let mut out = vec![Argb::<C>::default(); (size.0 * size.1) as usize];
         for n in 0..frames.len() {
             render(&mut renderer, s, &frames, n, size, &mut out);
         }
-        if on_gpu {
-            assert!(renderer.last_draw_on_gpu(), "the last frame left the GPU");
-        }
+        assert!(renderer.last_draw_on_gpu(), "the last frame left the GPU");
         (out, renderer.drawer().map(|d| d.adapter().clone()))
     }
 
-    /// Compares each of `cases` at each of `sizes` and depth `C` with its stored file, within
-    /// [`Bound::of_reference`], and prints the margins. With `store`, it instead checks each
-    /// against the CPU and rewrites its file. Only WARP may do that.
+    /// Compares each of `cases` at each of `sizes` and depth `C` with its stored file,
+    /// within [`Bound::of_reference`], and prints the margins. With `store`, it instead
+    /// rewrites each file. Only WARP may do that.
     fn check<C: Stored>(store: bool, cases: &[(&str, RenderSettings)], sizes: &[(i32, i32)]) {
         for &size in sizes {
             for (name, s) in cases {
                 let path = reference_path::<C>(name, size);
-                let (drawn, adapter) = last_frame::<C>(s, size, true);
+                let (drawn, adapter) = last_frame::<C>(s, size);
                 let adapter = adapter.expect("a drawer");
                 let what = format!("{} on {}", path.display(), adapter.name);
                 if store {
                     assert_eq!(adapter.device_type, wgpu::DeviceType::Cpu, "{what}");
-                    let (expected, _) = last_frame::<C>(s, size, false);
-                    assert_within_bound(&what, &Bound::of::<C>(), &expected, &drawn, size.0);
                     let file = C::encode(&drawn, size.0 as u32, size.1 as u32);
                     std::fs::create_dir_all(path.parent().expect("a folder")).expect("the folder");
                     std::fs::write(&path, file).unwrap_or_else(|e| panic!("{what}: {e}"));

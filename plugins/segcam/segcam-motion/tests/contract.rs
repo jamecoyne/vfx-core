@@ -40,11 +40,10 @@ fn crossing() -> Clip {
     }
 }
 
+/// An effect drawing on the process's device, once it has opened: a live render shows the
+/// input until then.
 fn make() -> Processor {
-    Processor::Cpu(Box::new(SegcamMotion::with_gpu(false)))
-}
-
-fn make_gpu() -> Processor {
+    segcam_motion::gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
     Processor::Cpu(Box::new(SegcamMotion::with_gpu(true)))
 }
 
@@ -96,27 +95,5 @@ fn swarm_holds_contract() {
             ..crossing()
         };
         check(make, &clip, &[swarm(false), swarm(true)]).unwrap();
-    }
-}
-
-/// The GPU swarm holds the same contract.
-#[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "needs a GPU adapter segcam draws on: hardware, or the software one WGPU_ADAPTER_NAME names"
-)]
-fn gpu_swarm_holds_contract() {
-    segcam_motion::gpu::status().expect("a GPU adapter");
-    let swarm = |mirror| {
-        with(&[
-            ("output", ParamValue::Int(3)),
-            ("background", ParamValue::Int(4)),
-            ("trail", ParamValue::Int(8)),
-            ("mirror", ParamValue::Bool(mirror)),
-        ])
-    };
-    check(make_gpu, &crossing(), &[swarm(false), swarm(true)]).unwrap();
-    if let Err(e) = segcam_motion::gpu::status() {
-        panic!("{e}");
     }
 }
