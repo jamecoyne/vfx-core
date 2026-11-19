@@ -22,7 +22,7 @@ use crate::output_pass::{Backdrop, MARK_ATTRIBUTES, MarkInstance, Marks};
 use crate::pixel::{Argb, Channel, View, ViewMut};
 use crate::render::{RenderSettings, SwarmBackground};
 use crate::swarm::{ShadowKernel, SwarmMetrics, Tile, TileFrame, TitleBar, window_rect};
-use crate::tile_cut::{self, CutInstance, CutPass, FrameDepth, TileCut};
+use crate::tile_cut::{self, CutInstance, CutPass, TileCut};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
@@ -1039,8 +1039,8 @@ impl<C> DrawFrame<'_, C> {
     }
 }
 
-/// Where a tile cut reads its frame: rows in RAM, uploaded crop by crop, or an RGBA8 texture
-/// holding the frame's ARGB bytes.
+/// Where a tile cut reads its frame: rows in RAM, uploaded crop by crop at 8 bits, or an
+/// RGBA8 texture holding the frame's ARGB bytes.
 enum CutSource<'a, C> {
     Rows(&'a View<'a, C>),
     Texture(&'a wgpu::TextureView),
@@ -1053,6 +1053,16 @@ impl<C> Clone for CutSource<'_, C> {
 }
 
 impl<C> Copy for CutSource<'_, C> {}
+
+/// The crops a tile cut reads from a frame in RAM: RGBA8 texels holding the frame's ARGB
+/// bytes, at the crops' places in a texture of the frame's size.
+struct CutFrame {
+    size: (u32, u32),
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// Scratch for one crop's 8 bit rows, reused from crop to crop.
+    texels: Vec<u8>,
+}
 
 /// The frame as a texture, for the source backdrop and live windows.
 struct FrameTexture {
@@ -1124,6 +1134,7 @@ pub struct SwarmPass {
     atlases: Arc<Mutex<Atlases>>,
     /// The shadow's corner table, with the scale it was made for.
     corner: Option<(f64, wgpu::TextureView)>,
+    cut_frame: Option<CutFrame>,
     frame: Option<FrameTexture>,
     /// The motion mask of the last Motion matte, and where the canvas samples it.
     mask: Option<MaskTexture>,
@@ -1208,6 +1219,7 @@ impl SwarmPass {
             no_samples: placeholder(F::Rg32Float),
             composite: None,
             corner: None,
+            cut_frame: None,
             frame: None,
             mask: None,
             mask_samples: None,
@@ -1366,8 +1378,8 @@ impl SwarmPass {
                 if cuts.is_empty() {
                     continue;
                 }
-                // Both sources share the frame texture, so the first cut is submitted before
-                // the second one's crops overwrite it.
+                // The first cut is submitted before the second source's crops overwrite the
+                // cut's texture, which sources in RAM share. Texture sources don't need it.
                 if cut_from == TileFrame::Faces {
                     queue.submit(Some(
                         std::mem::replace(
@@ -1377,31 +1389,29 @@ impl SwarmPass {
                         .finish(),
                     ));
                 }
-                let (frame_view, depth) = match source {
+                let frame = match source {
                     CutSource::Rows(view) => {
-                        let size = (view.width as u32, view.height as u32);
-                        let texture = self.frame_texture::<C>(size);
+                        let rows = self.cut_frame((view.width as u32, view.height as u32));
                         for (_, cut) in &cuts {
                             let [x, y, w, h] = cut.crop;
                             let crop = crate::render::PixelRect::new(x, y, w, h);
-                            tile_cut::write_crop(queue, &texture.texture, view, crop);
+                            tile_cut::write_crop(
+                                queue,
+                                &rows.texture,
+                                view,
+                                crop,
+                                &mut rows.texels,
+                            );
                         }
-                        let texture = self.frame.as_ref().expect("made above");
-                        (&texture.view, FrameDepth::of::<C>())
+                        &self.cut_frame.as_ref().expect("made above").view
                     }
-                    CutSource::Texture(view) => (view, FrameDepth::Eight),
-                };
-                let placeholder = match depth {
-                    FrameDepth::Sixteen => &self.no_frame,
-                    FrameDepth::Eight | FrameDepth::Float => &self.no_frame_16,
+                    CutSource::Texture(view) => view,
                 };
                 CutPass {
                     cut: &shared.cut,
                     layer_size: &self.cut_layer_size,
                     atlas: &atlases.tiles.texture,
-                    frame: frame_view,
-                    placeholder,
-                    depth,
+                    frame,
                 }
                 .record(device, queue, &mut encoder, cuts);
             }
@@ -1971,6 +1981,23 @@ impl SwarmPass {
             layout: &self.shared.draw_layout,
             entries: &entries,
         })
+    }
+
+    /// The tile cut's texture for a frame of `size` in RAM, made again when the size
+    /// changes.
+    fn cut_frame(&mut self, size: (u32, u32)) -> &mut CutFrame {
+        if !matches!(&self.cut_frame, Some(f) if f.size == size) {
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let texture = self.canvas_texture("segcam tile cut frame", size, format, usage);
+            self.cut_frame = Some(CutFrame {
+                size,
+                view: texture.create_view(&Default::default()),
+                texture,
+                texels: Vec::new(),
+            });
+        }
+        self.cut_frame.as_mut().expect("made above")
     }
 
     /// The frame texture for a frame of `size` at depth `C`, made again when either changes.
@@ -2872,6 +2899,70 @@ mod tests {
                 apart <= tolerance,
                 "{bits} bit {name} into {format:?}, composite {composite:?}: {apart} units apart"
             );
+        }
+    }
+
+    /// Pixels of the Source backdrop that no window or shadow covers match the float frame,
+    /// with a tile cut from that frame before the draw. The frame has steps finer than
+    /// 8 bits and values above 1.0.
+    #[test]
+    fn source_backdrop_matches_float_frame() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        let (w, h) = (320, 180);
+        let pixels = Vec::from_fn((w * h) as usize, |i| Argb::<f32> {
+            alpha: 1.0,
+            red: 0.25 + i as f32 / 262_144.0,
+            green: 1.0 + (i as i32 % w) as f32 / 64.0,
+            blue: 4.0,
+        });
+        let frame = View::from_pixels(&pixels, w, h);
+        let blob = crate::motion::Blob {
+            bounds: crate::motion::NormRect {
+                x: 0.05,
+                y: 0.2,
+                w: 0.2,
+                h: 0.3,
+            },
+            ..Default::default()
+        };
+        let tile = Tile::new(&blob, Some((w, h)), String::new(), w, h, false);
+        let mut pass = SwarmPass::new(context.swarm.clone());
+        let placed = pass
+            .cut_tiles(std::slice::from_ref(&tile), Some(&frame), None, false, h)
+            .expect("the atlas has room");
+        let s = RenderSettings {
+            mode: OutputMode::Swarm,
+            swarm_background: crate::render::SwarmBackground::Source,
+            ..RenderSettings::default()
+        };
+        let mut drawn = vec![Argb::<f32>::default(); (w * h) as usize];
+        pass.draw(
+            &mut ViewMut::from_pixels(&mut drawn, w, h),
+            Layers::Windows([(&tile, placed.slots[0])], Occlusion::Depth),
+            Some(&frame),
+            &s,
+            &shadow_kernel(SwarmMetrics::new(h).scale),
+        )
+        .expect("the draw comes back");
+
+        let exact = own_composite(context.swarm.device(), 2) == Composite::Float;
+        let window_changed = (drawn.iter().zip(&pixels)).any(|(d, p)| d.blue != p.blue);
+        assert!(window_changed, "no window was drawn");
+        for y in 0..h {
+            for x in w / 2..w {
+                let at = (y * w + x) as usize;
+                let (d, p) = (drawn[at], pixels[at]);
+                let channels = [(d.red, p.red), (d.green, p.green), (d.blue, p.blue)];
+                for (drawn, sent) in channels {
+                    let kept = match exact {
+                        true => drawn.to_bits() == sent.to_bits(),
+                        // A half float composite keeps 11 bits of a value.
+                        false => (drawn - sent).abs() <= sent / 2048.0,
+                    };
+                    assert!(kept, "({x}, {y}): {sent} came out as {drawn}");
+                }
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 //! Cuts the swarm's tiles out of a frame on the GPU, into the tile atlas
 //! (`tile_cut.wgsl`). A tile's texels are the frame pixels its crop shows, nearest, at
-//! 8 bits, in the frame's ARGB order.
+//! 8 bits, in the frame's ARGB order. A frame in RAM is converted to 8 bits before its
+//! crops are uploaded ([`write_crop`]).
 
 use bytemuck::{Pod, Zeroable};
 use vfx_core::wgpu;
@@ -34,30 +35,10 @@ impl CutInstance {
     }
 }
 
-/// The channel type of the frame a cut reads. It picks the cut's pipeline and the texture
-/// binding the frame goes in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FrameDepth {
-    Eight,
-    Sixteen,
-    Float,
-}
-
-impl FrameDepth {
-    pub(crate) fn of<C: Channel>() -> Self {
-        match size_of::<C>() {
-            1 => Self::Eight,
-            2 => Self::Sixteen,
-            _ => Self::Float,
-        }
-    }
-}
-
-/// The cut's pipelines, one per frame depth, and their bind group layout.
+/// The cut's pipeline and its bind group layout.
 pub(crate) struct TileCut {
     layout: wgpu::BindGroupLayout,
-    /// In [`FrameDepth`] order.
-    pipelines: [wgpu::RenderPipeline; 3],
+    pipeline: wgpu::RenderPipeline,
 }
 
 impl TileCut {
@@ -66,16 +47,6 @@ impl TileCut {
             label: Some("segcam tile cut"),
             source: wgpu::ShaderSource::Wgsl(include_str!("tile_cut.wgsl").into()),
         });
-        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("segcam tile cut"),
             entries: &[
@@ -89,8 +60,16 @@ impl TileCut {
                     },
                     count: None,
                 },
-                texture(1, wgpu::TextureSampleType::Float { filterable: false }),
-                texture(2, wgpu::TextureSampleType::Uint),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -101,56 +80,75 @@ impl TileCut {
         const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
             0 => Uint32x4, 1 => Sint32x4, 2 => Sint32x4, 3 => Sint32x4
         ];
-        let pipeline = |entry: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_tile"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<CutInstance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &ATTRIBUTES,
-                    })],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        Self {
-            pipelines: ["fs_cut_8", "fs_cut_16", "fs_cut_float"].map(pipeline),
-            layout,
-        }
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("segcam tile cut"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_tile"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<CutInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &ATTRIBUTES,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_cut"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { layout, pipeline }
     }
 }
 
-/// Writes `crop` of `frame` into `texture` at the same place. `texture` is the frame's
-/// size, in the swarm's frame texture format for `C`.
+/// The same byte as `u8::from_unit(v)` for every `f32`, NaN included.
+fn unit_byte(v: f32) -> u8 {
+    // NaN fails the comparison and becomes 0, as `from_unit`'s cast makes it.
+    let v = if v > 0.0 { v } else { 0.0 };
+    let v = if v < 1.0 { v } else { 1.0 };
+    // SAFETY: the two selects leave v in 0.0..=1.0 for every input, NaN and the
+    // infinities included, so the sum is finite and in 0.5..=255.5, which an i32 holds.
+    unsafe { (v * 255.0 + 0.5).to_int_unchecked::<i32>() as u8 }
+}
+
+/// Each pixel's channels at 8 bits, as `u8::from_unit(c.to_unit())` makes them, in ARGB
+/// order. `out` holds four bytes a pixel.
+fn argb_bytes<C: Channel>(pixels: &[Argb<C>], out: &mut [u8]) {
+    if size_of::<C>() == 1 {
+        out.copy_from_slice(bytemuck::cast_slice(pixels));
+        return;
+    }
+    for (out, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+        *out = [p.alpha, p.red, p.green, p.blue].map(|c| unit_byte(c.to_unit()));
+    }
+}
+
+/// Writes `crop` of `frame` into `texture` at the same place, at 8 bits
+/// ([`argb_bytes`]). `texture` is RGBA8 of the frame's size. `texels` is scratch for the
+/// crop's 8 bit rows: its contents are replaced and its capacity is reused.
 pub(crate) fn write_crop<C: Channel>(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     frame: &View<C>,
     crop: PixelRect,
+    texels: &mut Vec<u8>,
 ) {
-    let row = crop.w as usize * size_of::<Argb<C>>();
-    let mut texels = Vec::with_capacity(row * crop.h as usize);
-    for y in crop.y..crop.y + crop.h {
+    let row = crop.w as usize * 4;
+    texels.resize(row * crop.h as usize, 0);
+    for (i, y) in (crop.y..crop.y + crop.h).enumerate() {
         let pixels = &frame.row(y)[crop.x as usize..(crop.x + crop.w) as usize];
-        texels.extend_from_slice(bytemuck::cast_slice(pixels));
+        argb_bytes(pixels, &mut texels[i * row..(i + 1) * row]);
     }
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -163,7 +161,7 @@ pub(crate) fn write_crop<C: Channel>(
             },
             aspect: wgpu::TextureAspect::All,
         },
-        &texels,
+        texels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(row as u32),
@@ -183,10 +181,8 @@ pub(crate) struct CutPass<'a> {
     /// The atlas's layer size, as a uniform.
     pub layer_size: &'a wgpu::Buffer,
     pub atlas: &'a wgpu::Texture,
-    /// The frame, and the placeholder bound for the other kind.
+    /// The frame: RGBA8 texels holding its ARGB bytes.
     pub frame: &'a wgpu::TextureView,
-    pub placeholder: &'a wgpu::TextureView,
-    pub depth: FrameDepth,
 }
 
 impl CutPass<'_> {
@@ -198,10 +194,6 @@ impl CutPass<'_> {
         encoder: &mut wgpu::CommandEncoder,
         mut instances: Vec<(u32, CutInstance)>,
     ) {
-        let (float_frame, frame_16) = match self.depth {
-            FrameDepth::Sixteen => (self.placeholder, self.frame),
-            FrameDepth::Eight | FrameDepth::Float => (self.frame, self.placeholder),
-        };
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("segcam tile cut"),
             layout: &self.cut.layout,
@@ -212,11 +204,7 @@ impl CutPass<'_> {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(float_frame),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(frame_16),
+                    resource: wgpu::BindingResource::TextureView(self.frame),
                 },
             ],
         });
@@ -251,7 +239,7 @@ impl CutPass<'_> {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.cut.pipelines[self.depth as usize]);
+            pass.set_pipeline(&self.cut.pipeline);
             pass.set_bind_group(0, &bind, &[]);
             // Each layer's run from its offset in the buffer: WebGL2 can't start at an instance.
             let stride = size_of::<CutInstance>() as u64;
@@ -267,6 +255,7 @@ mod tests {
     use super::*;
     use crate::gpu;
     use crate::motion::{Blob, NormRect};
+    use crate::swarm::TileFrame;
     use crate::swarm_pass::SwarmPass;
 
     /// Boxes that cover the frame, grow past their crop, run off the canvas, or are a pixel.
@@ -421,6 +410,79 @@ mod tests {
             let pixels = sweep(&levels, (160, 90));
             assert_cut_exact(&pixels, (160, 90, 160), (160, 90), false);
         }
+    }
+
+    #[test]
+    fn unit_byte_matches_from_unit() {
+        let mut values = vec![
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            1e-40,
+            -1e-40,
+            1.0f32.next_up(),
+            f32::MAX,
+        ];
+        for k in 0..256u16 {
+            let edge = (f32::from(k) + 0.5) / 255.0;
+            values.extend([edge.next_down(), edge, edge.next_up()]);
+        }
+        values.extend((0..=u16::MAX).map(Channel::to_unit));
+        // Every exponent and sign, with mantissas a prime step apart.
+        values.extend((0..=u32::MAX).step_by(4099).map(f32::from_bits));
+        for v in values {
+            assert_eq!(
+                unit_byte(v),
+                u8::from_unit(v),
+                "{v:e}, bits {:#x}",
+                v.to_bits()
+            );
+        }
+    }
+
+    /// With a frame and a faces' frame in RAM and every crop cut from both, a tile's texels
+    /// come from its own frame.
+    #[test]
+    fn two_sources_cut_own_tiles() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        let mut pass = SwarmPass::new(context.swarm.clone());
+        let (w, h) = (97, 61);
+        let levels = Vec::from_fn(1021, |v| v as f32 / 1000.0);
+        let frame_pixels = sweep(&levels, (w, h));
+        let faces_pixels = sweep(&levels[500..], (w, h));
+        let frame = View::<f32>::from_pixels(&frame_pixels, w, h);
+        let faces = View::<f32>::from_pixels(&faces_pixels, w, h);
+        let tiles = Vec::from_iter(blobs().iter().flat_map(|blob| {
+            [TileFrame::Analysed, TileFrame::Faces].map(|cut_from| Tile {
+                cut_from,
+                ..Tile::new(blob, Some((w, h)), String::new(), w, h, false)
+            })
+        }));
+        let allocation = pass
+            .cut_tiles(&tiles, Some(&frame), Some(&faces), false, h)
+            .expect("the atlas has room");
+        let mut compared = [0; 2];
+        for (tile, slot) in tiles.iter().zip(&allocation.slots) {
+            let Some(at) = slot.tile_at() else { continue };
+            let c = tile.clipped_rect;
+            let source = match tile.cut_from {
+                TileFrame::Analysed => &frame,
+                TileFrame::Faces => &faces,
+            };
+            assert_eq!(
+                pass.read_tile_texels(at, (c.w as u32, c.h as u32)),
+                expected(tile, source, false),
+                "{tile:?}"
+            );
+            compared[tile.cut_from as usize] += 1;
+        }
+        assert!(
+            compared.iter().all(|&n| n > 0),
+            "tiles cut per source: {compared:?}"
+        );
     }
 
     /// A host's RGBA8 frame copied by [`AnalysedFrames`](crate::analysed_frame::AnalysedFrames)

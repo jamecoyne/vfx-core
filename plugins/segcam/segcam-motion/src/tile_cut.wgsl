@@ -1,7 +1,6 @@
 // Cuts tiles out of a frame into the tile atlas (swarm_pass.rs, `SwarmPass::cut_tiles`).
 // Each tile is one instanced quad over its atlas slot. A slot texel takes the frame pixel
-// `swarm.rs` picks for it, converted to 8 bits as `u8::from_unit` converts it, with the
-// channels in the frame's ARGB order.
+// `swarm.rs` picks for it. The frame is at 8 bits, with the channels in its ARGB order.
 
 // One tile of the cut: `CutInstance` in tile_cut.rs.
 struct CutInstance {
@@ -25,10 +24,8 @@ struct Varyings {
 
 // The atlas layer's size in `xy`. WebGL2 binds uniforms in steps of 16 bytes.
 @group(0) @binding(0) var<uniform> layer_size: vec4<u32>;
-// 8 bit frames as Rgba8Unorm, float frames as Rgba32Float.
+// Rgba8Unorm, holding the frame's ARGB bytes.
 @group(0) @binding(1) var frame: texture_2d<f32>;
-// 16 bit frames, white at 32768.
-@group(0) @binding(2) var frame_16: texture_2d<u32>;
 
 @vertex
 fn vs_tile(@builtin(vertex_index) vertex: u32, tile: CutInstance) -> Varyings {
@@ -57,59 +54,7 @@ fn source(v: Varyings) -> vec2<i32> {
     );
 }
 
-// `u8::from_unit` of a float channel: `(clamp(x, 0, 1) * 255 + 0.5) as u8`, with both f32
-// roundings. It runs on the bits alone, so no fused multiply add or fast NaN rule can
-// change it.
-fn byte_of_float(x: f32) -> u32 {
-    let bits = bitcast<u32>(x);
-    // Negative, or NaN of either sign.
-    if (bits >> 31u) == 1u || bits > 0x7f800000u {
-        return 0u;
-    }
-    if bits >= 0x3f800000u {
-        return 255u;
-    }
-    let exponent = bits >> 23u;
-    // Below 2^-10 the product is under 0.25.
-    if exponent < 117u {
-        return 0u;
-    }
-    // x is mantissa / 2^shift, and the product mantissa * 255 / 2^shift.
-    let mantissa = (bits & 0x7fffffu) | 0x800000u;
-    let shift = 150u - exponent;
-    let product = mantissa * 255u;
-    // Round the product to 24 significant bits, to nearest even. It has 31 or 32 bits, as
-    // the mantissa has 24.
-    let dropped = select(7u, 8u, product >= 0x80000000u);
-    let half = 1u << (dropped - 1u);
-    let low = product & ((1u << dropped) - 1u);
-    var rounded = product >> dropped;
-    if low > half || (low == half && (rounded & 1u) == 1u) {
-        rounded += 1u;
-    }
-    // The product is rounded / 2^exact_shift. Just below 0.5 its two largest values round up
-    // to 1 when 0.5 is added; anywhere else the add is exact or crosses no integer.
-    let exact_shift = shift - dropped;
-    if exact_shift == 25u && rounded >= 0xffffffu {
-        return 1u;
-    }
-    return ((rounded >> (exact_shift - 1u)) + 1u) >> 1u;
-}
-
 @fragment
-fn fs_cut_8(v: Varyings) -> @location(0) vec4<f32> {
+fn fs_cut(v: Varyings) -> @location(0) vec4<f32> {
     return textureLoad(frame, source(v), 0);
-}
-
-@fragment
-fn fs_cut_16(v: Varyings) -> @location(0) vec4<f32> {
-    let level = min(textureLoad(frame_16, source(v), 0), vec4<u32>(32768u));
-    return vec4<f32>((level * 255u + 16384u) >> vec4<u32>(15u)) / 255.0;
-}
-
-@fragment
-fn fs_cut_float(v: Varyings) -> @location(0) vec4<f32> {
-    let c = textureLoad(frame, source(v), 0);
-    let bytes = vec4<u32>(byte_of_float(c.x), byte_of_float(c.y), byte_of_float(c.z), byte_of_float(c.w));
-    return vec4<f32>(bytes) / 255.0;
 }
