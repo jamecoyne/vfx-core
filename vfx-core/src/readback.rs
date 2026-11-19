@@ -253,6 +253,12 @@ impl<T, P> ReadbackRing<T, P> {
         }
     }
 
+    /// Whether result `index` may still be returned: it was submitted, and is neither
+    /// returned nor past returning.
+    pub fn pending(&self, index: u64) -> bool {
+        self.slot_with_index(index).is_some_and(Slot::has_payload)
+    }
+
     /// Takes the payloads of submissions whose results can't be returned.
     pub fn take_expired(&mut self) -> impl Iterator<Item = P> + '_ {
         self.expired.drain(..)

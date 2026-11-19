@@ -620,12 +620,22 @@ mod live {
                     windows_on: frame,
                 });
             }
-            let paced = self.next_request.is_some_and(|at| Instant::now() < at);
-            if self.asked_about != Some(frame) && !paced && !self.requested.load(Ordering::Acquire)
-            {
+            if self.unasked(frame) && self.may_request() {
                 self.asked_about = Some(frame);
                 self.request(image, parts, cells);
             }
+        }
+
+        /// Whether no request was sent for `frame`'s picture: one out for an earlier frame, or
+        /// the pace, held it back.
+        pub fn unasked(&self, frame: i64) -> bool {
+            self.asked_about != Some(frame)
+        }
+
+        /// Whether a request may go out now: none is out and the pace has passed.
+        pub fn may_request(&self) -> bool {
+            let paced = self.next_request.is_some_and(|at| Instant::now() < at);
+            !paced && !self.requested.load(Ordering::Acquire)
         }
 
         /// The analysed frame's copy whose faces were last replaced, to go back in the pool.
@@ -902,7 +912,7 @@ mod live {
             });
         }
 
-        #[cfg(test)]
+        /// Whether a request of this instance is queued or running.
         pub fn request_out(&self) -> bool {
             self.requested.load(Ordering::Acquire)
         }
@@ -1219,6 +1229,18 @@ impl LiveFaces {
     pub fn forget(&mut self) {}
 
     pub fn answer_waiting(&self) -> bool {
+        false
+    }
+
+    pub fn request_out(&self) -> bool {
+        false
+    }
+
+    pub fn unasked(&self, _frame: i64) -> bool {
+        false
+    }
+
+    pub fn may_request(&self) -> bool {
         false
     }
 }

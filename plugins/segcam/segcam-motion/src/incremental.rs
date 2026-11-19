@@ -23,7 +23,7 @@ use vfx_core::{Reading, RenderError, Report};
 use vfx_plugin::vfx_host::by_rows;
 
 use crate::analysed_frame::AnalysedFrames;
-use crate::faces::AnalysedImage;
+use crate::faces::{AnalysedImage, LiveFaces};
 use crate::gpu::{self, AtlasAllocation, Drawer};
 use crate::grid_pass::GridError;
 use crate::motion::{self, LumaGrid, MotionSettings, Segmentation, ThresholdSettings};
@@ -173,6 +173,10 @@ pub struct IncrementalRenderer {
     last_reported_fault: Option<String>,
     /// `None` before the first render.
     drew_on_gpu: Option<bool>,
+    /// The last live render showed an older analysis than its own frame's, lacked its frame's
+    /// windows for its mirror, or left out faces whose detection or models weren't ready
+    /// ([`Report::incomplete`]).
+    incomplete: bool,
     faces_wanted: bool,
     analyser: Analyser,
     readings: Vec<Reading>,
@@ -189,6 +193,8 @@ pub struct IncrementalRenderer {
     test_in_browser: bool,
     /// The frames of a live source whose frames are textures, on the drawer's device.
     analysed_frames: Option<AnalysedFrames>,
+    /// The frame the last live render from textures rendered.
+    last_texture_frame: Option<i64>,
 }
 
 /// Holds a host's texture output ([`vfx_core::FrameOut::Texture`]) offered to one
@@ -259,10 +265,15 @@ impl<'a> RenderPlan<'a> {
     /// grows. The analysis is then kept and looked up under the same key, from this plan.
     fn at(&self, frame: i64) -> RenderPlan<'a> {
         let window_start = self.window_start_of(frame);
+        let mut to_analyse = frames_to_analyse(self.s, frame, window_start);
+        // A held frame this render analyses off the cadence stays in its own plan.
+        if frame == self.number && self.to_analyse.contains(&frame) {
+            to_analyse.insert(frame);
+        }
         RenderPlan {
             number: frame,
             window_start,
-            to_analyse: frames_to_analyse(self.s, frame, window_start),
+            to_analyse,
             takes_faces_on_held_picture: false,
             ..*self
         }
@@ -428,6 +439,7 @@ impl IncrementalRenderer {
         out: &mut ViewMut<C>,
     ) -> Result<(), RenderError> {
         self.drew_on_gpu = Some(false);
+        self.incomplete = false;
         self.source_is_live = source.live();
         if out.is_empty() {
             return Ok(());
@@ -438,11 +450,9 @@ impl IncrementalRenderer {
             faces: FaceParts::default(),
             ..*s
         };
-        let s = if source.live() && s.faces.any() && !self.face_models_ready() {
-            &without_faces
-        } else {
-            s
-        };
+        let faces_loading = source.live() && s.faces.any() && !self.face_models_ready();
+        self.incomplete = faces_loading;
+        let s = if faces_loading { &without_faces } else { s };
         if count == 0 {
             for y in out.rows() {
                 out.row_mut(y).fill(Argb::default());
@@ -494,7 +504,11 @@ impl IncrementalRenderer {
                 .as_ref()
                 .is_some_and(|drawer| drawer.draws_on(&frame.gpu.faults()))
         {
+            if self.analyses_held_frame(&plan) {
+                plan.to_analyse.insert(number);
+            }
             let drawn = self.render_from_texture::<C>(&plan, frame.frame, count);
+            self.last_texture_frame = Some(number);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(software) = software {
                 return drawn.and(software.finish());
@@ -700,6 +714,11 @@ impl IncrementalRenderer {
         if swarm {
             self.release_undrawn_data(s, count, number, (w, h), oldest_held_frame);
         }
+        // A detection on its way, or the one the pace still holds back, is taken by a later
+        // render of the same frame.
+        let faces = &self.analyser.live_faces;
+        let unasked = finds_own_faces(&plan) && faces.unasked(number);
+        self.incomplete |= plan.live && (faces.request_out() || faces.answer_waiting() || unasked);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(software) = software {
             drawn = drawn.and(software.finish());
@@ -761,9 +780,18 @@ impl IncrementalRenderer {
             // cut for this mirror after Overlay or the other mirror analysed the frame.
             let tiles_cut = cached_tiles(&self.kept, analysed.number, &key, s.mirror).is_some()
                 && self.atlas.cut.contains(&analysed.number);
+            // A held frame's grid is analysed again to take its waiting face answer, or to send
+            // the request the pace held back. Its kept analysis goes first, since the analysis
+            // looks for faces only where it has none to reuse.
+            let faces_due =
+                analysed.number == number && faces_due(&self.analyser.live_faces, analysis_plan);
+            if faces_due && let Some(kept) = self.kept.get_mut(&analysed.number) {
+                kept.record.analysis = None;
+            }
             if analysis_plan.to_analyse.contains(&analysed.number)
                 && (fresh_analysis(&self.kept, analysed.number, &key).is_none()
-                    || swarm && !tiles_cut)
+                    || swarm && !tiles_cut
+                    || faces_due)
             {
                 #[cfg(not(target_arch = "wasm32"))]
                 let face_inputs = s
@@ -807,12 +835,29 @@ impl IncrementalRenderer {
         }
         let shadow = swarm::shadow_kernel(SwarmMetrics::new(h).scale);
         let (analysed, motion) = newest_analysis(&self.kept, plan);
+        self.incomplete |=
+            self.awaits_own_grid(plan) || own_faces_pending(&self.analyser.live_faces, plan);
         let readings = face_readings(s, motion);
         let marks = Marks::new::<C>(s, motion, analysed, (w, h));
         self.show_readings(s, readings);
         let mut visible: Vec<PileEntry> = Vec::new();
         if swarm {
-            let pile = build_pile(&self.kept, s, count, number, w, h);
+            let mut pile = build_pile(&self.kept, s, count, number, w, h);
+            // A held frame this render analyses off the cadence draws its windows on top.
+            let window_start = plan.window_start;
+            if plan.to_analyse.contains(&number)
+                && !analysis_frames_used(s, number, window_start).any(|f| f == number)
+            {
+                let key = analysis_key(s, number, window_start);
+                let tiles = cached_tiles(&self.kept, number, &key, s.mirror);
+                for (index, tile) in tiles.into_iter().flatten().enumerate() {
+                    pile.push(PileEntry {
+                        tile,
+                        frame: number,
+                        index,
+                    });
+                }
+            }
             visible.extend(pile.visible_entries());
             self.atlas.remove_evicted(&mut visible);
             self.atlas.retain_analysed(&plan.to_analyse);
@@ -972,10 +1017,11 @@ impl IncrementalRenderer {
     /// which case that analysis goes so this render takes the faces. A frame between analyses
     /// has none to redo, so a picture holding still there keeps the faces it shows.
     fn drop_analysis_for_waiting_faces(&mut self, plan: &RenderPlan<'_>) -> bool {
+        let waiting = self.analyser.live_faces.answer_waiting();
         if !plan.numbers_identify_frames
             || !plan.s.faces.any()
             || !plan.to_analyse.contains(&plan.number)
-            || !self.analyser.live_faces.answer_waiting()
+            || !(waiting || faces_due(&self.analyser.live_faces, plan))
         {
             return false;
         }
@@ -1209,6 +1255,51 @@ impl IncrementalRenderer {
         drawn
     }
 
+    /// Whether a live render from textures draws without the analysis its frame shows under
+    /// its settings. A frame it analyses shows its own; a frame between analyses shows its
+    /// analysis frame's, and a repeat of it analyses the frame itself
+    /// ([`Self::analyses_held_frame`]).
+    fn awaits_own_grid(&self, plan: &RenderPlan<'_>) -> bool {
+        if plan.to_analyse.contains(&plan.number) {
+            return !self.shows_settings(plan, plan.number);
+        }
+        let own = (plan.s.analysis_step).analysis_frame(plan.number, plan.window_start);
+        own != plan.number && !self.shows_settings(plan, own)
+    }
+
+    /// Whether `frame`'s kept products are those of `plan`'s settings: the windows cut for its
+    /// mirror in Swarm, the analysis itself in the other outputs.
+    fn shows_settings(&self, plan: &RenderPlan<'_>, frame: i64) -> bool {
+        let s = plan.s;
+        if s.mode == OutputMode::Swarm {
+            let key = analysis_key(s, frame, plan.window_start);
+            cached_tiles(&self.kept, frame, &key, s.mirror).is_some()
+                && self.atlas.cut.contains(&frame)
+        } else {
+            let key = analysis_key(s, frame, plan.window_start_of(frame));
+            cached_analysis(&self.kept, frame, &key).is_some()
+        }
+    }
+
+    /// Whether a live render from textures of a held frame between analyses analyses that
+    /// frame itself, off the cadence: its analysis frame has no kept products of the current
+    /// settings, as after a Mirror or key change. The frame stays in the plan while it is held,
+    /// so its windows stay too. The analysis frame can't be analysed again, since its copy went
+    /// back to the pool with its grid. Once playback moves on, the next render frees the held
+    /// frame's windows, as for any frame its plan doesn't analyse. The cadence of later frames
+    /// is unchanged. A display faster than the source renders some frames twice, which count
+    /// as held: a setting that changes on every render costs at most one more analysis for
+    /// each of them.
+    fn analyses_held_frame(&self, plan: &RenderPlan<'_>) -> bool {
+        let own = plan
+            .s
+            .analysis_step
+            .analysis_frame(plan.number, plan.window_start);
+        self.last_texture_frame == Some(plan.number)
+            && own != plan.number
+            && !self.shows_settings(plan, own)
+    }
+
     /// Logs a failed draw once for each message and drops the drawer after a lost device.
     /// While there is no device, the report keeps why the slot has none.
     fn note_draw_failure(&mut self, drawn: &Result<(), RenderError>) {
@@ -1278,6 +1369,7 @@ impl IncrementalRenderer {
         report.readings = self.readings.clone();
         report.gpu_fault = self.last_reported_fault.clone();
         report.atlas_full = self.atlas.evicted_before.is_some();
+        report.incomplete = self.incomplete;
         report
     }
 
@@ -1890,6 +1982,28 @@ fn trail_frame_count(s: &RenderSettings) -> i64 {
     }
 }
 
+/// Whether the faces of `plan`'s frame, which looks for its own, are still to come: its
+/// detection is out, its answer waits, or it wasn't asked about yet.
+fn own_faces_pending(faces: &LiveFaces, plan: &RenderPlan<'_>) -> bool {
+    finds_own_faces(plan)
+        && (faces.request_out() || faces.answer_waiting() || faces.unasked(plan.number))
+}
+
+/// Whether an analysis of `plan`'s frame, which looks for its own faces, would move them on:
+/// its answer waits, or the request for it may go now.
+fn faces_due(faces: &LiveFaces, plan: &RenderPlan<'_>) -> bool {
+    finds_own_faces(plan)
+        && (faces.answer_waiting() || faces.unasked(plan.number) && faces.may_request())
+}
+
+/// Whether a render of `plan`'s frame looks for its faces itself, rather than reusing an
+/// earlier frame's.
+fn finds_own_faces(plan: &RenderPlan<'_>) -> bool {
+    plan.s.faces.any()
+        && plan.to_analyse.contains(&plan.number)
+        && face_source_frame(plan.s, plan.number, plan.window_start) == plan.number
+}
+
 /// The frame whose faces `frame` shows in a render whose frames start at `window_start`. As in
 /// segcam, faces run on every 2nd analysis; the analysis between reuses the one before's.
 fn face_source_frame(s: &RenderSettings, frame: i64, window_start: i64) -> i64 {
@@ -2344,6 +2458,156 @@ mod tests {
             assert_eq!(state.analyser.live_faces.requests_sent, requests);
         }
         drop(models);
+    }
+
+    /// A picture that holds still, with faces on, for live renders of it.
+    struct HeldPicture {
+        state: IncrementalRenderer,
+        history: vfx_core::cpu::History<u8>,
+        s: RenderSettings,
+    }
+
+    impl HeldPicture {
+        fn new() -> Self {
+            let s = with_faces(ALL_PARTS);
+            let before = crate::previous_frames_needed(&s) as usize;
+            let mut history = vfx_core::cpu::History::<u8>::default();
+            history.resize(W, H);
+            history
+                .push_slot(before, before)
+                .copy_from_slice(&crossing()[0]);
+            Self {
+                state: renderer(),
+                history,
+                s,
+            }
+        }
+
+        /// Renders the picture again and returns whether the render reported itself incomplete.
+        fn render_incomplete(&mut self) -> bool {
+            let (count, number) = (self.history.len(), self.history.frame_number());
+            let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+            let view = &mut ViewMut::from_pixels(&mut out, W, H);
+            self.state
+                .render_frame(&self.s, &mut self.history, count, number, view)
+                .unwrap();
+            self.state.report().incomplete
+        }
+    }
+
+    /// A live render of a held picture whose detection is still out reports itself incomplete.
+    #[test]
+    fn detection_out_reports_incomplete() {
+        wait_for_models();
+        let models = crate::faces::lock_models();
+        let mut held = HeldPicture::new();
+        assert!(
+            held.render_incomplete(),
+            "a render with its detection out is complete"
+        );
+        drop(models);
+    }
+
+    /// What the texture path makes of a held frame's faces, which it reads from the frame's
+    /// returned grid: the frame looks for its own faces (frame 4, with faces on every second
+    /// analysis).
+    mod texture_faces {
+        use super::*;
+
+        fn held_plan(s: &RenderSettings) -> RenderPlan<'_> {
+            let number = 4;
+            let count = (i64::from(crate::previous_frames_needed(s)) + 1).min(number + 1);
+            RenderPlan::new(s, &Frames(&[]), count as usize, number, (W, H))
+        }
+
+        /// A waiting answer has the returned grid analysed again, and the render reports
+        /// itself incomplete until it is taken.
+        #[test]
+        fn waiting_answer_reanalyses() {
+            let s = with_faces(ALL_PARTS);
+            let plan = held_plan(&s);
+            let mut faces = LiveFaces::default();
+            faces.answer_after(s.faces, Vec::new(), Duration::ZERO, true);
+            assert!(faces_due(&faces, &plan), "the grid isn't analysed again");
+            assert!(
+                own_faces_pending(&faces, &plan),
+                "the render reports complete"
+            );
+        }
+
+        /// After an earlier frame's answer, the pace holds the frame's own request back: the
+        /// render reports itself incomplete, and an analysis waits for the pace.
+        #[test]
+        fn paced_request_stays_pending() {
+            let s = with_faces(ALL_PARTS);
+            let plan = held_plan(&s);
+            let pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+            let view = View::from_pixels(&pixels, W, H);
+            let mut faces = LiveFaces::default();
+            faces.answer_after(s.faces, Vec::new(), Duration::from_secs(3600), true);
+            faces.exchange(AnalysedImage::Pixels(&view), s.faces, 1, plan.number, 0);
+            assert!(
+                own_faces_pending(&faces, &plan),
+                "the paced frame reports complete"
+            );
+            assert!(
+                !faces_due(&faces, &plan),
+                "an analysis runs before the pace"
+            );
+        }
+    }
+
+    /// A held picture whose render took an earlier frame's answer while the pace held its own
+    /// request back reports itself incomplete, and a render once the pace passed asks about it.
+    #[test]
+    fn paced_request_reports_incomplete() {
+        wait_for_models();
+        // No real answer arrives, so the request this picture sends stays out.
+        let models = crate::faces::lock_models();
+        let mut held = HeldPicture::new();
+        // A first render without faces sets the history up, whose start forgets faces.
+        let parts = std::mem::take(&mut held.s.faces);
+        held.render_incomplete();
+        held.s.faces = parts;
+        let pace_from = Duration::from_secs(1);
+        let faces = &mut held.state.analyser.live_faces;
+        faces.answer_after(parts, Vec::new(), pace_from, true);
+        assert!(
+            held.render_incomplete(),
+            "the paced picture reported itself complete"
+        );
+        assert_eq!(held.state.analyser.live_faces.requests_sent, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while held.state.analyser.live_faces.requests_sent == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the picture was never asked about"
+            );
+            held.render_incomplete();
+        }
+        drop(models);
+    }
+
+    /// The render of a held picture that takes its detection's answer reports itself complete.
+    #[test]
+    fn taken_answer_reports_complete() {
+        wait_for_models();
+        let models = crate::faces::lock_models();
+        let mut held = HeldPicture::new();
+        held.render_incomplete();
+        drop(models);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while held.state.analyser.live_faces.request_out() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the detection never ended"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !held.render_incomplete(),
+            "the render that took the answer is incomplete"
+        );
     }
 
     /// A picture that holds still is asked about once, however long it holds.

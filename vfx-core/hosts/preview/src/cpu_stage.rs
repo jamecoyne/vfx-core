@@ -7,7 +7,6 @@
 //! seek back does. The effect is kept between renders when it keeps state
 //! ([`vfx_host::CpuInstance`]).
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use web_time::Instant;
@@ -29,6 +28,20 @@ pub enum Input<'a> {
     Ram(&'a [Argb<u8>]),
 }
 
+/// How long after its first incomplete render a held picture keeps rendering again, since
+/// the work an effect waits for may never come back. It covers the slowest work that ends, a
+/// face model load on an integrated GPU, with room to spare; grids and face detections end
+/// far sooner.
+const MAX_INCOMPLETE_TIME: Duration = Duration::from_secs(40);
+
+/// How many frame intervals a gap between two frames lasts before it counts as a pause, which
+/// leaves the source's frame interval as it was.
+const PAUSE_INTERVALS: u32 = 4;
+
+/// The longest first gap of a source with no stated rate that counts as its frame interval.
+/// A longer one, as between two dropped stills, is a pause.
+const MAX_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+
 pub struct CpuStage {
     effect: CpuInstance,
     size: (u32, u32),
@@ -37,6 +50,23 @@ pub struct CpuStage {
     number: i64,
     /// What the last render was rendered with.
     rendered_with: Option<ParamValues>,
+    /// When the effect first reported the picture of the time and values last rendered
+    /// incomplete, `None` once a render of them reported it complete. Until
+    /// [`MAX_INCOMPLETE_TIME`] after it, a held picture renders again.
+    incomplete_since: Option<Instant>,
+    /// When the source's newest frame, the time last rendered, first came.
+    frame_arrived: Option<Instant>,
+    /// The time between the source's last two frames.
+    frame_interval: Option<Duration>,
+    /// The time the stage goes by in place of the system's.
+    #[cfg(test)]
+    clock: Option<Instant>,
+    /// How long after its frame came a picture counts as held, in place of one frame interval.
+    #[cfg(test)]
+    holds_after: Option<Duration>,
+    /// The time an incomplete picture keeps rendering, in place of [`MAX_INCOMPLETE_TIME`].
+    #[cfg(test)]
+    incomplete_for: Option<Duration>,
     output: Frame,
     /// The output holds a picture of the current source.
     has_picture: bool,
@@ -78,6 +108,15 @@ impl CpuStage {
             last_time: None,
             number: -1,
             rendered_with: None,
+            incomplete_since: None,
+            frame_arrived: None,
+            frame_interval: None,
+            #[cfg(test)]
+            clock: None,
+            #[cfg(test)]
+            holds_after: None,
+            #[cfg(test)]
+            incomplete_for: None,
             output: Frame::new(gpu, size.0, size.1, wgpu::TextureFormat::Rgba8Unorm),
             has_picture: false,
             show_input: eight_bit_pass(gpu, EIGHT_BIT_WGSL),
@@ -132,6 +171,9 @@ impl CpuStage {
         self.last_time = None;
         self.number = -1;
         self.rendered_with = None;
+        self.incomplete_since = None;
+        self.frame_arrived = None;
+        self.frame_interval = None;
         self.has_picture = false;
         // A read on its way, and the last one, belong to the old source.
         self.reader = None;
@@ -176,8 +218,10 @@ impl CpuStage {
         self.effect.report()
     }
 
-    /// Renders the frame at `time` from `input`, unless it is the frame rendered last and the
-    /// values are unchanged. A failed render shows the input, and the next render tries again.
+    /// Renders the frame at `time` from `input`, unless it is the frame rendered last, the
+    /// values are unchanged, and the effect reported that render's picture complete
+    /// ([`vfx_core::Report::incomplete`]). A failed render shows the input, and the next render
+    /// tries again.
     pub fn render(
         &mut self,
         gpu: &Gpu,
@@ -191,11 +235,39 @@ impl CpuStage {
             return RenderOutcome::default();
         }
         let new_frame = self.last_time != Some(time);
-        if !new_frame && self.rendered_with.as_ref() == Some(values) {
+        let unchanged = !new_frame && self.rendered_with.as_ref() == Some(values);
+        // An incomplete picture renders again only while the source holds it: a playing
+        // source brings its next frame first.
+        let now = self.now();
+        let repeat = unchanged
+            && self
+                .incomplete_since
+                .is_some_and(|since| now.saturating_duration_since(since) < self.incomplete_for())
+            && self.source_holds(frame_rate);
+        if unchanged && !repeat {
             return RenderOutcome::default();
         }
+        if !repeat {
+            self.incomplete_since = None;
+        }
+        // A loop or a backward seek starts over first, so the new first frame keeps its arrival.
         if self.last_time.is_some_and(|last| time < last) {
             self.restart();
+        }
+        if new_frame {
+            let pace = self.frame_interval.or(stated_interval(frame_rate));
+            let gap = self
+                .frame_arrived
+                .map(|at| now.saturating_duration_since(at));
+            self.frame_interval = match (gap, pace) {
+                // A pause or a seek, not the source's pace.
+                (Some(gap), Some(pace)) if gap > pace.saturating_mul(PAUSE_INTERVALS) => {
+                    self.frame_interval
+                }
+                (Some(gap), None) if gap > MAX_FRAME_INTERVAL => None,
+                _ => gap,
+            };
+            self.frame_arrived = Some(now);
         }
         if self.last_time != Some(time) {
             self.number += 1;
@@ -266,19 +338,71 @@ impl CpuStage {
             return RenderOutcome {
                 finished: false,
                 new_picture: true,
+                repeat,
                 render_time,
             };
         }
         self.rendered_with = Some(values.clone());
+        if !self.effect.report().incomplete {
+            self.incomplete_since = None;
+        } else if !repeat {
+            self.incomplete_since = Some(self.now());
+        }
         RenderOutcome {
             finished: true,
             new_picture: true,
+            repeat,
             render_time,
         }
+    }
+
+    /// How long an incomplete held picture keeps rendering again.
+    fn incomplete_for(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(bound) = self.incomplete_for {
+            return bound;
+        }
+        MAX_INCOMPLETE_TIME
+    }
+
+    /// Whether the source has brought no new frame for twice its frame interval, so a render
+    /// of the same time is of a picture that holds. The interval is the one measured between
+    /// its last two frames, which also covers a source slower than its stated rate, else the
+    /// stated rate's. Twice, so a frame that comes a little late isn't taken for a pause. With
+    /// neither, as for a still image or a stream's first frame, the picture counts as held.
+    fn source_holds(&self, frame_rate: Option<f64>) -> bool {
+        let Some(arrived) = self.frame_arrived else {
+            return true;
+        };
+        let since = self.now().saturating_duration_since(arrived);
+        #[cfg(test)]
+        if let Some(after) = self.holds_after {
+            return since >= after;
+        }
+        match self.frame_interval.or(stated_interval(frame_rate)) {
+            Some(interval) => since > interval.saturating_mul(2),
+            None => true,
+        }
+    }
+
+    /// The time the stage goes by: a clock the test sets, or the system's.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.clock {
+            return now;
+        }
+        Instant::now()
     }
 }
 
 /// Draws `input` into `output` with `pass`.
+/// The frame interval of `frame_rate`, or `None` for a rate with no interval a `Duration`
+/// holds.
+fn stated_interval(frame_rate: Option<f64>) -> Option<Duration> {
+    let rate = frame_rate.filter(|rate| *rate > 0.0)?;
+    Duration::try_from_secs_f64(rate.recip()).ok()
+}
+
 fn draw_input(gpu: &Gpu, pass: &FullscreenPass, input: &Frame, output: &Frame) {
     let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("CPU effect input"),
@@ -800,6 +924,288 @@ mod tests {
             _: &Context,
         ) -> Result<(), vfx_core::RenderError> {
             Err(vfx_core::RenderError::DeviceOpening)
+        }
+    }
+
+    /// A kept CPU effect whose renders report their picture incomplete as `incomplete` says
+    /// for each render's count, and fail from render `fails_from` on.
+    struct Unfinished {
+        renders: u32,
+        incomplete: fn(u32) -> bool,
+        fails_from: u32,
+    }
+
+    impl vfx_core::CpuEffect for Unfinished {
+        fn params(&self) -> &[vfx_core::ParamSpec] {
+            &[]
+        }
+
+        fn keeps_state(&self) -> bool {
+            true
+        }
+
+        fn render(
+            &mut self,
+            _: &mut dyn vfx_core::cpu::FrameSource,
+            _: usize,
+            _: FrameIn<'_>,
+            _: FrameOut<'_>,
+            _: &ParamValues,
+            _: &Context,
+        ) -> Result<(), vfx_core::RenderError> {
+            self.renders += 1;
+            if self.renders >= self.fails_from {
+                return Err(vfx_core::RenderError::Timeout);
+            }
+            Ok(())
+        }
+
+        fn report(&self) -> vfx_core::Report {
+            let mut report = vfx_core::Report::default();
+            report.incomplete = (self.incomplete)(self.renders);
+            report
+        }
+    }
+
+    /// How the stage treats an effect that reports its picture incomplete.
+    mod incomplete_picture {
+        use super::*;
+
+        /// A stage for `make`'s effect whose picture counts as held after `holds_after`.
+        fn stage_holding(gpu: &Gpu, make: fn() -> Processor, holds_after: Duration) -> CpuStage {
+            let effect = CpuInstance::new(make, true).expect("a kept CPU effect");
+            let mut stage = CpuStage::new(gpu, effect, (16, 16));
+            stage.holds_after = Some(holds_after);
+            stage
+        }
+
+        /// Renders frame 0 with no values until the stage skips a render, at most `limit`
+        /// times, and returns the outcomes of the renders after the first.
+        fn renders_after_first(stage: &mut CpuStage, gpu: &Gpu, limit: u32) -> Vec<RenderOutcome> {
+            let pixels = varied_pixels(16, 16);
+            let values = ParamValues::new(&[]);
+            let mut render = || stage.render(gpu, Input::Ram(&pixels), &values, 0.0, Some(60.0));
+            assert!(render().new_picture, "the first render didn't draw");
+            (0..limit)
+                .map(|_| render())
+                .take_while(|outcome| outcome.new_picture)
+                .collect()
+        }
+
+        /// A held picture renders again, flagged as a repeat, until it reports itself complete.
+        #[test]
+        fn held_repeats_until_complete() {
+            let (_turn, gpu) = crate::test_gpu();
+            let make = || {
+                Processor::Cpu(Box::new(Unfinished {
+                    renders: 0,
+                    incomplete: |renders| renders <= 3,
+                    fails_from: u32::MAX,
+                }))
+            };
+            let mut stage = stage_holding(&gpu, make, Duration::ZERO);
+            let repeats = renders_after_first(&mut stage, &gpu, 10);
+            assert_eq!(repeats.len(), 3, "the fourth render reported complete");
+            assert!(repeats.iter().all(|outcome| outcome.repeat));
+        }
+
+        /// A playing source's next frame comes first, so its unchanged render isn't repeated.
+        #[test]
+        fn playing_source_skips_repeat() {
+            let (_turn, gpu) = crate::test_gpu();
+            let make = || {
+                Processor::Cpu(Box::new(Unfinished {
+                    renders: 0,
+                    incomplete: |_| true,
+                    fails_from: u32::MAX,
+                }))
+            };
+            let mut stage = stage_holding(&gpu, make, Duration::from_secs(3600));
+            assert!(renders_after_first(&mut stage, &gpu, 10).is_empty());
+        }
+
+        /// Without a frame rate, as for a stream, the time between the source's last two frames
+        /// sets when the picture counts as held: a render before twice that time isn't repeated,
+        /// one after it is.
+        #[test]
+        fn stream_interval_sets_held() {
+            let (_turn, gpu) = crate::test_gpu();
+            let make = || {
+                Processor::Cpu(Box::new(Unfinished {
+                    renders: 0,
+                    incomplete: |_| true,
+                    fails_from: u32::MAX,
+                }))
+            };
+            let effect = CpuInstance::new(make, true).expect("a kept CPU effect");
+            let mut stage = CpuStage::new(&gpu, effect, (16, 16));
+            let pixels = varied_pixels(16, 16);
+            let values = ParamValues::new(&[]);
+            let start = Instant::now();
+            let interval = Duration::from_millis(33);
+            let mut render_at = |time: f64, after: Duration| {
+                stage.clock = Some(start + after);
+                stage.render(&gpu, Input::Ram(&pixels), &values, time, None)
+            };
+            for (n, time) in [0.0, 1.0, 2.0].into_iter().enumerate() {
+                assert!(render_at(time, interval * n as u32).new_picture);
+            }
+            let last = interval * 2;
+            let between = render_at(2.0, last + interval);
+            assert!(
+                !between.new_picture,
+                "repeated between two of the stream's frames"
+            );
+            let held = render_at(2.0, last + 3 * interval);
+            assert!(held.repeat, "a held stream wasn't repeated");
+        }
+
+        /// A frame stepped to after a long pause counts as held after twice the frame interval
+        /// it had before the pause, not twice the pause.
+        #[test]
+        fn step_after_pause_repeats() {
+            let (_turn, gpu) = crate::test_gpu();
+            let make = || {
+                Processor::Cpu(Box::new(Unfinished {
+                    renders: 0,
+                    incomplete: |_| true,
+                    fails_from: u32::MAX,
+                }))
+            };
+            let effect = CpuInstance::new(make, true).expect("a kept CPU effect");
+            let mut stage = CpuStage::new(&gpu, effect, (16, 16));
+            let pixels = varied_pixels(16, 16);
+            let values = ParamValues::new(&[]);
+            let start = Instant::now();
+            let interval = Duration::from_millis(33);
+            let mut render_at = |time: f64, after: Duration| {
+                stage.clock = Some(start + after);
+                stage.render(&gpu, Input::Ram(&pixels), &values, time, Some(30.0))
+            };
+            for (n, time) in [0.0, 1.0, 2.0].into_iter().enumerate() {
+                assert!(render_at(time, interval * n as u32).new_picture);
+            }
+            let step = interval * 2 + Duration::from_secs(60);
+            assert!(render_at(3.0, step).new_picture, "the step didn't draw");
+            let held = render_at(3.0, step + 3 * interval);
+            assert!(held.repeat, "the stepped frame wasn't repeated");
+        }
+
+        /// A stage for a kept effect whose pictures never complete.
+        fn never_complete(gpu: &Gpu) -> CpuStage {
+            let make = || {
+                Processor::Cpu(Box::new(Unfinished {
+                    renders: 0,
+                    incomplete: |_| true,
+                    fails_from: u32::MAX,
+                }))
+            };
+            let effect = CpuInstance::new(make, true).expect("a kept CPU effect");
+            CpuStage::new(gpu, effect, (16, 16))
+        }
+
+        /// A source with no stated rate whose second frame comes long after its first, as a
+        /// second still dropped after a while, holds that frame at once.
+        #[test]
+        fn late_second_frame_repeats() {
+            let (_turn, gpu) = crate::test_gpu();
+            let mut stage = never_complete(&gpu);
+            let pixels = varied_pixels(16, 16);
+            let values = ParamValues::new(&[]);
+            let start = Instant::now();
+            let mut render_at = |time: f64, after: Duration| {
+                stage.clock = Some(start + after);
+                stage.render(&gpu, Input::Ram(&pixels), &values, time, None)
+            };
+            assert!(render_at(0.0, Duration::ZERO).new_picture);
+            let second = Duration::from_secs(30);
+            assert!(
+                render_at(1.0, second).new_picture,
+                "the second frame didn't draw"
+            );
+            let held = render_at(1.0, second + Duration::from_millis(100));
+            assert!(
+                held.repeat,
+                "the second frame waits for twice the gap before it"
+            );
+        }
+
+        /// A loop of a playing file starts with a playing frame: its render again within a
+        /// frame interval isn't a repeat.
+        #[test]
+        fn loop_start_plays() {
+            let (_turn, gpu) = crate::test_gpu();
+            let mut stage = never_complete(&gpu);
+            let pixels = varied_pixels(16, 16);
+            let values = ParamValues::new(&[]);
+            let start = Instant::now();
+            let interval = Duration::from_millis(33);
+            let mut render_at = |time: f64, after: Duration| {
+                stage.clock = Some(start + after);
+                stage.render(&gpu, Input::Ram(&pixels), &values, time, Some(30.0))
+            };
+            for n in 0..3 {
+                assert!(render_at(f64::from(n) / 30.0, interval * n).new_picture);
+            }
+            let looped = interval * 3;
+            assert!(
+                render_at(0.0, looped).new_picture,
+                "the loop's first frame didn't draw"
+            );
+            let again = render_at(0.0, looped + interval / 2);
+            assert!(!again.new_picture, "the loop's first frame counted as held");
+        }
+
+        /// The time an incomplete picture keeps rendering in the bound tests.
+        const TEST_BOUND: Duration = Duration::from_millis(50);
+
+        /// Renders after the first that a test allows before it counts the repeats as endless.
+        const ENDLESS: u32 = 100_000;
+
+        /// A picture that never completes stops rendering once the bound has passed since its
+        /// first incomplete render.
+        #[test]
+        fn repeats_stop_at_bound() {
+            let (_turn, gpu) = crate::test_gpu();
+            let make = || {
+                Processor::Cpu(Box::new(Unfinished {
+                    renders: 0,
+                    incomplete: |_| true,
+                    fails_from: u32::MAX,
+                }))
+            };
+            let mut stage = stage_holding(&gpu, make, Duration::ZERO);
+            stage.incomplete_for = Some(TEST_BOUND);
+            let started = Instant::now();
+            let repeats = renders_after_first(&mut stage, &gpu, ENDLESS);
+            assert!((repeats.len() as u32) < ENDLESS, "the repeats never ended");
+            assert!(
+                started.elapsed() >= TEST_BOUND,
+                "the repeats ended before the bound"
+            );
+        }
+
+        /// Repeats that fail stop at the bound too.
+        #[test]
+        fn failed_repeats_stop_at_bound() {
+            let (_turn, gpu) = crate::test_gpu();
+            let make = || {
+                Processor::Cpu(Box::new(Unfinished {
+                    renders: 0,
+                    incomplete: |_| true,
+                    fails_from: 2,
+                }))
+            };
+            let mut stage = stage_holding(&gpu, make, Duration::ZERO);
+            stage.incomplete_for = Some(TEST_BOUND);
+            let started = Instant::now();
+            let repeats = renders_after_first(&mut stage, &gpu, ENDLESS);
+            assert!((repeats.len() as u32) < ENDLESS, "the repeats never ended");
+            assert!(
+                started.elapsed() >= TEST_BOUND,
+                "the repeats ended before the bound"
+            );
+            assert!(repeats.iter().all(|outcome| !outcome.finished));
         }
     }
 
@@ -1368,28 +1774,52 @@ mod tests {
                 stage: CpuStage,
                 input: Frame,
                 time: f64,
+                frame_rate: f64,
             }
 
             impl HeldFrame {
                 fn after_overlay(gpu: &Gpu) -> Self {
+                    Self::held_at(gpu, 60.0, 10)
+                }
+
+                /// Frame `held` of the moving bar at `frame_rate`, after Overlay drew the
+                /// frames up to it.
+                fn held_at(gpu: &Gpu, frame_rate: f64, held: usize) -> Self {
                     let mut stage = stage(gpu);
+                    // The renders come faster than a frame interval, and the picture holds.
+                    stage.holds_after = Some(Duration::ZERO);
                     segcam_motion::gpu::status().expect("segcam draws on the shared device");
                     let input = Frame::new(gpu, SIZE.0, SIZE.1, crate::effects::FRAME_FORMAT);
                     let overlay = values(&[("output", ParamValue::Int(0))]);
-                    let held = 10;
                     for (f, pixels) in moving_bar().iter().enumerate().take(held + 1) {
                         write_pixels(gpu, &input, pixels);
-                        let time = f as f64 / 60.0;
-                        stage.render(gpu, Input::Gpu(&input), &overlay, time, Some(60.0));
+                        let time = f as f64 / frame_rate;
+                        stage.render(gpu, Input::Gpu(&input), &overlay, time, Some(frame_rate));
                         stage.output().read_rgba8(gpu);
                     }
-                    let time = held as f64 / 60.0;
-                    Self { stage, input, time }
+                    let time = held as f64 / frame_rate;
+                    Self {
+                        stage,
+                        input,
+                        time,
+                        frame_rate,
+                    }
                 }
 
-                /// Renders Swarm with `mirror`, `level` and `trail`, and returns whether windows show.
                 /// Renders Swarm with `mirror`, `level` and `trail`, and returns the output.
                 fn swarm(&mut self, gpu: &Gpu, mirror: bool, level: i32, trail: i32) -> Vec<u8> {
+                    self.render_swarm(gpu, mirror, level, trail);
+                    self.stage.output().read_rgba8(gpu)
+                }
+
+                /// Renders Swarm with `mirror`, `level` and `trail`, and returns what the stage did.
+                fn render_swarm(
+                    &mut self,
+                    gpu: &Gpu,
+                    mirror: bool,
+                    level: i32,
+                    trail: i32,
+                ) -> RenderOutcome {
                     let swarm = values(&[
                         ("output", ParamValue::Int(3)),
                         ("mirror", ParamValue::Bool(mirror)),
@@ -1397,8 +1827,20 @@ mod tests {
                         ("trail", ParamValue::Int(trail)),
                     ]);
                     let input = Input::Gpu(&self.input);
-                    self.stage.render(gpu, input, &swarm, self.time, Some(60.0));
-                    self.stage.output().read_rgba8(gpu)
+                    self.stage
+                        .render(gpu, input, &swarm, self.time, Some(self.frame_rate))
+                }
+
+                /// Renders plain Swarm by turns of trail 8 and 9 until windows show, at most
+                /// [`HELD_TURNS`] times, and returns the output of trail 8, which the mirrored
+                /// renders keep.
+                fn plain_pile(&mut self, gpu: &Gpu) -> Vec<u8> {
+                    for turn in 0..HELD_TURNS {
+                        if has_windows(&self.swarm(gpu, false, 170, 8 + turn % 2)) {
+                            break;
+                        }
+                    }
+                    self.swarm(gpu, false, 170, 8)
                 }
             }
 
@@ -1444,41 +1886,222 @@ mod tests {
                 assert!(level, "no windows for a new level in {HELD_TURNS} renders");
             }
 
-            /// The one render of a switch to Mirror on a held frame never shows the plain pile. It
-            /// draws mirrored windows when a grid is back. When the render before took its own grid
-            /// back, none is, and it draws an empty swarm.
+            /// The held frame with plain windows showing, and that output.
+            fn with_plain_windows(gpu: &Gpu) -> (HeldFrame, Vec<u8>) {
+                let mut held = HeldFrame::after_overlay(gpu);
+                let pile = held.plain_pile(gpu);
+                assert!(has_windows(&pile), "no windows before the switch");
+                (held, pile)
+            }
+
+            /// The one render of a switch to Mirror on a held frame never shows the plain pile.
             #[test]
             fn mirror_switch_hides_plain_pile() {
                 let (_turn, gpu) = crate::test_gpu();
                 let _shared = share_until_drop(&gpu);
-                let mut held = HeldFrame::after_overlay(&gpu);
-                let plain = (0..HELD_TURNS)
-                    .any(|turn| has_windows(&held.swarm(&gpu, false, 170, 8 + turn % 2)));
-                // The plain output of the trail the mirrored renders keep.
-                let before = held.swarm(&gpu, false, 170, 8);
-                assert!(
-                    plain && has_windows(&before),
-                    "no windows before the switch"
-                );
+                let (mut held, before) = with_plain_windows(&gpu);
                 let after = held.swarm(&gpu, true, 170, 8);
                 assert_ne!(after, before, "the plain pile is still on screen");
             }
 
-            /// The stage renders a held frame with unchanged values once, so a Swarm change must
-            /// draw in its own render.
-            #[test]
-            fn renders_once() {
-                let (_turn, gpu) = crate::test_gpu();
-                let _shared = share_until_drop(&gpu);
-                let mut held = HeldFrame::after_overlay(&gpu);
-                let swarm = values(&[("output", ParamValue::Int(3))]);
-                let mut render = || {
-                    let input = Input::Gpu(&held.input);
-                    held.stage
-                        .render(&gpu, input, &swarm, held.time, Some(60.0))
-                };
-                assert!(render().new_picture, "the first Swarm render didn't draw");
-                assert!(!render().new_picture, "an unchanged render drew again");
+            /// The renders of a switch to Mirror on a held frame, with nothing changing after it.
+            mod incomplete {
+                use super::*;
+
+                /// Each render reports itself incomplete exactly while its output lacks windows:
+                /// one whose render before took its own grid back has none to cut from.
+                #[test]
+                fn matches_missing_windows() {
+                    let (_turn, gpu) = crate::test_gpu();
+                    let _shared = share_until_drop(&gpu);
+                    let (mut held, _) = with_plain_windows(&gpu);
+                    for _ in 0..HELD_TURNS {
+                        let output = held.swarm(&gpu, true, 170, 8);
+                        let incomplete = held.stage.report().incomplete;
+                        assert_eq!(incomplete, !has_windows(&output), "the report is wrong");
+                        if !incomplete {
+                            return;
+                        }
+                    }
+                    panic!("still incomplete after {HELD_TURNS} renders");
+                }
+
+                /// The stage renders the switch again until the mirrored windows show.
+                #[test]
+                fn renders_until_windows() {
+                    let (_turn, gpu) = crate::test_gpu();
+                    let _shared = share_until_drop(&gpu);
+                    let (mut held, before) = with_plain_windows(&gpu);
+                    let shown = (0..HELD_TURNS)
+                        .map(|_| held.swarm(&gpu, true, 170, 8))
+                        .find(|output| has_windows(output));
+                    let shown = shown.expect("no mirrored windows after the switch");
+                    assert_ne!(shown, before, "the plain pile is still on screen");
+                }
+
+                /// After the render that reports itself complete, the stage skips the unchanged
+                /// values.
+                #[test]
+                fn complete_stops_renders() {
+                    let (_turn, gpu) = crate::test_gpu();
+                    let _shared = share_until_drop(&gpu);
+                    let (mut held, _) = with_plain_windows(&gpu);
+                    let mut renders = 0;
+                    while held.render_swarm(&gpu, true, 170, 8).new_picture {
+                        held.stage.output().read_rgba8(&gpu);
+                        renders += 1;
+                        assert!(
+                            renders <= HELD_TURNS,
+                            "still rendering after {renders} renders"
+                        );
+                    }
+                    assert!(
+                        !held.stage.report().incomplete,
+                        "it stopped while incomplete"
+                    );
+                }
+
+                /// With no read between the renders, as a loop under load runs them, the
+                /// repeats still end with the mirrored windows on screen.
+                #[test]
+                fn unread_renders_reach_windows() {
+                    let (_turn, gpu) = crate::test_gpu();
+                    let _shared = share_until_drop(&gpu);
+                    let (mut held, before) = with_plain_windows(&gpu);
+                    // The time bound ends the repeats if the windows never come.
+                    let mut renders = 0;
+                    while held.render_swarm(&gpu, true, 170, 8).new_picture {
+                        renders += 1;
+                    }
+                    let shown = held.stage.output().read_rgba8(&gpu);
+                    assert!(
+                        has_windows(&shown),
+                        "no mirrored windows after {renders} renders"
+                    );
+                    assert_ne!(shown, before, "the plain pile is still on screen");
+                }
+
+                /// A held frame between analyses, frame 11 at 120 fps, where frame 10 is the
+                /// analysis frame.
+                mod between_analyses {
+                    use super::*;
+
+                    /// Renders `values` on `held` until the stage stops, and returns the last
+                    /// output.
+                    fn settle(held: &mut HeldFrame, gpu: &Gpu, values: &ParamValues) -> Vec<u8> {
+                        let input = Input::Gpu(&held.input);
+                        while held
+                            .stage
+                            .render(gpu, input, values, held.time, Some(held.frame_rate))
+                            .new_picture
+                        {}
+                        held.stage.output().read_rgba8(gpu)
+                    }
+
+                    /// At 120 fps a switch to Mirror on a held frame between analyses draws the
+                    /// mirrored windows within the stage's repeats: the held frame is analysed
+                    /// itself, since its analysis frame's copy is gone.
+                    #[test]
+                    fn mirror_shows() {
+                        let (_turn, gpu) = crate::test_gpu();
+                        let _shared = share_until_drop(&gpu);
+                        let mut held = HeldFrame::held_at(&gpu, 120.0, 11);
+                        let before = held.plain_pile(&gpu);
+                        assert!(has_windows(&before), "no windows before the switch");
+                        held.render_swarm(&gpu, true, 170, 8);
+                        let shown = settle(&mut held, &gpu, &mirrored_swarm());
+                        assert!(has_windows(&shown), "no mirrored windows after the switch");
+                        assert_ne!(shown, before, "the plain pile is still on screen");
+                        assert!(
+                            !held.stage.report().incomplete,
+                            "it stopped while incomplete"
+                        );
+                    }
+
+                    /// At 120 fps a key change in Overlay on a held frame between analyses draws
+                    /// the new marks within the stage's repeats.
+                    #[test]
+                    fn key_change_shows() {
+                        let (_turn, gpu) = crate::test_gpu();
+                        let _shared = share_until_drop(&gpu);
+                        let mut held = HeldFrame::held_at(&gpu, 120.0, 11);
+                        let before = held.stage.output().read_rgba8(&gpu);
+                        assert!(has_marks(&before), "no marks before the change");
+                        // Threshold detection reads the frame alone, with no background; the
+                        // bar is above level 100 and the backdrop below it.
+                        let threshold = values(&[
+                            ("output", ParamValue::Int(0)),
+                            ("detect", ParamValue::Int(1)),
+                            ("level", ParamValue::Int(100)),
+                        ]);
+                        let shown = settle(&mut held, &gpu, &threshold);
+                        assert!(has_marks(&shown), "no marks of the new detection");
+                        assert_ne!(
+                            shown, before,
+                            "the marks of the old grid are still on screen"
+                        );
+                        assert!(
+                            !held.stage.report().incomplete,
+                            "it stopped while incomplete"
+                        );
+                    }
+
+                    /// At 120 fps a key change on the render that arrives at a frame between
+                    /// analyses draws the new marks within the stage's repeats, as a change on
+                    /// a frame already held does.
+                    #[test]
+                    fn key_change_on_arrival_shows() {
+                        let (_turn, gpu) = crate::test_gpu();
+                        let _shared = share_until_drop(&gpu);
+                        let threshold = values(&[
+                            ("output", ParamValue::Int(0)),
+                            ("detect", ParamValue::Int(1)),
+                            ("level", ParamValue::Int(100)),
+                        ]);
+                        let mut held = HeldFrame::held_at(&gpu, 120.0, 11);
+                        let want = settle(&mut held, &gpu, &threshold);
+                        let mut arrived = HeldFrame::held_at(&gpu, 120.0, 10);
+                        write_pixels(&gpu, &arrived.input, &moving_bar()[11]);
+                        arrived.time = 11.0 / 120.0;
+                        let shown = settle(&mut arrived, &gpu, &threshold);
+                        assert_eq!(shown, want, "the marks aren't the held frame's own");
+                        assert!(
+                            !arrived.stage.report().incomplete,
+                            "it stopped while incomplete"
+                        );
+                    }
+
+                    /// Whether an Overlay output shows marks in the default box colour, which
+                    /// the moving bar doesn't contain.
+                    fn has_marks(rgba: &[u8]) -> bool {
+                        rgba.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|p| p[1] == 255 && p[0] < 128)
+                    }
+
+                    /// At 120 fps a held frame between analyses with nothing changed shows its
+                    /// analysis frame's analysis and reports itself complete.
+                    #[test]
+                    fn unchanged_complete() {
+                        let (_turn, gpu) = crate::test_gpu();
+                        let _shared = share_until_drop(&gpu);
+                        let held = HeldFrame::held_at(&gpu, 120.0, 11);
+                        assert!(
+                            !held.stage.report().incomplete,
+                            "it waits with nothing changed"
+                        );
+                    }
+
+                    fn mirrored_swarm() -> ParamValues {
+                        values(&[
+                            ("output", ParamValue::Int(3)),
+                            ("mirror", ParamValue::Bool(true)),
+                            ("level", ParamValue::Int(170)),
+                            ("trail", ParamValue::Int(8)),
+                        ])
+                    }
+                }
             }
         }
 

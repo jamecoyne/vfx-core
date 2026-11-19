@@ -191,6 +191,12 @@ pub struct Report {
     pub gpu_fault: Option<String>,
     /// Whether its tile atlas is full, so it leaves out its oldest windows.
     pub atlas_full: bool,
+    /// Whether the last render drew less than its time and values ask for, because work it
+    /// needs hasn't finished on the GPU or on a thread the effect runs. A render of the same
+    /// time and values may then draw a different picture, so a host that skips unchanged
+    /// renders doesn't skip one after this. The work may never finish, so such a host bounds
+    /// how many it renders. An effect that doesn't set it leaves it false.
+    pub incomplete: bool,
 }
 
 /// A named number an effect found ([`Report::readings`]).

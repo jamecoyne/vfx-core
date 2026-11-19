@@ -367,6 +367,12 @@ impl<P> GridReadback<P> {
         self.ring.forget_submitted();
     }
 
+    /// Whether grid `index` may still be returned: it was submitted, and is neither returned
+    /// nor past returning.
+    pub fn pending(&self, index: u64) -> bool {
+        self.ring.pending(index)
+    }
+
     /// Waits up to `timeout` for the newest submitted grid that hasn't been returned yet,
     /// and returns it. Older grids are freed, and their payloads go to [`Self::take_expired`].
     #[cfg(not(target_arch = "wasm32"))]
