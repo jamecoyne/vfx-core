@@ -266,6 +266,12 @@ pub(crate) struct FaceInputReadback {
     pass: Arc<FaceInputPass>,
     detectors: ReadbackRing<InputTargets>,
     crops: ReadbackRing<InputTargets>,
+    /// Makes every read time out, as a stalled GPU does.
+    #[cfg(test)]
+    pub(crate) times_out: bool,
+    /// The reads asked for.
+    #[cfg(test)]
+    pub(crate) reads: usize,
 }
 
 impl FaceInputReadback {
@@ -275,6 +281,10 @@ impl FaceInputReadback {
             pass,
             detectors: ReadbackRing::new(device.clone()),
             crops: ReadbackRing::new(device),
+            #[cfg(test)]
+            times_out: false,
+            #[cfg(test)]
+            reads: 0,
         }
     }
 
@@ -289,6 +299,13 @@ impl FaceInputReadback {
         inputs: &[ModelInput<'_>],
         timeout: Duration,
     ) -> Result<Vec<u8>, ReadbackError> {
+        #[cfg(test)]
+        {
+            self.reads += 1;
+            if self.times_out {
+                return Err(ReadbackError::Timeout);
+            }
+        }
         let crops = inputs
             .iter()
             .any(|input| matches!(input, ModelInput::Mesh(_)));

@@ -336,6 +336,12 @@ impl GridReadback {
         Ok(finished.map(FinishedGrid::from))
     }
 
+    /// The oldest grid index [`Self::newest_finished`] can still return, as
+    /// [`ReadbackRing::oldest_returnable`] gives it.
+    pub fn oldest_returnable(&self) -> u64 {
+        self.ring.oldest_returnable()
+    }
+
     /// Waits up to `timeout` for the newest submitted grid that hasn't been returned yet,
     /// and returns it. Older grids are dropped.
     #[cfg(not(target_arch = "wasm32"))]

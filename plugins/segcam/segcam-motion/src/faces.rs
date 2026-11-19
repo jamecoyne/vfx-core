@@ -456,11 +456,11 @@ mod live {
     use crate::pixel::{Argb, Channel, View};
     use crate::render::FaceParts;
 
-    type Job = Box<dyn FnOnce() + Send>;
+    pub(super) type Job = Box<dyn FnOnce() + Send>;
 
     /// The queue of the worker thread, started by the first request. Each instance has at most one
     /// request queued, so instances take turns and the queue stays short.
-    fn worker() -> Option<&'static Sender<Job>> {
+    pub(super) fn worker() -> Option<&'static Sender<Job>> {
         static WORKER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
         WORKER
             .get_or_init(|| {
@@ -718,57 +718,60 @@ mod live {
                 ..parts
             };
             // A panic in a broken runtime counts as no faces, so the request still gets an
-            // answer.
-            let find: Box<dyn FnOnce() -> (super::Found, DetectionFrame) + Send> = match frame {
-                AnalysedImage::Pixels(view) => {
-                    let mut pixels: Vec<Argb<C>> = self
-                        .spare_frame
-                        .take()
-                        .and_then(|spare| spare.downcast::<Vec<Argb<C>>>().ok())
-                        .and_then(|spare| Arc::try_unwrap(spare).ok())
-                        .unwrap_or_default();
-                    pixels.clear();
-                    for y in 0..view.height {
-                        pixels.extend_from_slice(view.row(y));
+            // answer. A failed read gives `None`, which leaves the faces held.
+            let find: Box<dyn FnOnce() -> Option<(super::Found, DetectionFrame)> + Send> =
+                match frame {
+                    AnalysedImage::Pixels(view) => {
+                        let mut pixels: Vec<Argb<C>> = self
+                            .spare_frame
+                            .take()
+                            .and_then(|spare| spare.downcast::<Vec<Argb<C>>>().ok())
+                            .and_then(|spare| Arc::try_unwrap(spare).ok())
+                            .unwrap_or_default();
+                        pixels.clear();
+                        for y in 0..view.height {
+                            pixels.extend_from_slice(view.row(y));
+                        }
+                        let (width, height) = (view.width, view.height);
+                        Box::new(move || {
+                            let image = super::packed_image(&pixels, width, height);
+                            let find = || super::find_in(&image, run_parts, cells);
+                            let found = catch_unwind(AssertUnwindSafe(find)).unwrap_or_default();
+                            let pixels = Arc::new(pixels);
+                            Some((
+                                found,
+                                DetectionFrame::Pixels {
+                                    pixels,
+                                    width,
+                                    height,
+                                },
+                            ))
+                        })
                     }
-                    let (width, height) = (view.width, view.height);
-                    Box::new(move || {
-                        let image = super::packed_image(&pixels, width, height);
-                        let find = || super::find_in(&image, run_parts, cells);
-                        let found = catch_unwind(AssertUnwindSafe(find)).unwrap_or_default();
-                        let pixels = Arc::new(pixels);
-                        (
-                            found,
-                            DetectionFrame::Pixels {
-                                pixels,
-                                width,
-                                height,
-                            },
-                        )
-                    })
-                }
-                AnalysedImage::Texture {
-                    face_inputs: None, ..
-                } => return,
-                AnalysedImage::Texture {
-                    copy,
-                    face_inputs: Some(inputs),
-                } => {
-                    let (copy, inputs) = (Arc::clone(copy), Arc::clone(inputs));
-                    Box::new(move || {
-                        let find = || super::find_on_gpu(&copy, &inputs, run_parts, cells);
-                        let found = catch_unwind(AssertUnwindSafe(find)).unwrap_or_default();
-                        (found, DetectionFrame::Texture(copy))
-                    })
-                }
-            };
+                    AnalysedImage::Texture {
+                        face_inputs: None, ..
+                    } => return,
+                    AnalysedImage::Texture {
+                        copy,
+                        face_inputs: Some(inputs),
+                    } => {
+                        let (copy, inputs) = (Arc::clone(copy), Arc::clone(inputs));
+                        Box::new(move || {
+                            let find = || super::find_on_gpu(&copy, &inputs, run_parts, cells);
+                            let found = catch_unwind(AssertUnwindSafe(find))
+                                .unwrap_or_else(|_| Some(super::Found::default()))?;
+                            Some((found, DetectionFrame::Texture(copy)))
+                        })
+                    }
+                };
             let answer = Arc::clone(&self.answer);
             let requested = Arc::clone(&self.requested);
             let job = move || {
                 if Arc::strong_count(&answer) > 1 {
                     let started = Instant::now();
-                    let (found, found_in) = find();
-                    if let Ok(mut answer) = answer.lock() {
+                    if let Some((found, found_in)) = find()
+                        && let Ok(mut answer) = answer.lock()
+                    {
                         *answer = Some(Detection {
                             blobs: found.blobs,
                             parts,
@@ -808,7 +811,6 @@ mod live {
             self.next_bodies = None;
         }
 
-        #[cfg(test)]
         pub fn holds_faces(&self) -> bool {
             self.held.is_some()
         }
@@ -1009,13 +1011,14 @@ const INPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// [`find_in`] in `copy`, an analysed frame's RGBA8 copy. YuNet's and PicoDet's inputs are
 /// made from it on the GPU and read back first, a face's mesh crop when the mesh asks.
+/// Returns `None` when a read failed, so the faces held stay.
 #[cfg(not(target_arch = "wasm32"))]
 fn find_on_gpu(
     copy: &crate::analysed_frame::FrameCopy,
     readback: &std::sync::Mutex<crate::face_inputs::FaceInputReadback>,
     parts: FaceParts,
     cells: usize,
-) -> Found {
+) -> Option<Found> {
     use crate::face_inputs::ModelInput;
 
     let faces = parts.face || parts.eyes || parts.mouth;
@@ -1027,13 +1030,11 @@ fn find_on_gpu(
         inputs.push(ModelInput::PicoDet);
     }
     if inputs.is_empty() {
-        return Found::default();
+        return Some(Found::default());
     }
     let size = copy.size();
     let read = lock_readback(readback).read(&copy.view, size, &inputs, INPUT_TIMEOUT);
-    let Ok(bytes) = read else {
-        return Found::default();
-    };
+    let bytes = read.ok()?;
     let yunet_bytes = if faces {
         3 * segcam_face::yunet::INPUT.pow(2)
     } else {
@@ -1046,8 +1047,10 @@ fn find_on_gpu(
         picodet: parts.body.then_some(picodet),
         copy: &copy.view,
         readback,
+        failed_read: Default::default(),
     };
-    find_in(&frame, parts, cells)
+    let found = find_in(&frame, parts, cells);
+    (!frame.failed_read.into_inner()).then_some(found)
 }
 
 /// Locks `readback` for one read. A read that panicked leaves at most a slot taken, which the
@@ -1070,6 +1073,8 @@ struct GpuModelInputs<'a> {
     picodet: Option<&'a [u8]>,
     copy: &'a vfx_core::wgpu::TextureView,
     readback: &'a std::sync::Mutex<crate::face_inputs::FaceInputReadback>,
+    /// A mesh crop's read failed during this detection.
+    failed_read: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1089,12 +1094,21 @@ impl segcam_face::ModelInputs for GpuModelInputs<'_> {
 
     fn fill_mesh(&self, crop: &segcam_face::mesh::Crop, input: &mut [f32]) -> Option<()> {
         use crate::face_inputs::ModelInput;
+        use std::sync::atomic::Ordering;
 
+        // Each read can wait up to its timeout while the models' lock is held, so after a
+        // failed read this detection's other faces don't read.
+        if self.failed_read.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut readback = lock_readback(self.readback);
         let size = (self.size.0 as u32, self.size.1 as u32);
         let crop = [ModelInput::Mesh(crop)];
-        let bytes = readback.read(self.copy, size, &crop, INPUT_TIMEOUT).ok()?;
-        segcam_face::mesh::fill_input_from_bytes(&bytes, input)
+        let read = readback.read(self.copy, size, &crop, INPUT_TIMEOUT);
+        if read.is_err() {
+            self.failed_read.store(true, Ordering::Relaxed);
+        }
+        segcam_face::mesh::fill_input_from_bytes(&read.ok()?, input)
     }
 }
 
@@ -1294,11 +1308,71 @@ mod tests {
         assert_eq!(reused, [Some((5, 3)), Some((5, 4))]);
     }
 
+    /// A detection on the GPU whose read times out leaves the faces held.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn failed_read_keeps_held_faces() {
+        use crate::face_inputs::tests::{frame_copy, noise};
+        use crate::face_inputs::{FaceInputPass, FaceInputReadback};
+
+        let _gpu_lock = crate::gpu::gpu_test_lock();
+        wait();
+        assert!(runs_on().is_some(), "no face models");
+        let context = crate::gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let size = (64, 36);
+        let copy = std::sync::Arc::new(frame_copy(device, queue, &noise(size), size));
+        let mut readback = FaceInputReadback::new(FaceInputPass::new(device, queue));
+        readback.times_out = true;
+        let inputs = std::sync::Arc::new(std::sync::Mutex::new(readback));
+        let image = AnalysedImage::<u8>::Texture {
+            copy: &copy,
+            face_inputs: Some(&inputs),
+        };
+        let parts = FaceParts {
+            face: true,
+            ..FaceParts::default()
+        };
+        let mut live = LiveFaces::default();
+        live.hold(parts, vec![Blob::default()], 0, 0);
+        live.exchange(image, parts, 1, 1, 0);
+        assert_eq!(live.requests_sent, 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while live.request_out() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the request never ended"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        live.exchange(image, parts, 1, 2, 0);
+        assert_eq!(live.faces_on(2).count(), 1, "the held face went");
+    }
+
+    /// Gives the face worker a job that runs until the returned sender drops, so a request sent
+    /// meanwhile waits in the queue. It returns once the worker has started that job.
+    fn hold_worker() -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let job: live::Job = Box::new(move || {
+            let _ = started.send(());
+            let _ = released.recv();
+        });
+        live::worker()
+            .expect("a face worker")
+            .send(job)
+            .expect("the worker takes jobs");
+        has_started.recv().expect("the worker started the job");
+        release
+    }
+
     /// While the worker is stuck, renders that keep forgetting still queue one copy of the frame.
     #[test]
     fn forgetting_keeps_one_request_queued() {
         let _gpu_lock = crate::gpu::gpu_test_lock();
-        let models = lock_models();
+        wait();
+        assert!(runs_on().is_some(), "no face models");
+        let stuck = hold_worker();
         let pixels = vec![crate::pixel::Argb::<u8>::default(); 16];
         let view = View::from_pixels(&pixels, 4, 4);
         let parts = FaceParts {
@@ -1312,7 +1386,7 @@ mod tests {
             live.exchange(AnalysedImage::Pixels(&view), parts, 1, frame, 0);
         }
         assert_eq!(live.requests_sent, 1);
-        drop(models);
+        drop(stuck);
     }
 
     /// A slow detection holds the next request back, and a quick one doesn't.
@@ -1441,6 +1515,7 @@ mod tests {
             picodet: None,
             copy: &copy.view,
             readback: &readback,
+            failed_read: Default::default(),
         };
         let crop = segcam_face::mesh::Crop {
             centre: (32.0, 18.0),
@@ -1449,6 +1524,42 @@ mod tests {
         };
         let mut input = vec![0.0; 3 * segcam_face::mesh::INPUT.pow(2)];
         assert!(inputs.fill_mesh(&crop, &mut input).is_some(), "no crop");
+    }
+
+    /// After a mesh crop's read fails, the detection's later crops don't read.
+    #[test]
+    fn failed_crop_skips_later_crops() {
+        use segcam_face::ModelInputs;
+
+        use crate::face_inputs::tests::{frame_copy, noise};
+        use crate::face_inputs::{FaceInputPass, FaceInputReadback};
+
+        let _lock = crate::gpu::gpu_test_lock();
+        let context = crate::gpu::test_context();
+        let (device, queue) = (context.swarm.device(), context.swarm.queue());
+        let size = (64, 36);
+        let copy = frame_copy(device, queue, &noise(size), size);
+        let mut readback = FaceInputReadback::new(FaceInputPass::new(device, queue));
+        readback.times_out = true;
+        let readback = std::sync::Mutex::new(readback);
+        let inputs = GpuModelInputs {
+            size: (64, 36),
+            yunet: None,
+            picodet: None,
+            copy: &copy.view,
+            readback: &readback,
+            failed_read: Default::default(),
+        };
+        let crop = segcam_face::mesh::Crop {
+            centre: (32.0, 18.0),
+            size: 30.0,
+            angle: 0.0,
+        };
+        let mut input = vec![0.0; 3 * segcam_face::mesh::INPUT.pow(2)];
+        for _ in 0..4 {
+            assert!(inputs.fill_mesh(&crop, &mut input).is_none(), "a crop");
+        }
+        assert_eq!(lock_readback(&readback).reads, 1);
     }
 
     /// Face Mesh finds the same landmarks, within a pixel, in a crop made on the GPU as in
@@ -1489,6 +1600,7 @@ mod tests {
             picodet: None,
             copy: &copy.view,
             readback: &readback,
+            failed_read: Default::default(),
         };
         let gpu = mesh
             .landmarks(&inputs, &face)
