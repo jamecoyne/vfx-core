@@ -78,12 +78,14 @@ the frame its face was found in, and a slow device detects less often instead of
 
 Resolume and the preview hand frames over one at a time and hold only the current one in full
 (`CpuEffect::frames_held`). Earlier frames survive only as their grids, segments and the
-tiles the pile still draws, so a setting changed live reaches new windows only. A picture that holds
-exactly still counts as one frame (`History::drop_repeat`), and its windows stay until it changes.
+tiles the pile still draws, so a setting changed live reaches new windows only. With pixel input,
+a picture that holds exactly still counts as one frame (`History::drop_repeat`), and its windows
+stay until it changes.
 
-In Resolume on Windows the swarm draws straight into the texture Resolume shows
-(`FrameOut::Texture`), on the device the plugin shares with Resolume. Nothing is read back. The
-output is byte identical to the swarm read back. Overlay and the mattes draw into it the same way.
+In Resolume on Windows and macOS the swarm draws straight into the texture Resolume shows
+(`FrameOut::Texture`), on the device the plugin shares with Resolume. Nothing is read back. With
+pixel input the output is byte identical to the swarm read back. Overlay and the mattes draw into
+it the same way.
 
 A live host can also hand the frame over as a texture (`FrameIn::Texture`; the preview does), so
 segcam draws without copying the frame back to the CPU. This works when the host's output is an
@@ -96,7 +98,19 @@ output shows the newest analysis that has come back:
 - After a start, Overlay doesn't draw boxes and the mattes are empty until the first analysis
   comes back. After a device loss, the analyses kept in RAM draw at once.
 
-Faces still need the pixels on macOS, in the web build and on a software adapter.
+Faces still need the pixels on macOS, in the web build and on a software adapter. With faces on,
+once the face models are loaded, segcam reads the frame's pixels from the texture and analyses
+them as pixel input. Until then a live render draws without faces, on the texture input above.
+Repeats still come from the sampled rows below.
+
+Resolume on macOS hands the frame over as a texture so that a live show doesn't copy every frame
+through the CPU. It does so whenever segcam asks the host to hold none of the earlier frames, with
+faces on or off. The frame comes in through an IOSurface, and its pixels are read only when segcam
+asks for them. A repeated frame is detected from 32 evenly spaced rows at 1080p (scaled by height),
+so a change that touches none of those rows counts as a repeat. The swarm draws frame n with the
+windows of frame n - 1's analysis. The trail (the windows of the last **Trail frames** analyses)
+counts from frame n, so it holds one analysed frame fewer. A source backdrop and live windows (the
+**Live windows** option, windows showing the current frame) show frame n.
 
 ### Device loss
 

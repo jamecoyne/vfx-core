@@ -55,6 +55,7 @@ static int segcam_stream(int argc, char **argv) {
     void *ready = segcam_ready(w, h);
     void *inst = instantiate(w, h);
     segcam_options(inst, mode, custom);
+    if (!strcmp(argv[9], "source")) set(inst, "Swarm backdrop", 1.0f);
     if (!strcmp(argv[9], "resize")) {
         Frame old = frame(29, 17, 32, 32);
         for (int i = 0; i < 5; i++) CHECK(render(inst, &old), "resize prelude failed");

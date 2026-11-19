@@ -902,6 +902,8 @@ impl IncrementalRenderer {
         {
             self.device_lost();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.leave_replaced_device();
         if self.drawer.is_some() {
             return;
         }
@@ -912,6 +914,20 @@ impl IncrementalRenderer {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = coming;
+    }
+
+    /// Drops a healthy drawer once the slot's pipelines are built on another device, as when a
+    /// host shares a new device: the frames it offers are on that one. Until that build is done the
+    /// drawer keeps drawing where it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn leave_replaced_device(&mut self) {
+        let Some(drawer) = &self.drawer else {
+            return;
+        };
+        let current = self.slot_context().try_wait();
+        if current.is_ok_and(|context| !drawer.built_like(&context)) {
+            self.set_drawer(None);
+        }
     }
 
     /// Polls the slot for up to [`next_device_wait`] while a device is opening. It returns
@@ -3009,7 +3025,7 @@ mod tests {
         let size = Some((W, H));
         let tiles = frame_tiles(&motion, size, size, 0, (W, H), false, false);
         let _lock = gpu_test_lock();
-        let dev = own_device();
+        let (_, dev) = own_device();
         let mut pass = crate::swarm_pass::SwarmPass::new(dev.swarm.clone());
         let (current, found_in) = (
             View::from_pixels(&current, W, H),
@@ -3101,14 +3117,27 @@ mod tests {
         assert!(face_detection_calls_in(&mut state, &mut Frames(&frames[..1]), 1, 0) > 0);
     }
 
-    /// A device created for this test ([`gpu::test_context`]).
-    fn own_device() -> Arc<gpu::GpuContext> {
-        Arc::new(gpu::test_context())
+    /// A device created for this test, and the slot context built on it, which a renderer
+    /// drawing there opens its drawers from ([`renderer_in`]).
+    fn own_device() -> (&'static gpu::SlotContext, Arc<gpu::GpuContext>) {
+        let slot_context = gpu::test_slot_context();
+        (slot_context, gpu::wait_for_context(slot_context))
     }
 
-    /// An instance drawing every swarm render on `dev`.
-    fn on_device(dev: &Arc<gpu::GpuContext>) -> IncrementalRenderer {
-        let mut on_gpu = renderer();
+    /// A renderer that opens its drawers from `slot_context`.
+    fn renderer_in(slot_context: &'static gpu::SlotContext) -> IncrementalRenderer {
+        IncrementalRenderer {
+            test_slot_context: Some(slot_context),
+            ..renderer()
+        }
+    }
+
+    /// An instance drawing every swarm render on `dev`, built from `slot_context`.
+    fn on_device(
+        slot_context: &'static gpu::SlotContext,
+        dev: &Arc<gpu::GpuContext>,
+    ) -> IncrementalRenderer {
+        let mut on_gpu = renderer_in(slot_context);
         on_gpu.use_drawer(gpu::Drawer::new(dev.clone()).expect("a drawer on a working device"));
         on_gpu
     }
@@ -3844,13 +3873,13 @@ mod tests {
     #[test]
     fn device_survives_error() {
         let _lock = gpu_test_lock();
-        let dev = own_device();
+        let (slot_context, dev) = own_device();
         let frames = crossing();
         dev.misuse();
         let _ = dev.device.poll(wgpu::PollType::Poll);
         assert_eq!(dev.error_count(), 1, "the error went unreported");
         assert!(dev.lost().is_none(), "an error lost the device");
-        let mut on_gpu = on_device(&dev);
+        let mut on_gpu = on_device(slot_context, &dev);
         render(&mut on_gpu, &frames, 1);
         assert_eq!(drawn(&on_gpu), 1, "the render didn't draw on the GPU");
     }
@@ -3899,9 +3928,9 @@ mod tests {
     #[test]
     fn faulted_cut_fails_render() {
         let _lock = gpu_test_lock();
-        let dev = own_device();
+        let (slot_context, dev) = own_device();
         let frames = crossing();
-        let mut state = on_device(&dev);
+        let mut state = on_device(slot_context, &dev);
         assert!(render_faulting(&mut state, &dev, &frames, 0).is_err());
         assert!(!state.atlas.cut.contains(&0), "the faulted frame stays cut");
     }
@@ -3910,9 +3939,9 @@ mod tests {
     #[test]
     fn new_drawer_cuts_evicted_frame() {
         let _lock = gpu_test_lock();
-        let dev = own_device();
+        let (slot_context, dev) = own_device();
         let frames = crossing();
-        let mut state = on_device(&dev);
+        let mut state = on_device(slot_context, &dev);
         for n in 0..7 {
             render(&mut state, &frames, n);
         }
@@ -3927,9 +3956,9 @@ mod tests {
     #[test]
     fn faulted_cut_recuts_frame() {
         let _lock = gpu_test_lock();
-        let dev = own_device();
+        let (slot_context, dev) = own_device();
         let frames = crossing();
-        let mut state = on_device(&dev);
+        let mut state = on_device(slot_context, &dev);
         for n in 0..7 {
             render(&mut state, &frames, n);
         }
@@ -3942,9 +3971,9 @@ mod tests {
     /// Renders `crossing()` on the GPU while frame 7's readback times out. Returns frame 7's
     /// result and the GPU draws of the frames after it.
     fn render_across_timeout() -> (Result<Vec<Argb<u8>>, RenderError>, Vec<bool>, bool) {
-        let dev = own_device();
+        let (slot_context, dev) = own_device();
         let frames = crossing();
-        let mut on_gpu = on_device(&dev);
+        let mut on_gpu = on_device(slot_context, &dev);
         for n in 0..7 {
             render(&mut on_gpu, &frames, n);
         }
@@ -4028,12 +4057,12 @@ mod tests {
     #[test]
     fn clear_history_keeps_drawer_and_frees_atlas() {
         let _lock = gpu_test_lock();
-        let dev = own_device();
+        let (slot_context, dev) = own_device();
         let frames = crossing();
         let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
         drawer.limit_tile_atlas(64, 64);
         let initial_texels = drawer.atlas_texels().0;
-        let mut on_gpu = renderer();
+        let mut on_gpu = renderer_in(slot_context);
         on_gpu.use_drawer(drawer);
         for n in 0..frames.len() {
             render(&mut on_gpu, &frames, n);
@@ -4068,12 +4097,12 @@ mod tests {
     #[test]
     fn live_full_atlas_drops_oldest_windows_on_gpu() {
         let _lock = gpu_test_lock();
-        let dev = own_device();
+        let (slot_context, dev) = own_device();
         let frames = crossing();
         let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
         // Room for a few frames' tiles, and no more.
         drawer.limit_tile_atlas(64, 2);
-        let mut state = renderer();
+        let mut state = renderer_in(slot_context);
         state.use_drawer(drawer);
         let s = RenderSettings {
             mode: OutputMode::Swarm,
@@ -4111,11 +4140,11 @@ mod tests {
     #[test]
     fn full_atlas_export_draws_every_frame() {
         let _lock = gpu_test_lock();
-        let dev = own_device();
+        let (slot_context, dev) = own_device();
         let frames = crossing();
         let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
         drawer.limit_tile_atlas(64, 2);
-        let mut state = renderer();
+        let mut state = renderer_in(slot_context);
         state.use_drawer(drawer);
         let mut filled = false;
         for n in 0..frames.len() {
@@ -4560,9 +4589,9 @@ mod tests {
     /// Renders `crossing()` with frame 7's canvas over the drawer's readback limit. Returns
     /// frame 7's result and the GPU draws of the frames after it.
     fn render_oversized_frame() -> (Result<Vec<Argb<u8>>, RenderError>, Vec<bool>) {
-        let dev = own_device();
+        let (slot_context, dev) = own_device();
         let frames = crossing();
-        let mut on_gpu = on_device(&dev);
+        let mut on_gpu = on_device(slot_context, &dev);
         for n in 0..7 {
             render(&mut on_gpu, &frames, n);
         }

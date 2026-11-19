@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 
@@ -35,6 +36,24 @@ def premultiply(argb):
     return bytes(result)
 
 
+def lagged_swarm(command, segments, size):
+    """What a live swarm from a texture input shows: the analysis of the frame before, so frame n
+    is the CLI's n - 1, and its trail counts from frame n, one analysed frame fewer. The first
+    frame of a run has none before it and shows its own. A source backdrop would show frame n,
+    which the CLI can't, so it isn't compared here."""
+    command = command.copy()
+    if "--trail" in command:
+        i = command.index("--trail") + 1
+        command[i] = str(int(command[i]) - 1)
+    else:
+        command += ["--trail", "59"]
+    frames = b""
+    for segment in segments:
+        drawn = subprocess.run(command, input=segment, capture_output=True, check=True).stdout
+        frames += drawn[:size] + drawn[:-size]
+    return frames
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", type=Path)
@@ -54,8 +73,13 @@ def main():
         source.write_bytes(raw)
         for mode, name in enumerate(("overlay", "matte", "boxmatte", "swarm")):
             base = [str(args.cli.resolve()), str(width), str(height), "--mode", name, "--straight-alpha"]
-            for variant in ("default",) if args.quick else ("default", "custom", "rewind", "resize"):
+            variants = ["default"] if args.quick else ["default", "custom", "rewind", "resize"]
+            if name == "swarm":
+                variants.append("source")
+            for variant in variants:
                 command = base.copy()
+                if variant == "source":
+                    command += ["--swarm-background", "source"]
                 if variant == "custom":
                     command += ["--sensitivity", "90", "--adaptation", "12.5", "--background", "4",
                                 "--min-size", "0.125", "--max-segments", "8", "--grid", "96",
@@ -65,20 +89,106 @@ def main():
                                      for segment in segments)
                 assert len(reference) == len(raw), "CLI returned the wrong number of frames"
                 expected = premultiply(reference)
+                # The RAM path takes pixels and matches the CLI frame for frame.
+                paths = [("ram", expected)]
+                if name == "swarm" and variant != "source" and sys.platform == "darwin":
+                    paths.append(("texture", premultiply(lagged_swarm(command, segments, size))))
+                # Windows' default path shares the output on Vulkan and still takes the input's
+                # pixels, so it matches the CLI too.
+                if sys.platform == "win32":
+                    paths.append(("default", expected))
                 # Both padded and exact allocations exercise the default settings.
                 for padding in ((0, 1) if variant == "default" else (1,)):
-                    output = directory / "plugin.argb"
-                    subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
-                                    str(width), str(height), str(mode), str(source), str(output),
-                                    str(padding), variant], check=True)
-                    actual = output.read_bytes()
-                    if actual != expected:
-                        first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b), min(len(actual), len(expected)))
-                        raise AssertionError(f"{name}/{variant}/pad={padding}: mismatch at byte {first}, "
-                                             f"frame {first // size}, got {actual[first:first+4]!r}, expected {expected[first:first+4]!r}")
-                    cases += 1
-                    print(f"IDENTICAL {name:8} {variant:7} padded={padding}: {count} frames", flush=True)
+                    for path, want in paths:
+                        output = directory / "plugin.argb"
+                        env = dict(os.environ, VFX_FFGL_PATH="ram") if path == "ram" else None
+                        subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
+                                        str(width), str(height), str(mode), str(source), str(output),
+                                        str(padding), variant], check=True, env=env)
+                        actual = output.read_bytes()
+                        if actual != want:
+                            first = next((i for i, (a, b) in enumerate(zip(actual, want)) if a != b), min(len(actual), len(want)))
+                            raise AssertionError(f"{name}/{variant}/pad={padding}/{path}: mismatch at byte {first}, "
+                                                 f"frame {first // size}, got {actual[first:first+4]!r}, expected {want[first:first+4]!r}")
+                        cases += 1
+                        print(f"IDENTICAL {name:8} {variant:7} padded={padding} {path:7}: {count} frames", flush=True)
+        cases += lagged_marks(args, directory, source, raw, width, height, size)
+        cases += held_swarm(args, directory, raw, width, height, size)
     print(f"{cases} sequences, {cases * count} frames: identical 8-bit premultiplied ARGB")
+
+
+def lagged_marks(args, directory, source, raw, width, height, size):
+    """Overlay and the mattes from a texture input draw the newest analysis that is back over the
+    current frame, which no CLI frame shows. Checked here: the first frame is the CLI's, the
+    mattes move with the subject after it, a run repeats exactly, and it differs from the RAM
+    path's, so the texture path was taken. They
+    would compare exactly if the texture path waited for each frame's grid. Returns the number of
+    sequences checked."""
+    if sys.platform != "darwin":
+        return 0
+    checked = 0
+    for mode, name in enumerate(("overlay", "matte", "boxmatte")):
+        command = [str(args.cli.resolve()), str(width), str(height), "--mode", name, "--straight-alpha"]
+        first = premultiply(subprocess.run(command, input=raw[:size], capture_output=True, check=True).stdout)
+        runs = []
+        for env in (None, None, dict(os.environ, VFX_FFGL_PATH="ram")):
+            output = directory / "plugin.argb"
+            subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
+                            str(width), str(height), str(mode), str(source), str(output), "1", "default"],
+                           check=True, env=env)
+            runs.append(output.read_bytes())
+        assert runs[0][:size] == first, f"{name}/texture: the first frame isn't the CLI's"
+        # A matte is only the marks. The subject is somewhere else in every frame after the
+        # first, so from frame 2 on, when the newest analysis that is back is a later one, no
+        # matte repeats the first. Overlay draws over the current frame, which differs anyway.
+        if name != "overlay":
+            frozen = [n for n in range(2, len(raw) // size) if runs[0][n * size:(n + 1) * size] == first]
+            assert not frozen, f"{name}/texture: frames {frozen} repeat the first, the marks don't move"
+        assert runs[0] == runs[1], f"{name}/texture: two runs differ"
+        assert runs[0] != runs[2], f"{name}/texture: the same as the RAM path, so not drawn from the texture"
+        print(f"IDENTICAL {name:8} default padded=1 texture: first frame, and run to run", flush=True)
+        checked += 1
+    return checked
+
+
+def held_swarm(args, directory, raw, width, height, size):
+    """A clip paused halfway: its last frame comes again and again. A repeat isn't a new frame,
+    so the swarm's windows stay, on the texture path (told by sampled rows) as on the RAM path
+    (told by the whole frame). Returns the number of sequences checked."""
+    assert len(raw) >= 24 * size, "the held sequence needs 24 frames"
+    held = raw[:24 * size] + raw[23 * size:24 * size] * 24
+    source = directory / "held.argb"
+    source.write_bytes(held)
+    paths = [("ram", 23)] + ([("texture", 24)] if sys.platform == "darwin" else [])
+    for path, first_held in paths:
+        output = directory / "plugin.argb"
+        env = dict(os.environ, VFX_FFGL_PATH="ram") if path == "ram" else None
+        subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
+                        str(width), str(height), "3", str(source), str(output), "1", "default"],
+                       check=True, env=env)
+        frames = output.read_bytes()
+        still = frames[first_held * size:(first_held + 1) * size]
+        assert any(still[i] for i in range(0, size, 4)), f"held/{path}: no windows on the held frame"
+        for n in range(first_held + 1, 48):
+            assert frames[n * size:(n + 1) * size] == still, f"held/{path}: frame {n} changed while held"
+        print(f"IDENTICAL swarm    held    padded=1 {path:7}: frames {first_held} to 47 stay", flush=True)
+    if sys.platform != "darwin":
+        return len(paths)
+    # Time runs back at frame 24 onto the held picture: the history starts over with it, so the
+    # texture path draws what the RAM path draws. Overlay shows the frame itself, which a
+    # history left empty would not.
+    runs = {}
+    for path in ("ram", "texture"):
+        output = directory / "plugin.argb"
+        env = dict(os.environ, VFX_FFGL_PATH="ram") if path == "ram" else None
+        subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
+                        str(width), str(height), "0", str(source), str(output), "1", "rewind"],
+                       check=True, env=env)
+        runs[path] = output.read_bytes()[24 * size:]
+    assert any(runs["ram"][i] for i in range(0, size, 4)), "rewound held: an empty picture on the RAM path"
+    assert runs["texture"] == runs["ram"], "rewound held: the texture path differs from the RAM path"
+    print("IDENTICAL overlay  rewound held padded=1 texture: frames 24 to 47 as on the RAM path", flush=True)
+    return len(paths) + 1
 
 
 if __name__ == "__main__":
