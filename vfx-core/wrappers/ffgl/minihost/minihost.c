@@ -1053,7 +1053,6 @@ static void case_gpu_wait(void) {
  * a new device is up, renders go on across it without waiting for the open, and the effect draws on
  * the new device. A panic there fails a render and starts the effect over. */
 static void segcam_device_reopen(void) {
-    _putenv_s("SEGCAM_GPU", "1");
     _putenv_s("VFX_FFGL_LOSE_DEVICE_IN_PRESENT", "30");
     int w = 1920, h = 1080;
     void *inst = instantiate(w, h);
@@ -1198,8 +1197,10 @@ int main(int argc, char **argv) {
     }
 #endif
     if (segcam && (!strcmp(only, "segcam") || !strcmp(only, "all") || !strcmp(only, "segcam-timing"))) {
+        void *ready = segcam_ready(64, 48);
         if (strcmp(only, "segcam-timing")) { case_segcam(); case_state(); }
         if (strcmp(only, "segcam")) segcam_timing();
+        call(DEINSTANTIATE_GL, u(0), ready);
         printf("segcam: %d failure(s)\n", failures);
         call(DEINITIALISE, u(0), NULL);
         return failures ? 1 : 0;

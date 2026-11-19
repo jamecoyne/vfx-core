@@ -280,11 +280,9 @@ fn matte_is_opaque_only_on_motion() {
     );
 }
 
-/// An instance that draws the swarm on the process's device.
+/// An instance that draws on the process's device.
 fn renderer() -> IncrementalRenderer {
-    let mut renderer = IncrementalRenderer::default();
-    renderer.use_gpu(true);
-    renderer
+    IncrementalRenderer::default()
 }
 
 fn swarm_settings() -> RenderSettings {

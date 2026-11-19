@@ -26,7 +26,7 @@ Always the first four. Overlay is the core effect, Swarm the mode. Runs compared
 | overlay faces | overlay, plus Face, Eyes, Mouth and Body |
 | show | Output Swarm, Detect Motion, Background 16, Trail 24, Swarm max tiles 100, backdrop Transparent, no face parts |
 | show faces | show, plus Face, Eyes, Mouth and Body |
-| 1.1 look | show faces with Background 64 and Trail 120, analysing at 1.1's rate from the clip's frame rate: `RenderSettings::segcam_1_1_preset`, in the CLI `--preset 1.1 --fps RATE --keep` |
+| 1.1 look | show faces with Background 64 and Trail 120, analysing at 1.1's rate from the clip's frame rate: `RenderSettings::segcam_1_1_preset`, in the CLI `--preset 1.1 --fps RATE` |
 
 A host that gives no frame rate (Resolume) analyses every frame, so its 1.1 look rows say so.
 
@@ -69,20 +69,20 @@ Linux the GPUs `lspci` lists.
 - Also report fps or renders a second, and whether every frame matched its reference: the last
   release's output (until `v1.0.0`, the CLI at the previous merge on `main`) on the same adapter.
 - Depth: 8 bit for Resolume and After Effects, float for Resolve, both offline.
-- The machine column names the CPU, the GPU, the GPU driving the display, the driver, the OS and the
-  host's version.
+- The machine list above the table names the CPU, the GPU, the GPU driving the display, the
+  driver and the OS. The host column names the host's version.
 
 ## Table
 
+Machines:
+- i7-12700K: 12th Gen Intel Core i7-12700K, NVIDIA GeForce RTX 4070 (display, 621.01), Intel UHD
+  Graphics 770 (32.0.101.7092), NVIDIA GeForce RTX 3070 (621.01), Windows 11 Pro 26300.
+- Apple M4: 10 CPU cores, 10 GPU cores, 24 GB, macOS 27.2.1.
+- Ryzen 5 3600: RX 5700 XT 50th Anniversary (display), AMD 26.10.1, Windows 10 22H2.
+
 | Machine | Host | Preset | Depth | Path | First 40 median | Past 40 median | p95 | fps or renders/s | Matches |
 |---|---|---|---|---|---|---|---|---|---|
-| 12th Gen Intel Core i7-12700K, NVIDIA GeForce RTX 4070 (display, 621.01), Intel UHD Graphics 770 (32.0.101.7092), NVIDIA GeForce RTX 3070 (621.01), Windows 11 Pro 26300 | CLI | overlay | 8 bit | CPU, fresh, 600 of 600 frames | 35.8 ms | 36.6 ms | 38.0 ms | 27.4 fps | no reference |
-| same | CLI | overlay | float | CPU, fresh, 600 of 600 frames | 53.4 ms | 55.1 ms | 60.7 ms | 18.1 fps | no reference |
-| same | CLI | overlay | 8 bit | CPU, kept, 600 of 600 frames | 14.6 ms | 14.9 ms | 15.9 ms | 66.9 fps | the fresh rows, 300 of 300 |
-| same | CLI | overlay | float | CPU, kept, 600 of 600 frames | 20.1 ms | 20.9 ms | 22.5 ms | 47.8 fps | the fresh rows, 300 of 300 |
-| same | CLI | overlay faces | 8 bit | CPU, kept, 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 18.3 ms | 20.3 ms | 27.9 ms | 49.3 fps | no reference |
-| same | CLI | overlay faces | float | CPU, kept, 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 25.5 ms | 27.0 ms | 33.9 ms | 37.0 fps | no reference |
-| same | CLI | show | 8 bit | GPU (NVIDIA GeForce RTX 4070), 598 of 600 frames, CPU 2 frames | 15.5 ms | 15.6 ms | 18.3 ms | 64.0 fps | no reference |
+| i7-12700K | CLI | show | 8 bit | GPU (NVIDIA GeForce RTX 4070), 598 of 600 frames, CPU 2 frames | 15.5 ms | 15.6 ms | 18.3 ms | 64.0 fps | no reference |
 | same | CLI | show | float | GPU (NVIDIA GeForce RTX 4070), 598 of 600 frames, CPU 2 frames | 22.1 ms | 23.6 ms | 31.6 ms | 42.4 fps | no reference |
 | same | CLI | show faces | 8 bit | GPU (NVIDIA GeForce RTX 4070), 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 20.9 ms | 21.8 ms | 36.9 ms | 45.9 fps | no reference |
 | same | CLI | show faces | float | GPU (NVIDIA GeForce RTX 4070), 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 30.1 ms | 34.4 ms | 58.3 ms | 29.1 fps | no reference |
@@ -90,15 +90,15 @@ Linux the GPUs `lspci` lists.
 | same | CLI | show | float | GPU (Intel UHD Graphics 770), 598 of 600 frames, CPU 2 frames | 24.9 ms | 27.9 ms | 35.5 ms | 35.9 fps | no reference |
 | same | CLI | show faces | 8 bit | GPU (Intel UHD Graphics 770), 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 23.9 ms | 24.7 ms | 42.9 ms | 40.5 fps | no reference |
 | same | CLI | show faces | float | GPU (Intel UHD Graphics 770), 600 of 600 frames, faces on DirectML 0 (NVIDIA GeForce RTX 4070) | 36.0 ms | 38.2 ms | 69.2 ms | 26.2 fps | no reference |
-| Apple M4, 10 CPU cores, 10 GPU cores, 24 GB, macOS 27.2.1 | CLI | show | 8 bit | GPU (Apple M4), 600 of 600 frames | 8.2 ms | 8.6 ms | 11.9 ms | 116.2 fps | no reference |
+| Apple M4 | CLI | show | 8 bit | GPU (Apple M4), 600 of 600 frames | 8.2 ms | 8.6 ms | 11.9 ms | 116.2 fps | no reference |
 | same | CLI | show | float | GPU (Apple M4), 600 of 600 frames | 11.6 ms | 11.5 ms | 17.1 ms | 87.1 fps | no reference |
 | same | CLI | show faces | 8 bit | GPU (Apple M4), 600 of 600 frames, faces on Vision | 16.1 ms | 13.3 ms | 24.1 ms | 75.5 fps | no reference |
 | same | CLI | show faces | float | GPU (Apple M4), 600 of 600 frames, faces on Vision | 21.4 ms | 17.5 ms | 30.9 ms | 57.1 fps | no reference |
-| Ryzen 5 3600, RX 5700 XT 50th Anniversary (display), AMD 26.10.1, Windows 10 22H2 | Resolume Avenue 7.28.1 | show faces at Trail 60 | 8 bit | GPU, output through RAM | not split out | 32.7 ms | 45.6 ms | 26.7 fps | |
+| Ryzen 5 3600 | Resolume Avenue 7.28.1 | show faces at Trail 60 | 8 bit | GPU, output through RAM | not split out | 32.7 ms | 45.6 ms | 26.7 fps | |
 | same | Resolume Avenue 7.28.1 | show faces at Trail 60 | 8 bit | GPU, output kept on the GPU | not split out | 28.9 ms | 41.4 ms | 30.0 fps | the swarm read back, byte for byte (`tests/texture_output.rs`) |
 
 CLI rows: the benchmark clip (H.264, 1080p, 59.94 fps), frames 0 to 299, two runs pooled, printed by
-`cargo vfx bench`. The first two rows ran with `SEGCAM_GPU=0`, which renders every frame fresh. Faces run on DirectML on the RTX 4070. A GPU row's
+`cargo vfx bench`. Faces run on DirectML on the RTX 4070. A GPU row's
 CPU frames are each run's frame 0, which has no windows yet.
 
 Resolume rows: the #26 clip, an 8 s 720p pan over the Apollo 11 crew photo looping in a 1080p
@@ -200,8 +200,6 @@ On an Apple M4 (10 GPU cores, Metal, macOS 27.2.1), the same bench:
 | float | 591 | 47.79 | 2.66 ms |
 
 Into an RGBA8 frame on the M4: 0.49 ms at 49 windows, 1.38 ms at 591.
-
-When a Swarm render has no windows, the CPU draws its backdrop and nothing is read back.
 
 `tests/gpu.rs` allows 1 pixel in 10,000, at least 4, off by over half a level. The 1080p clip's
 cases measured at most 8 of 2,073,600 on an RTX 4070.

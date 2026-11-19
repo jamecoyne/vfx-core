@@ -27,7 +27,7 @@ cargo build --release -p segcam-motion --features ofx
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     removal_run() {
-      SEGCAM_GPU=1 WGPU_ADAPTER_NAME="Microsoft Basic Render Driver" WGPU_BACKEND=dx12 \
+      WGPU_ADAPTER_NAME="Microsoft Basic Render Driver" WGPU_BACKEND=dx12 \
         "$host" "$plugin" "$SEGCAM_TEST_DIR/input-0.argb" "$SEGCAM_TEST_DIR/$1.argb" 3 8 1 0 "${2:-4}"
     }
     # Both runs have to draw on the GPU, and the removal has to meet a draw there, or the

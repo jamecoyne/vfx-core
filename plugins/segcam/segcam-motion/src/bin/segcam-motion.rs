@@ -32,7 +32,6 @@ const USAGE: &str = "usage: segcam-motion WIDTH HEIGHT [options] < argb-frames >
   --trail frames  --max-tiles n         (60, 100)
   --preset 1.1                          (segcam 1.1's look; later options change it)
   --fps rate                            (the clip's; sets how often it analyses)
-  --keep                                (keep work between frames on the CPU too)
   --detect motion|threshold|faces       (motion)
   --face  --eyes  --mouth  --body       (off; segcam-face's models)
   --level 0..255  --auto-level  --invert   (170; threshold)
@@ -136,26 +135,19 @@ fn parse(args: &[String]) -> Option<(i32, i32, RenderSettings)> {
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let float = args.iter().any(|a| a == "--float");
-    let kept = args.iter().any(|a| a == "--keep");
-    args.retain(|a| a != "--float" && a != "--keep");
+    args.retain(|a| a != "--float");
     let Some((width, height, settings)) = parse(&args) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
 
-    // The GPU's state is kept between frames, which renders the same frames as a cold render.
-    // Waiting for the device here puts every frame on it. Without a device Swarm fails, and
-    // the other outputs draw on the CPU.
-    let opened = segcam_motion::gpu::enabled_by_env().then(segcam_motion::gpu::status);
-    if let Some(Err(why)) = &opened {
+    // Every render fails until segcam's device is open, so the CLI waits for it before the
+    // first frame.
+    if let Err(why) = segcam_motion::gpu::status() {
         eprintln!("segcam-motion: no GPU: {why}");
+        return ExitCode::FAILURE;
     }
-    let gpu = matches!(opened, Some(Ok(()))).then(|| {
-        let mut state = IncrementalRenderer::default();
-        state.use_gpu(true);
-        state
-    });
-    let state = gpu.or_else(|| kept.then(IncrementalRenderer::default));
+    let state = IncrementalRenderer::default();
     if float {
         run::<f32>(width, height, settings, state)
     } else {
@@ -167,7 +159,7 @@ fn run<C: Depth>(
     width: i32,
     height: i32,
     settings: RenderSettings,
-    mut kept: Option<IncrementalRenderer>,
+    mut state: IncrementalRenderer,
 ) -> ExitCode {
     let pixels = width as usize * height as usize;
     let keep = segcam_motion::previous_frames_needed(&settings) as usize + 1;
@@ -175,7 +167,7 @@ fn run<C: Depth>(
         frames: VecDeque::new(),
         width,
         height,
-        fixed: kept.is_some(),
+        fixed: true,
     };
     let mut out = vec![Argb::<C>::default(); pixels];
     let (mut stdin, mut stdout) = (io::stdin().lock(), io::stdout().lock());
@@ -201,22 +193,15 @@ fn run<C: Depth>(
             ring.frames.pop_front();
         }
 
-        // Like After Effects: every frame rendered from scratch out of the frames before it,
-        // unless the work is kept, which renders the same.
         let count = ring.frames.len();
         let mut view = ViewMut::from_pixels(&mut out, width, height);
-        let rendered = match &mut kept {
-            Some(state) => state.render_frame(&settings, &mut ring, count, frame, &mut view),
-            None => segcam_motion::render(&settings, &mut ring, count, frame, &mut view),
-        };
+        let rendered = state.render_frame(&settings, &mut ring, count, frame, &mut view);
         if let Err(e) = rendered {
             eprintln!("segcam-motion: frame {frame}: {e}");
             return ExitCode::FAILURE;
         }
 
-        if let Some(state) = &kept
-            && state.last_draw_on_gpu()
-        {
+        if state.last_draw_on_gpu() {
             on_gpu += 1;
             if let Some(drawer) = state.drawer() {
                 let info = drawer.adapter();
@@ -234,12 +219,11 @@ fn run<C: Depth>(
         frame += 1;
     }
     // `cargo vfx bench` reads the path from here.
-    let how = if kept.is_some() { "kept" } else { "fresh" };
     let adapter = if on_gpu > 0 {
         format!(" ({adapter})")
     } else {
         String::new()
     };
-    eprintln!("segcam-motion: {frame} frames, {how}, {on_gpu} on the GPU{adapter}");
+    eprintln!("segcam-motion: {frame} frames, kept, {on_gpu} on the GPU{adapter}");
     ExitCode::SUCCESS
 }

@@ -1,8 +1,8 @@
-//! Segcam following a host's device through a loss: on the CPU while the shared device is lost,
-//! with no device of its own, then drawing into frames on the device the host shares next. Its
-//! own test binary, since it shares devices for the whole process. The loss is `destroy()`,
-//! which goes another way through wgpu than a real loss. Ignored except on macOS, where CI has
-//! a hardware adapter.
+//! Segcam following a host's device through a loss: its renders fail while the shared
+//! device is lost, with no device of its own, then it draws into frames on the device
+//! the host shares next. Its own test binary, since it shares devices for the whole
+//! process. The loss is `destroy()`, which goes another way through wgpu than a real
+//! loss. Ignored except on macOS, where CI has a hardware adapter.
 
 use std::time::{Duration, Instant};
 
@@ -92,7 +92,7 @@ fn host_device_loss_waits_for_next_shared_device() {
     first.share();
     segcam_motion::gpu::status().expect("segcam draws on the shared device");
 
-    let mut effect = SegcamMotion::with_gpu(true);
+    let mut effect = SegcamMotion::default();
     let mut params = ParamValues::new(effect.params());
     for (name, value) in [
         ("output", ParamValue::Int(3)),

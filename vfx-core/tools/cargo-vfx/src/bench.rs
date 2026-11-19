@@ -70,7 +70,7 @@ const PRESETS: [(&str, &[&str]); 5] = [
             "--body",
         ],
     ),
-    ("1.1 look", &["--preset", "1.1", "--keep"]),
+    ("1.1 look", &["--preset", "1.1"]),
 ];
 const DEPTHS: [(&str, &[&str]); 2] = [("8 bit", &[]), ("float", &["--float"])];
 
@@ -226,7 +226,7 @@ impl Row {
         cmd.args([width.to_string(), height.to_string()])
             .args(preset_args)
             .args(depth_args);
-        if preset_args.contains(&"--keep") {
+        if preset_args.contains(&"--preset") {
             cmd.args(["--fps", rate]);
         }
 

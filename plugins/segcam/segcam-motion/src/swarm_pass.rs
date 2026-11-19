@@ -1,6 +1,7 @@
-//! The swarm drawn with render passes, which every device has: WebGL2 has no
+//! Every output drawn with render passes, which every device has: WebGL2 has no
 //! compute shaders. One instanced quad per window samples its tile and title
-//! bar from texture atlases.
+//! bar from texture atlases. Overlay and the mattes come from
+//! [`crate::output_pass`] and go through the same targets and readback.
 
 use std::fmt;
 use std::pin::Pin;
@@ -16,6 +17,8 @@ use vfx_core::wgpu;
 use web_time::Instant;
 
 use crate::chrome;
+use crate::font;
+use crate::output_pass::{Backdrop, MARK_ATTRIBUTES, MarkInstance, Marks};
 use crate::pixel::{Argb, Channel, View, ViewMut};
 use crate::render::{RenderSettings, SwarmBackground};
 use crate::swarm::{ShadowKernel, SwarmMetrics, Tile, TitleBar, window_rect};
@@ -26,6 +29,8 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 const STRAIGHT: u32 = 1;
 const MIRRORED: u32 = 2;
 const LIVE_WINDOWS: u32 = 4;
+const MARKS: u32 = 8;
+const MASKED: u32 = 16;
 
 #[derive(Debug)]
 pub enum DrawError {
@@ -39,7 +44,7 @@ pub enum DrawError {
     NoReadback,
     /// The queue had no staging memory for the frame.
     NoStagingMemory,
-    /// A browser can't wait for a readback, so the swarm draws there only into the host's
+    /// A browser can't wait for a readback, so segcam draws there only into the host's
     /// texture of the canvas's size on the same device.
     NoReadbackInBrowser,
     /// The canvas is larger than the device's largest texture.
@@ -61,7 +66,7 @@ impl fmt::Display for DrawError {
             Self::NoStagingMemory => write!(f, "no staging memory for the frame"),
             Self::NoReadbackInBrowser => write!(
                 f,
-                "a browser can't read the swarm back; it draws only into the host's texture"
+                "a browser can't read a draw back; segcam draws only into the host's texture"
             ),
             Self::CanvasTooLarge {
                 width,
@@ -85,6 +90,15 @@ pub enum Occlusion {
     /// Opaque window bodies go into a depth buffer first, newest first, and
     /// the depth test rejects whatever they cover.
     Depth,
+}
+
+/// What a draw puts on the canvas.
+pub enum Layers<'m, W> {
+    /// The swarm's windows, visible tiles oldest first, kept from overdraw as the
+    /// [`Occlusion`] says.
+    Windows(W, Occlusion),
+    /// Overlay or a matte.
+    Marks(&'m Marks),
 }
 
 /// The format windows are blended in.
@@ -559,6 +573,9 @@ struct Globals {
     opacity: f32,
     edge_shade: f32,
     _padding: u32,
+    mask_size: [i32; 2],
+    /// WebGL2 binds uniforms in steps of 16 bytes.
+    _tail: [u32; 2],
 }
 
 /// Must match `WindowInstance` in swarm_pass.wgsl.
@@ -580,6 +597,17 @@ struct Compose {
     window: wgpu::RenderPipeline,
 }
 
+/// The pipelines that draw Overlay or a matte into a target of one format.
+struct MarkCompose {
+    format: wgpu::TextureFormat,
+    backdrop: wgpu::RenderPipeline,
+    marks: wgpu::RenderPipeline,
+}
+
+const WINDOW_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    0 => Sint32x4, 1 => Sint32x4, 2 => Sint32x4, 3 => Sint32x4, 4 => Uint32
+];
+
 /// The pipeline that writes the composite out in one format and layout.
 struct Output {
     format: wgpu::TextureFormat,
@@ -596,8 +624,11 @@ pub struct SwarmPipelines {
     draw_layout: wgpu::BindGroupLayout,
     composed_layout: wgpu::BindGroupLayout,
     compose: Mutex<Vec<Arc<Compose>>>,
+    marks: Mutex<Vec<Arc<MarkCompose>>>,
     outputs: Mutex<Vec<Arc<Output>>>,
     cut: TileCut,
+    /// [`font::atlas`], which Overlay's labels read.
+    glyphs: wgpu::TextureView,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -626,6 +657,46 @@ fn own_composite(device: &wgpu::Device, depth: u32) -> Composite {
     }
 }
 
+/// What Overlay and the mattes are drawn in at `depth`: the host's 8 bits, or 32-bit
+/// float, which holds 16-bit and float pixels exactly. Nothing is blended, so the device
+/// doesn't need float blending.
+fn marks_composite(depth: u32) -> Composite {
+    match depth {
+        0 => Composite::Unorm8,
+        _ => Composite::Float,
+    }
+}
+
+/// [`font::atlas`] as an `R8Unorm` texture.
+fn glyph_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let size = wgpu::Extent3d {
+        width: font::ATLAS_WIDTH as u32,
+        height: font::GLYPH_HEIGHT as u32,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("segcam glyph atlas"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        &font::atlas(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size.width),
+            rows_per_image: None,
+        },
+        size,
+    );
+    texture.create_view(&Default::default())
+}
+
 /// The format and fragment entry point that write a canvas of `depth` as the
 /// host stores it.
 fn host_output(depth: u32) -> (wgpu::TextureFormat, &'static str) {
@@ -639,9 +710,13 @@ fn host_output(depth: u32) -> (wgpu::TextureFormat, &'static str) {
 
 impl SwarmPipelines {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Arc<Self> {
+        let source = concat!(
+            include_str!("swarm_pass.wgsl"),
+            include_str!("output_pass.wgsl")
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("segcam swarm pass"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("swarm_pass.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         use wgpu::TextureSampleType::{Float, Uint};
         use wgpu::TextureViewDimension::{D2, D2Array};
@@ -674,6 +749,9 @@ impl SwarmPipelines {
                 texture(3, unfiltered, D2),
                 texture(4, unfiltered, D2),
                 texture(5, Uint, D2),
+                texture(6, unfiltered, D2),
+                texture(7, unfiltered, D2),
+                texture(8, unfiltered, D2),
             ],
         });
         let composed_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -687,8 +765,10 @@ impl SwarmPipelines {
             draw_layout,
             composed_layout,
             compose: Mutex::new(Vec::new()),
+            marks: Mutex::new(Vec::new()),
             outputs: Mutex::new(Vec::new()),
             cut: TileCut::new(device),
+            glyphs: glyph_atlas(device, queue),
         })
     }
 
@@ -697,6 +777,7 @@ impl SwarmPipelines {
     pub fn prepare<C: Channel>(&self) {
         let depth = depth_index::<C>();
         self.compose(own_composite(&self.device, depth).format());
+        self.mark_compose(marks_composite(depth).format());
         let (format, entry) = host_output(depth);
         self.output(format, entry);
     }
@@ -712,10 +793,11 @@ impl SwarmPipelines {
         }
     }
 
+    /// A pipeline drawing one instance a row of `instances`, or none without them.
     fn pipeline(
         &self,
         (vertex, fragment): (&str, &str),
-        instanced: bool,
+        instances: Option<(&[wgpu::VertexAttribute], usize)>,
         format: wgpu::TextureFormat,
         blend: Option<wgpu::BlendState>,
         depth_buffer: Option<(wgpu::CompareFunction, bool)>,
@@ -733,14 +815,12 @@ impl SwarmPipelines {
                 bind_group_layouts: groups,
                 immediate_size: 0,
             });
-        const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-            0 => Sint32x4, 1 => Sint32x4, 2 => Sint32x4, 3 => Sint32x4, 4 => Uint32
-        ];
-        let instances = [Some(wgpu::VertexBufferLayout {
-            array_stride: size_of::<WindowInstance>() as u64,
+        let buffers = instances.map(|(attributes, stride)| wgpu::VertexBufferLayout {
+            array_stride: stride as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &ATTRIBUTES,
-        })];
+            attributes,
+        });
+        let buffers = [buffers];
         self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(fragment),
@@ -749,7 +829,7 @@ impl SwarmPipelines {
                     module: &self.module,
                     entry_point: Some(vertex),
                     compilation_options: Default::default(),
-                    buffers: if instanced { &instances } else { &[] },
+                    buffers: if buffers[0].is_some() { &buffers } else { &[] },
                 },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: depth_buffer.map(|(compare, write)| wgpu::DepthStencilState {
@@ -782,29 +862,54 @@ impl SwarmPipelines {
         }
         use wgpu::CompareFunction::{Always, Less};
         let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let windows = Some((&WINDOW_ATTRIBUTES[..], size_of::<WindowInstance>()));
         let compose = Arc::new(Compose {
             format,
             backdrop: self.pipeline(
                 ("vs_fullscreen", "fs_backdrop"),
-                false,
+                None,
                 format,
                 None,
                 Some((Always, false)),
             ),
             body: self.pipeline(
                 ("vs_body", "fs_body"),
-                true,
+                windows,
                 format,
                 None,
                 Some((Less, true)),
             ),
             window: self.pipeline(
                 ("vs_window", "fs_window"),
-                true,
+                windows,
                 format,
                 over,
                 Some((Less, false)),
             ),
+        });
+        made.push(compose.clone());
+        compose
+    }
+
+    /// The marks draw in the order given and replace what is under them. They share the
+    /// windows' render pass, so they take its depth buffer and never test against it.
+    fn mark_compose(&self, format: wgpu::TextureFormat) -> Arc<MarkCompose> {
+        let mut made = lock(&self.marks);
+        if let Some(compose) = made.iter().find(|c| c.format == format) {
+            return compose.clone();
+        }
+        let untested = Some((wgpu::CompareFunction::Always, false));
+        let marks = Some((&MARK_ATTRIBUTES[..], size_of::<MarkInstance>()));
+        let compose = Arc::new(MarkCompose {
+            format,
+            backdrop: self.pipeline(
+                ("vs_fullscreen", "fs_marks_backdrop"),
+                None,
+                format,
+                None,
+                untested,
+            ),
+            marks: self.pipeline(("vs_mark", "fs_mark"), marks, format, None, untested),
         });
         made.push(compose.clone());
         compose
@@ -819,7 +924,7 @@ impl SwarmPipelines {
         let output = Arc::new(Output {
             format,
             entry,
-            pipeline: self.pipeline(("vs_fullscreen", entry), false, format, None, None),
+            pipeline: self.pipeline(("vs_fullscreen", entry), None, format, None, None),
         });
         made.push(output.clone());
         output
@@ -910,8 +1015,22 @@ impl FrameTexture {
     }
 }
 
+/// What one draw's compose pass records.
+enum Content {
+    Windows(Occlusion),
+    Marks(Backdrop),
+}
+
+/// A texture of the motion matte, with its size.
+struct MaskTexture {
+    size: (u32, u32),
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 /// One draw's uploads, ready for its passes.
 struct Draw {
+    content: Content,
     bind: wgpu::BindGroup,
     instances: wgpu::Buffer,
     count: u32,
@@ -921,7 +1040,7 @@ struct Draw {
     clear: wgpu::Color,
 }
 
-/// Draws the swarm with render passes only. Per effect instance: it holds the
+/// Draws every output with render passes only. Per effect instance: it holds the
 /// atlases and the textures of the last canvas.
 pub struct SwarmPass {
     shared: Arc<SwarmPipelines>,
@@ -934,9 +1053,13 @@ pub struct SwarmPass {
     /// The shadow's corner table, with the scale it was made for.
     corner: Option<(f64, wgpu::TextureView)>,
     frame: Option<FrameTexture>,
-    /// Bound where a draw reads no frame of that kind.
+    /// The motion mask of the last Motion matte, and where the canvas samples it.
+    mask: Option<MaskTexture>,
+    mask_samples: Option<MaskTexture>,
+    /// Bound where a draw doesn't read a frame of that kind, or doesn't read a mask.
     no_frame: wgpu::TextureView,
     no_frame_16: wgpu::TextureView,
+    no_samples: wgpu::TextureView,
     targets: Option<Targets>,
     /// Windows oldest first, then the same newest first.
     instances: Option<(wgpu::Buffer, u64)>,
@@ -1010,9 +1133,12 @@ impl SwarmPass {
             atlases: Arc::new(Mutex::new(Atlases { tiles, bars })),
             no_frame: placeholder(F::Rgba8Unorm),
             no_frame_16: placeholder(F::Rgba16Uint),
+            no_samples: placeholder(F::Rg32Float),
             composite: None,
             corner: None,
             frame: None,
+            mask: None,
+            mask_samples: None,
             targets: None,
             instances: None,
             readback_timeout: Duration::from_secs(1),
@@ -1250,22 +1376,20 @@ impl SwarmPass {
         [atlases.tiles.usage(), atlases.bars.usage()]
     }
 
-    /// Draws the swarm of `windows` (visible tiles, oldest first) into `out`,
-    /// as [`crate::gpu::Drawer::draw_swarm`] does. `frame` is the current
-    /// frame, for the source backdrop and live windows.
+    /// Draws `layers` into `out` and waits for the readback. `frame` is the current frame,
+    /// for the backdrop, live windows and the marks that show it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn draw<'t, C: Channel>(
         &mut self,
         out: &mut ViewMut<C>,
-        windows: impl IntoIterator<Item = (&'t Tile, Slot)>,
+        layers: Layers<'_, impl IntoIterator<Item = (&'t Tile, Slot)>>,
         frame: Option<&View<C>>,
         s: &RenderSettings,
         shadow: &ShadowKernel,
-        occlusion: Occlusion,
     ) -> Result<DrawTime, DrawError> {
         let started = Instant::now();
         let size = (out.width, out.height);
-        let submitted = self.submit(size, windows, frame, s, shadow, occlusion)?;
+        let submitted = self.submit(size, layers, frame, s, shadow)?;
         let submit = started.elapsed();
 
         let mapped = self.wait_for_readback(submitted);
@@ -1322,25 +1446,24 @@ impl SwarmPass {
         readback.copy_into(out)
     }
 
-    /// Submits the draw of `windows` over a canvas of `(w, h)` at depth `C`,
+    /// Submits the draw of `layers` over a canvas of `(w, h)` at depth `C`,
     /// with its output copied into [`Self::readback`].
     pub fn submit<'t, C: Channel>(
         &mut self,
         (w, h): (i32, i32),
-        windows: impl IntoIterator<Item = (&'t Tile, Slot)>,
+        layers: Layers<'_, impl IntoIterator<Item = (&'t Tile, Slot)>>,
         frame: Option<&View<C>>,
         s: &RenderSettings,
         shadow: &ShadowKernel,
-        occlusion: Occlusion,
     ) -> Result<wgpu::SubmissionIndex, DrawError> {
         let depth = depth_index::<C>();
         let shared = self.shared.clone();
-        let compose = shared.compose(self.composite_at(depth).format());
         let (format, entry) = host_output(depth);
         let output = shared.output(format, entry);
-        let draw = self.prepare_draw((w, h), windows, frame, s, shadow)?;
+        let draw = self.prepare_draw((w, h), layers, frame, s, shadow)?;
+        let composite = self.composite_format(depth, &draw.content);
         let size = (w as u32, h as u32);
-        self.ensure_targets(size, compose.format);
+        self.ensure_targets(size, composite);
         self.ensure_readback(format);
         let targets = self.targets.as_ref().expect("ensure_targets made them");
         let readback = targets.readback.as_ref().expect("ensure_readback made it");
@@ -1349,13 +1472,13 @@ impl SwarmPass {
         if let Some(frame) = self.frame.as_ref().filter(|_| draw.reads_frame) {
             frame.copy_staged(&mut encoder);
         }
-        compose_windows(
+        compose(
             &mut encoder,
-            &compose,
+            &shared,
+            composite,
             &targets.composed,
             targets,
             &draw,
-            occlusion,
         );
         write_output(&mut encoder, &output, &readback.packed, targets, &draw);
         encoder.copy_texture_to_buffer(
@@ -1377,63 +1500,70 @@ impl SwarmPass {
         Ok(shared.queue.submit(Some(encoder.finish())))
     }
 
-    /// Submits the draw of `windows` at depth `C` into `target`, a frame on
+    /// Submits the draw of `layers` at depth `C` into `target`, a frame on
     /// this device the size of the canvas, with no readback: red, green,
     /// blue and alpha in the frame's own format.
     ///
-    /// One pass where the frame has the format windows are blended in and
-    /// alpha is premultiplied. Otherwise the composite is written to it by a
-    /// second pass, since a pass can't read the frame it draws into.
+    /// One pass where the frame has the composite's format and alpha is
+    /// premultiplied. Otherwise the composite is written to it by a second
+    /// pass, since a pass can't read the frame it draws into.
     pub fn submit_into<'t, C: Channel>(
         &mut self,
         target: &vfx_core::Frame,
-        windows: impl IntoIterator<Item = (&'t Tile, Slot)>,
+        layers: Layers<'_, impl IntoIterator<Item = (&'t Tile, Slot)>>,
         frame: Option<&View<C>>,
         s: &RenderSettings,
         shadow: &ShadowKernel,
-        occlusion: Occlusion,
     ) -> Result<wgpu::SubmissionIndex, DrawError> {
         let depth = depth_index::<C>();
         let shared = self.shared.clone();
-        let compose = shared.compose(self.composite_at(depth).format());
         let size = (target.width, target.height);
-        let draw = self.prepare_draw((size.0 as i32, size.1 as i32), windows, frame, s, shadow)?;
-        self.ensure_targets(size, compose.format);
+        let draw = self.prepare_draw((size.0 as i32, size.1 as i32), layers, frame, s, shadow)?;
+        let composite = self.composite_format(depth, &draw.content);
+        self.ensure_targets(size, composite);
         let targets = self.targets.as_ref().expect("ensure_targets made them");
 
         let mut encoder = shared.device.create_command_encoder(&Default::default());
         if let Some(frame) = self.frame.as_ref().filter(|_| draw.reads_frame) {
             frame.copy_staged(&mut encoder);
         }
-        if target.format == compose.format && !s.straight_alpha {
-            compose_windows(
+        if target.format == composite && !s.straight_alpha {
+            compose(
                 &mut encoder,
-                &compose,
+                &shared,
+                composite,
                 &target.view,
                 targets,
                 &draw,
-                occlusion,
             );
         } else {
             let output = shared.output(target.format, "fs_frame");
-            compose_windows(
+            compose(
                 &mut encoder,
-                &compose,
+                &shared,
+                composite,
                 &targets.composed,
                 targets,
                 &draw,
-                occlusion,
             );
             write_output(&mut encoder, &output, &target.view, targets, &draw);
         }
         Ok(shared.queue.submit(Some(encoder.finish())))
     }
 
-    /// Uploads what a draw of `windows` over a canvas of `(w, h)` reads.
+    /// The format a draw of `content` at `depth` is composed in.
+    fn composite_format(&self, depth: u32, content: &Content) -> wgpu::TextureFormat {
+        match content {
+            Content::Windows(_) => self.composite_at(depth).format(),
+            Content::Marks(_) => marks_composite(depth).format(),
+        }
+    }
+
+    /// Uploads what a draw of `layers` over a canvas of `(w, h)` reads.
     fn prepare_draw<'t, C: Channel>(
         &mut self,
         (w, h): (i32, i32),
-        windows: impl IntoIterator<Item = (&'t Tile, Slot)>,
+        layers: Layers<'_, impl IntoIterator<Item = (&'t Tile, Slot)>>,
         frame: Option<&View<C>>,
         s: &RenderSettings,
         shadow: &ShadowKernel,
@@ -1449,45 +1579,69 @@ impl SwarmPass {
         }
         let depth = depth_index::<C>();
         let m = SwarmMetrics::new(h);
-        let mut instances: Vec<WindowInstance> = (0..)
-            .zip(windows)
-            .map(|(order, (tile, slot))| {
-                let window = window_rect(tile.content_rect, m.title_height);
-                let clipped = tile.clipped_rect;
-                let [x, y, layer] = slot.tile_at.unwrap_or_default().map(|v| v as i32);
-                let [bar_x, bar_y, bar_layer] = slot.bar_at.map(|v| v as i32);
-                WindowInstance {
-                    window: [window.x, window.y, window.w, window.h],
-                    clipped: [clipped.x, clipped.y, clipped.w, clipped.h],
-                    tile: [x, y, layer, i32::from(slot.tile_at.is_some())],
-                    bar: [bar_x, bar_y, bar_layer, slot.bar_width],
-                    order,
-                }
-            })
-            .collect();
-        let count = instances.len() as u32;
-        instances.extend_from_within(..);
-        instances[count as usize..].reverse();
-        let instance_bytes: &[u8] = bytemuck::cast_slice(&instances);
-        let instance_buffer = self.instance_buffer(instance_bytes.len() as u64);
-        let queue = &self.shared.queue;
-        queue.write_buffer(&instance_buffer, 0, instance_bytes);
-
         let frame = frame.filter(|f| !f.is_empty());
-        let source_backdrop = s.swarm_background == SwarmBackground::Source && frame.is_some();
-        let live = s.live_windows && frame.is_some();
-        let reads_frame = source_backdrop || live;
-        if let Some(frame) = frame.filter(|_| reads_frame) {
-            self.stage_frame(frame)?;
-        }
-        let radius = f64::from(chrome::CORNER_RADIUS) * m.scale;
         let mut flags = if s.straight_alpha { STRAIGHT } else { 0 };
         if s.mirror {
             flags |= MIRRORED;
         }
-        if live {
-            flags |= LIVE_WINDOWS;
+        let (content, instance_bytes, count, source_backdrop, reads_frame) = match layers {
+            Layers::Windows(windows, occlusion) => {
+                let mut instances = window_instances(windows, m.title_height);
+                let count = instances.len() as u32;
+                instances.extend_from_within(..);
+                instances[count as usize..].reverse();
+                let source_backdrop =
+                    s.swarm_background == SwarmBackground::Source && frame.is_some();
+                let live = s.live_windows && frame.is_some();
+                if live {
+                    flags |= LIVE_WINDOWS;
+                }
+                let bytes = bytemuck::cast_slice(&instances).to_vec();
+                let content = Content::Windows(occlusion);
+                (
+                    content,
+                    bytes,
+                    count,
+                    source_backdrop,
+                    source_backdrop || live,
+                )
+            }
+            // Without the frame, Overlay and the mattes leave the canvas transparent.
+            Layers::Marks(marks) => {
+                flags |= MARKS;
+                let (backdrop, instances) = match frame {
+                    Some(_) => (marks.backdrop, &marks.instances[..]),
+                    None => (Backdrop::Clear, &[][..]),
+                };
+                if backdrop == Backdrop::Masked {
+                    flags |= MASKED;
+                }
+                self.upload_mask(marks);
+                let bytes = bytemuck::cast_slice(instances).to_vec();
+                let count = instances.len() as u32;
+                let reads_frame = frame.is_some();
+                let source_backdrop = backdrop != Backdrop::Clear;
+                (
+                    Content::Marks(backdrop),
+                    bytes,
+                    count,
+                    source_backdrop,
+                    reads_frame,
+                )
+            }
+        };
+        let instance_buffer = self.instance_buffer(instance_bytes.len() as u64);
+        let queue = &self.shared.queue;
+        queue.write_buffer(&instance_buffer, 0, &instance_bytes);
+        if let Some(frame) = frame.filter(|_| reads_frame) {
+            self.stage_frame(frame)?;
         }
+        let radius = f64::from(chrome::CORNER_RADIUS) * m.scale;
+        let mask_size = match (&content, &self.mask) {
+            (Content::Marks(Backdrop::Masked), Some(mask)) => mask.size,
+            _ => (1, 1),
+        };
+        let mask_size = [mask_size.0 as i32, mask_size.1 as i32];
         let globals = Globals {
             canvas: [w, h],
             frame_size: frame.map_or([1, 1], |f| [f.width, f.height]),
@@ -1507,21 +1661,67 @@ impl SwarmPass {
             opacity: chrome::SHADOW_OPACITY as f32,
             edge_shade: chrome::BAR_EDGE_SHADE,
             _padding: 0,
+            mask_size,
+            _tail: [0; 2],
         };
         self.shared
             .queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        let masked = matches!(content, Content::Marks(Backdrop::Masked));
         Ok(Draw {
-            bind: self.draw_bind(shadow, m.scale, depth),
+            bind: self.draw_bind(shadow, m.scale, depth, masked),
+            content,
             instances: instance_buffer,
             count,
             source_backdrop,
             reads_frame,
             clear: match s.swarm_background {
-                SwarmBackground::Black => wgpu::Color::BLACK,
+                SwarmBackground::Black if flags & MARKS == 0 => wgpu::Color::BLACK,
                 _ => wgpu::Color::TRANSPARENT,
             },
         })
+    }
+
+    /// Writes `marks`' mask and its sample positions into their textures, each made again
+    /// when its size changes.
+    fn upload_mask(&mut self, marks: &Marks) {
+        let Some(grid) = &marks.mask else {
+            return;
+        };
+        let size = (grid.width, grid.height);
+        let samples_size = (grid.samples_width, 2);
+        let made =
+            |texture: &Option<MaskTexture>, size| texture.as_ref().is_some_and(|t| t.size == size);
+        if !made(&self.mask, size) {
+            self.mask =
+                Some(self.mask_texture("segcam motion mask", size, wgpu::TextureFormat::R8Unorm));
+        }
+        if !made(&self.mask_samples, samples_size) {
+            let format = wgpu::TextureFormat::Rg32Float;
+            self.mask_samples =
+                Some(self.mask_texture("segcam motion mask samples", samples_size, format));
+        }
+        let queue = &self.shared.queue;
+        let mask = self.mask.as_ref().expect("made above");
+        write_layer(queue, &mask.texture, [0; 3], size, &grid.texels);
+        let samples = self.mask_samples.as_ref().expect("made above");
+        let texels = bytemuck::cast_slice(&grid.samples);
+        write_layer(queue, &samples.texture, [0; 3], samples_size, texels);
+    }
+
+    fn mask_texture(
+        &self,
+        label: &str,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> MaskTexture {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let texture = self.canvas_texture(label, size, format, usage);
+        MaskTexture {
+            size,
+            view: texture.create_view(&Default::default()),
+            texture,
+        }
     }
 
     /// A vertex buffer of at least `bytes`.
@@ -1572,8 +1772,15 @@ impl SwarmPass {
         Ok(())
     }
 
-    /// The bind group of a draw at `depth` with `shadow`, made for `scale`.
-    fn draw_bind(&mut self, shadow: &ShadowKernel, scale: f64, depth: u32) -> wgpu::BindGroup {
+    /// The bind group of a draw at `depth` with `shadow`, made for `scale`, reading the mask
+    /// texture when `masked`.
+    fn draw_bind(
+        &mut self,
+        shadow: &ShadowKernel,
+        scale: f64,
+        depth: u32,
+        masked: bool,
+    ) -> wgpu::BindGroup {
         let device = &self.shared.device;
         if !matches!(&self.corner, Some((made_for, _)) if *made_for == scale) {
             let side = shadow.corner_size as u32;
@@ -1615,6 +1822,15 @@ impl SwarmPass {
             corner,
             float_frame.map_or(&self.no_frame, |f| &f.view),
             frame_16.map_or(&self.no_frame_16, |f| &f.view),
+            match &self.mask {
+                Some(mask) if masked => &mask.view,
+                _ => &self.no_frame,
+            },
+            &self.shared.glyphs,
+            match &self.mask_samples {
+                Some(samples) if masked => &samples.view,
+                _ => &self.no_samples,
+            },
         ];
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
@@ -1785,16 +2001,67 @@ fn write_layer(
     );
 }
 
-/// Records the pass that blends `draw`'s windows into `color`.
-fn compose_windows(
+/// The instances of `windows`, oldest first, on a canvas whose title bars are
+/// `title_height` high.
+fn window_instances<'t>(
+    windows: impl IntoIterator<Item = (&'t Tile, Slot)>,
+    title_height: i32,
+) -> Vec<WindowInstance> {
+    (0..)
+        .zip(windows)
+        .map(|(order, (tile, slot))| {
+            let window = window_rect(tile.content_rect, title_height);
+            let clipped = tile.clipped_rect;
+            let [x, y, layer] = slot.tile_at.unwrap_or_default().map(|v| v as i32);
+            let [bar_x, bar_y, bar_layer] = slot.bar_at.map(|v| v as i32);
+            WindowInstance {
+                window: [window.x, window.y, window.w, window.h],
+                clipped: [clipped.x, clipped.y, clipped.w, clipped.h],
+                tile: [x, y, layer, i32::from(slot.tile_at.is_some())],
+                bar: [bar_x, bar_y, bar_layer, slot.bar_width],
+                order,
+            }
+        })
+        .collect()
+}
+
+/// Records the pass that composes `draw` into `color`, a target in `format`.
+fn compose(
     encoder: &mut wgpu::CommandEncoder,
-    compose: &Compose,
+    shared: &SwarmPipelines,
+    format: wgpu::TextureFormat,
     color: &wgpu::TextureView,
     targets: &Targets,
     draw: &Draw,
-    occlusion: Occlusion,
 ) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let mut pass = compose_pass(encoder, color, targets, draw);
+    pass.set_bind_group(0, &draw.bind, &[]);
+    match draw.content {
+        Content::Windows(occlusion) => {
+            compose_windows(&mut pass, &shared.compose(format), draw, occlusion);
+        }
+        Content::Marks(backdrop) => {
+            let compose = shared.mark_compose(format);
+            if backdrop != Backdrop::Clear {
+                pass.set_pipeline(&compose.backdrop);
+                pass.draw(0..3, 0..1);
+            }
+            if draw.count > 0 {
+                pass.set_pipeline(&compose.marks);
+                pass.set_vertex_buffer(0, draw.instances.slice(..));
+                pass.draw(0..6, 0..draw.count);
+            }
+        }
+    }
+}
+
+fn compose_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    color: &wgpu::TextureView,
+    targets: &Targets,
+    draw: &Draw,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("segcam swarm pass windows"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: color,
@@ -1816,8 +2083,16 @@ fn compose_windows(
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
-    });
-    pass.set_bind_group(0, &draw.bind, &[]);
+    })
+}
+
+/// Records the backdrop and the windows of `draw`.
+fn compose_windows(
+    pass: &mut wgpu::RenderPass<'_>,
+    compose: &Compose,
+    draw: &Draw,
+    occlusion: Occlusion,
+) {
     if draw.source_backdrop {
         pass.set_pipeline(&compose.backdrop);
         pass.draw(0..3, 0..1);
@@ -2117,17 +2392,62 @@ mod tests {
                 pass.set_composite(composite);
                 for occlusion in [Occlusion::None, Occlusion::Depth] {
                     let mut drawn = vec![Argb::<C>::default(); (w * h) as usize];
+                    let shown = windows.iter().map(|&(i, tile)| (tile, placed.slots[i]));
                     pass.draw(
                         &mut ViewMut::from_pixels(&mut drawn, w, h),
-                        windows.iter().map(|&(i, tile)| (tile, placed.slots[i])),
+                        Layers::Windows(shown, occlusion),
                         Some(&frame),
                         &s,
                         &shadow,
-                        occlusion,
                     )
                     .expect("the draw comes back");
                 }
             }
+        }
+        let motion = marked_segmentation();
+        for mode in [OutputMode::Overlay, OutputMode::Matte, OutputMode::BoxMatte] {
+            let s = RenderSettings {
+                mode,
+                mirror: true,
+                ..RenderSettings::default()
+            };
+            let marks = Marks::new::<C>(&s, &motion, 7, (w, h)).expect("marks");
+            let mut pass = SwarmPass::new(SwarmPipelines::new(device, queue));
+            let mut drawn = vec![Argb::<C>::default(); (w * h) as usize];
+            pass.draw(
+                &mut ViewMut::from_pixels(&mut drawn, w, h),
+                Layers::<std::iter::Empty<_>>::Marks(&marks),
+                Some(&frame),
+                &s,
+                &shadow,
+            )
+            .expect("the draw comes back");
+        }
+    }
+
+    /// Two boxes and a mask with soft edges between them.
+    fn marked_segmentation() -> crate::motion::Segmentation {
+        use crate::motion::{Blob, NormRect, SegmentKind};
+        let blob = |x, y| Blob {
+            bounds: NormRect {
+                x,
+                y,
+                w: 0.3,
+                h: 0.4,
+            },
+            cell_count: 12,
+            kind: SegmentKind::Motion,
+            reused_from: None,
+            detected_bounds: None,
+            landmarks: None,
+        };
+        let (width, height) = (16, 9);
+        let mask = Vec::from_fn((width * height) as usize, |i| u8::from(i % 3 == 0));
+        crate::motion::Segmentation {
+            blobs: vec![blob(0.1, 0.0), blob(0.5, 0.5)],
+            mask,
+            width,
+            height,
         }
     }
 
@@ -2144,6 +2464,8 @@ mod tests {
             F::Rgba16Uint,
             F::Rgba32Float,
             F::R32Float,
+            F::R8Unorm,
+            F::Rg32Float,
             DEPTH_FORMAT,
         ] {
             let features = adapter.get_texture_format_features(format);
@@ -2265,11 +2587,10 @@ mod tests {
                 let time = pass
                     .draw(
                         &mut ViewMut::from_pixels(&mut out, w, h),
-                        shown.iter().zip(placed.slots.iter().copied()),
+                        Layers::Windows(shown.iter().zip(placed.slots.iter().copied()), occlusion),
                         frame.as_ref(),
                         &s,
                         &shadow,
-                        occlusion,
                     )
                     .expect("the draw comes back");
                 times.push(time);
@@ -2399,20 +2720,18 @@ mod tests {
             let mut read_back = vec![Argb::<C>::default(); (w * h) as usize];
             pass.draw(
                 &mut ViewMut::from_pixels(&mut read_back, w, h),
-                slots(),
+                Layers::Windows(slots(), Occlusion::Depth),
                 Some(&frame),
                 &s,
                 &shadow,
-                Occlusion::Depth,
             )
             .expect("the draw comes back");
             pass.submit_into(
                 &target,
-                slots(),
+                Layers::Windows(slots(), Occlusion::Depth),
                 Some(&frame),
                 &s,
                 &shadow,
-                Occlusion::Depth,
             )
             .expect("the draw is accepted");
             let in_frame = read_frame(&gpu.device, &gpu.queue, &target);
@@ -2474,11 +2793,13 @@ mod tests {
         let mut drawn = vec![Argb::<u8>::default(); (w * h) as usize];
         pass.draw(
             &mut ViewMut::from_pixels(&mut drawn, w, h),
-            tiles.iter().zip(placed.slots.iter().copied()),
+            Layers::Windows(
+                tiles.iter().zip(placed.slots.iter().copied()),
+                Occlusion::Depth,
+            ),
             Some(&View::from_pixels(&backdrop, w, h)),
             &s,
             &shadow,
-            Occlusion::Depth,
         )
         .expect("the draw comes back");
         drawn
@@ -2556,11 +2877,13 @@ mod tests {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let drawn = pass.draw(
             &mut ViewMut::from_pixels(&mut out, w, h),
-            tiles.iter().zip(placed.slots.iter().copied()),
+            Layers::Windows(
+                tiles.iter().zip(placed.slots.iter().copied()),
+                Occlusion::Depth,
+            ),
             None,
             &s,
             &shadow,
-            Occlusion::Depth,
         );
         let refused = DrawError::CanvasTooLarge {
             width: 2560,
@@ -2626,11 +2949,13 @@ mod tests {
                 let started = Instant::now();
                 pass.submit_into::<u8>(
                     &target,
-                    shown.iter().zip(placed.slots.iter().copied()),
+                    Layers::Windows(
+                        shown.iter().zip(placed.slots.iter().copied()),
+                        Occlusion::Depth,
+                    ),
                     None,
                     &s,
                     &shadow,
-                    Occlusion::Depth,
                 )
                 .expect("the draw is accepted");
                 wait();
@@ -2672,11 +2997,13 @@ mod tests {
             let mut drawn = vec![Argb::<u8>::default(); (w * h) as usize];
             pass.draw(
                 &mut ViewMut::from_pixels(&mut drawn, w, h),
-                windows.iter().map(|&(i, tile)| (tile, slots[i])),
+                Layers::Windows(
+                    windows.iter().map(|&(i, tile)| (tile, slots[i])),
+                    Occlusion::Depth,
+                ),
                 Some(&frame),
                 &s,
                 &shadow,
-                Occlusion::Depth,
             )
             .expect("the draw comes back");
             drawn
@@ -2920,11 +3247,13 @@ mod tests {
                 let mut drawn = vec![Argb::<u8>::default(); (w * h) as usize];
                 pass.draw(
                     &mut ViewMut::from_pixels(&mut drawn, w, h),
-                    windows.iter().map(|&(i, tile)| (tile, slots[i])),
+                    Layers::Windows(
+                        windows.iter().map(|&(i, tile)| (tile, slots[i])),
+                        Occlusion::Depth,
+                    ),
                     None,
                     &s,
                     &shadow,
-                    Occlusion::Depth,
                 )
                 .expect("the draw comes back");
                 drawn

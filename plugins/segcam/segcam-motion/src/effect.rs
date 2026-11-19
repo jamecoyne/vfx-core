@@ -166,18 +166,9 @@ fn release_shared_faces() {
 }
 
 impl Default for SegcamMotion {
-    /// Draws Swarm on the GPU, unless `SEGCAM_GPU=0`, which leaves Swarm undrawn.
+    /// Draws on the process's GPU device, and fails a render while there is none.
     fn default() -> Self {
-        Self::with_gpu(crate::gpu::enabled_by_env())
-    }
-}
-
-impl SegcamMotion {
-    /// With `gpu` false, Swarm renders fail with [`RenderError::DeviceOpening`]; the other
-    /// outputs draw on the CPU either way.
-    pub fn with_gpu(gpu: bool) -> Self {
-        let mut renderer = IncrementalRenderer::default();
-        renderer.use_gpu(gpu);
+        let renderer = IncrementalRenderer::default();
         let release = IncrementalRenderer::release_device;
         Self {
             renderer: (crate::gpu::SLOT_CONTEXT).user_with(renderer, release, release_shared_faces),
@@ -185,7 +176,9 @@ impl SegcamMotion {
             drew_into_texture: false,
         }
     }
+}
 
+impl SegcamMotion {
     /// Whether the swarm drew the last render straight into its texture
     /// output, without uploading from RAM. The integration tests use it.
     #[doc(hidden)]
@@ -424,7 +417,7 @@ mod tests {
         let other_clip: Vec<i32> = (0..8).map(|f| 120 - f * 12).collect();
         // A live render shows the input until the device is there.
         crate::gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
-        let mut kept = SegcamMotion::with_gpu(true);
+        let mut kept = SegcamMotion::default();
         let mut history = History::<u8>::default();
         history.resize(w, h);
         play(&mut kept, &mut history, &[10, 22, 34, 46, 58, 70, 82, 94]);
@@ -432,7 +425,7 @@ mod tests {
         assert!(kept.clear_history());
         let got = play(&mut kept, &mut history, &other_clip);
 
-        let mut fresh = SegcamMotion::with_gpu(true);
+        let mut fresh = SegcamMotion::default();
         let mut history = History::<u8>::default();
         history.resize(w, h);
         let want = play(&mut fresh, &mut history, &other_clip);
@@ -450,6 +443,7 @@ mod tests {
             green: v,
             blue: v,
         };
+        crate::gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
         let mut effect = SegcamMotion::default();
         let mut params = ParamValues::new(PARAMS);
         for (name, value) in [

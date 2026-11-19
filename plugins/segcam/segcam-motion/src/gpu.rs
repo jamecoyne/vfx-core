@@ -25,7 +25,7 @@ use crate::pixel::{Channel, View};
 use crate::render::RenderSettings;
 use crate::swarm::{ShadowKernel, Tile};
 pub use crate::swarm_pass::{AtlasAllocation, Slot};
-use crate::swarm_pass::{DrawError, Occlusion, SwarmPass, SwarmPipelines};
+use crate::swarm_pass::{DrawError, Layers, SwarmPass, SwarmPipelines};
 
 /// Holds segcam's pipelines on one device, along with that device's loss and error record.
 pub struct GpuContext {
@@ -159,12 +159,6 @@ const LIVE_READBACK_TIMEOUT: Duration = Duration::from_secs(1);
 /// software adapter. A software adapter shares the CPU's cores with the host's work, so
 /// it can be slow without hanging.
 const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Whether Swarm may draw on the GPU: yes, unless `SEGCAM_GPU=0`. Swarm needs a GPU; the
-/// other outputs draw on the CPU either way.
-pub fn enabled_by_env() -> bool {
-    std::env::var("SEGCAM_GPU").map_or(true, |v| v != "0")
-}
 
 /// Says whether there is a GPU to draw on, or why not. It waits for the first open and
 /// its pipelines. After a loss it waits for the first attempt at a replacement.
@@ -518,22 +512,19 @@ impl Drawer {
         }))
     }
 
-    /// Draws the swarm of `windows` (visible tiles, oldest first) into `out`. `frame` is frame
-    /// `number`, used for the source backdrop and live windows. `shadow` is the kernel at the
-    /// canvas's scale.
+    /// Draws `layers` into `out`. `frame` is the current frame, which the backdrop, live
+    /// windows and the marks show. `shadow` is the windows' kernel at the canvas's scale.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn draw_swarm<'t, C: Channel>(
+    pub fn draw<'t, C: Channel>(
         &mut self,
         out: &mut ViewMut<C>,
-        windows: impl IntoIterator<Item = (&'t Tile, Slot)>,
+        layers: Layers<'_, impl IntoIterator<Item = (&'t Tile, Slot)>>,
         frame: Option<&View<C>>,
         s: &RenderSettings,
         shadow: &ShadowKernel,
     ) -> Result<(), RenderError> {
         self.check_device_faults()?;
-        let drawn = self
-            .pass
-            .draw(out, windows, frame, s, shadow, Occlusion::Depth);
+        let drawn = self.pass.draw(out, layers, frame, s, shadow);
         drawn.map_err(|e| self.draw_failure(e))?;
         self.check_device_faults()?;
         self.drawn += 1;
@@ -555,14 +546,13 @@ impl Drawer {
         fits_texture
     }
 
-    /// Draws the swarm as [`Drawer::draw_swarm`] does, into `target`, a host's
-    /// frame on this device the size of the canvas, with no readback: the host's
-    /// work that shows `target` comes after it on the same queue, so nothing here
-    /// waits. An 8-bit canvas only.
-    pub fn draw_swarm_into<'t, C: Channel>(
+    /// Draws `layers` into `target`, a host's frame on this device the size of the canvas,
+    /// and doesn't read it back. The host's work that shows `target` comes after it on the
+    /// same queue, so nothing here waits. An 8-bit canvas only.
+    pub fn draw_into<'t, C: Channel>(
         &mut self,
         target: &vfx_core::Frame,
-        windows: impl IntoIterator<Item = (&'t Tile, Slot)>,
+        layers: Layers<'_, impl IntoIterator<Item = (&'t Tile, Slot)>>,
         frame: Option<&View<C>>,
         s: &RenderSettings,
         shadow: &ShadowKernel,
@@ -573,9 +563,7 @@ impl Drawer {
             "only an 8-bit canvas draws into a host's frame"
         );
         self.check_device_faults()?;
-        let submitted = self
-            .pass
-            .submit_into(target, windows, frame, s, shadow, Occlusion::Depth);
+        let submitted = self.pass.submit_into(target, layers, frame, s, shadow);
         submitted.map_err(|e| self.draw_failure(e))?;
         self.check_device_faults()?;
         self.drawn += 1;

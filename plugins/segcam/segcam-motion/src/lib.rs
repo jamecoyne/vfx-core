@@ -16,6 +16,7 @@ pub mod gpu;
 pub mod grid_pass;
 pub mod incremental;
 pub mod motion;
+pub mod output_pass;
 pub mod pixel;
 pub mod render;
 pub mod swarm;

@@ -738,7 +738,7 @@ mod tests {
         }
 
         fn swarm() -> ParamValues {
-            let mut values = ParamValues::new(SegcamMotion::with_gpu(true).params());
+            let mut values = ParamValues::new(SegcamMotion::default().params());
             for (name, value) in [
                 ("output", ParamValue::Int(3)),
                 ("detect", ParamValue::Int(0)),
@@ -751,7 +751,7 @@ mod tests {
         }
 
         fn stage(gpu: &Gpu) -> CpuStage {
-            let make = || Processor::Cpu(Box::new(SegcamMotion::with_gpu(true)));
+            let make = || Processor::Cpu(Box::new(SegcamMotion::default()));
             let effect = CpuInstance::new(make, true).expect("a CPU effect");
             CpuStage::new(gpu, effect, (SIZE.0 as u32, SIZE.1 as u32))
         }
@@ -936,11 +936,12 @@ mod tests {
     /// A segcam stage that showed one grey frame and was then restarted, with its values and the
     /// picture it showed.
     fn restarted_stage(gpu: &Gpu) -> (CpuStage, ParamValues, Vec<Argb<u8>>) {
-        let make = || Processor::Cpu(Box::new(SegcamMotion::with_gpu(false)));
+        segcam_motion::gpu::status().expect("an adapter for segcam");
+        let make = || Processor::Cpu(Box::new(SegcamMotion::default()));
         let effect = CpuInstance::new(make, true).expect("a CPU effect");
         let mut stage = CpuStage::new(gpu, effect, (32, 32));
-        let mut values = ParamValues::new(SegcamMotion::with_gpu(false).params());
-        // Overlay, drawn on the CPU: Swarm draws nothing while the segcam device opens.
+        let mut values = ParamValues::new(SegcamMotion::default().params());
+        // Overlay: segcam draws nothing until its device is open, which the wait above covers.
         for (name, value) in [
             ("output", ParamValue::Int(0)),
             ("detect", ParamValue::Int(0)),
@@ -989,13 +990,14 @@ mod tests {
     fn overlay_upload_matches_ram_path() {
         let (_turn, gpu) = crate::test_gpu();
         let (w, h) = (96usize, 54usize);
-        let make = || Processor::Cpu(Box::new(SegcamMotion::with_gpu(false)));
+        segcam_motion::gpu::status().expect("an adapter for segcam");
+        let make = || Processor::Cpu(Box::new(SegcamMotion::default()));
         let stage = || {
             let effect = CpuInstance::new(make, true).expect("a CPU effect");
             CpuStage::new(&gpu, effect, (w as u32, h as u32))
         };
         let (mut uploaded, mut in_ram) = (stage(), stage());
-        let mut values = ParamValues::new(SegcamMotion::with_gpu(false).params());
+        let mut values = ParamValues::new(SegcamMotion::default().params());
         for (name, value) in [
             ("output", ParamValue::Int(0)),
             ("detect", ParamValue::Int(0)),
@@ -1039,13 +1041,13 @@ mod tests {
         gpu.share();
         segcam_motion::gpu::status().expect("segcam draws on the shared device");
         let (w, h) = (320usize, 180usize);
-        let make = || Processor::Cpu(Box::new(SegcamMotion::with_gpu(true)));
+        let make = || Processor::Cpu(Box::new(SegcamMotion::default()));
         let stage = || {
             let effect = CpuInstance::new(make, true).expect("a CPU effect");
             CpuStage::new(&gpu, effect, (w as u32, h as u32))
         };
         let (mut drawn, mut in_ram) = (stage(), stage());
-        let mut values = ParamValues::new(SegcamMotion::with_gpu(true).params());
+        let mut values = ParamValues::new(SegcamMotion::default().params());
         for (name, value) in [
             ("output", ParamValue::Int(3)),
             ("detect", ParamValue::Int(0)),
@@ -1122,10 +1124,10 @@ mod tests {
     fn lost_device_read_skips_frame() {
         let (_turn, gpu) = crate::test_gpu();
         let _faults = vfx_core::DeviceFaults::watch(&gpu.device);
-        let make = || Processor::Cpu(Box::new(SegcamMotion::with_gpu(false)));
+        let make = || Processor::Cpu(Box::new(SegcamMotion::default()));
         let effect = CpuInstance::new(make, true).expect("a CPU effect");
         let mut stage = CpuStage::new(&gpu, effect, (32, 32));
-        let values = ParamValues::new(SegcamMotion::with_gpu(false).params());
+        let values = ParamValues::new(SegcamMotion::default().params());
         let input = Frame::new(&gpu, 32, 32, crate::effects::FRAME_FORMAT);
         input.write(&gpu, bytemuck::cast_slice(&vec![0.5f32; 32 * 32 * 4]));
         stage.push_input(&gpu, Input::Gpu(&input), 0.0, &values, None);
