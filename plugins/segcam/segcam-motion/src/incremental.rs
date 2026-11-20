@@ -1408,10 +1408,9 @@ impl IncrementalRenderer {
         self.repeats_held_picture(plan) && own != plan.number && !self.shows_settings(plan, own)
     }
 
-    /// Whether a live render from textures repeats a picture that holds still: a render of the
-    /// frame the last texture render rendered. That relies on a live fixed source handing a
-    /// number over again only while its picture holds ([`FrameSource::live`]). The pixel path's
-    /// [`Self::drop_analysis_for_waiting_faces`] has its own test.
+    /// Whether this render is of the same frame as the previous texture render, taken as a
+    /// picture that holds still. It assumes a live fixed source hands a frame number over again
+    /// only while its picture holds ([`FrameSource::live`]).
     fn repeats_held_picture(&self, plan: &RenderPlan<'_>) -> bool {
         self.last_texture_frame == Some(plan.number)
     }
@@ -1534,8 +1533,9 @@ impl IncrementalRenderer {
     ) -> (i64, &Segmentation) {
         let frame = self.displayed_analysis_frame(s, number, window_start);
         let key = analysis_key(s, frame, window_start);
-        let motion =
-            (KeptProducts::of(&self.kept, frame, &key, s.mirror).analysis).unwrap_or(&NO_SEGMENTS);
+        let motion = KeptProducts::of(&self.kept, frame, &key, s.mirror)
+            .analysis
+            .unwrap_or(&NO_SEGMENTS);
         (frame, motion)
     }
 
@@ -1949,8 +1949,8 @@ impl AtlasPlacements {
     }
 }
 
-/// What `kept` holds of one frame under an analysis key and a mirror. Every question of whether
-/// a frame's analysis or tiles are there is asked through it.
+/// What `kept` holds of one frame under an analysis key and a mirror. Every read of a frame's
+/// analysis or tiles under a key goes through it.
 #[derive(Clone, Copy, Default)]
 struct KeptProducts<'a> {
     /// The segments analysed under the key.
@@ -1969,7 +1969,10 @@ impl<'a> KeptProducts<'a> {
         };
         let record = &entry.record;
         let analysis = record.analysis.as_ref().filter(|found| found.key == *key);
-        let tiles = (record.tiles.as_ref()).filter(|cut| cut.key == *key && cut.mirror == mirror);
+        let tiles = record
+            .tiles
+            .as_ref()
+            .filter(|cut| cut.key == *key && cut.mirror == mirror);
         Self {
             analysis: analysis.map(|found| &found.segments),
             stale: entry.stale,
@@ -1982,8 +1985,8 @@ impl<'a> KeptProducts<'a> {
         self.analysis.filter(|_| !self.stale)
     }
 
-    /// Whether a draw in `mode` shows the frame's own products: in Swarm its tiles, placed in
-    /// the atlas when `in_atlas`; in the other outputs its analysis, stale or not.
+    /// Whether a draw in `mode` has what it shows of the frame: in Swarm its tiles, placed in
+    /// the atlas (`in_atlas`); in the other outputs its analysis, stale or not.
     fn shown(&self, mode: OutputMode, in_atlas: bool) -> bool {
         match mode {
             OutputMode::Swarm => self.tiles.is_some() && in_atlas,
@@ -1991,8 +1994,8 @@ impl<'a> KeptProducts<'a> {
         }
     }
 
-    /// Whether a draw in `mode` leaves nothing to work out: [`Self::shown`], with an analysis
-    /// that isn't stale.
+    /// Whether the frame is ready for `mode` without a new analysis or tile cut:
+    /// [`Self::shown`], with an analysis that isn't stale.
     fn complete(&self, mode: OutputMode, in_atlas: bool) -> bool {
         self.fresh_analysis().is_some() && self.shown(mode, in_atlas)
     }
@@ -5625,7 +5628,7 @@ mod tests {
 
         const FRAME: i64 = 4;
 
-        /// Frame [`FRAME`] analysed under `key`, `stale` or not, with tiles cut for no mirror.
+        /// Frame [`FRAME`] analysed under `key`, `stale` or not, with tiles cut unmirrored.
         fn kept(key: AnalysisKey, stale: bool) -> BTreeMap<i64, KeptFrame> {
             let record = FrameRecord {
                 grid: None,
@@ -5668,13 +5671,13 @@ mod tests {
             let products = KeptProducts::of(&frames, FRAME, &key(), true);
             assert!(
                 products.analysis.is_some(),
-                "the analysis is the mirror's too"
+                "the analysis doesn't depend on the mirror"
             );
             assert!(products.tiles.is_none());
         }
 
         #[test]
-        fn stale_analysis_shows_incomplete() {
+        fn stale_analysis_is_shown_not_complete() {
             let frames = kept(key(), true);
             let products = KeptProducts::of(&frames, FRAME, &key(), false);
             assert!(products.shown(OutputMode::Overlay, false));
