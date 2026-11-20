@@ -237,6 +237,9 @@ pub struct IncrementalRenderer {
     /// edit. A stream checks the frames checked before it. Zero once a render's
     /// frame vouches for the records.
     last_unfixed_render: u64,
+    /// The frame of the last render, when that render took every kept record as unchanged: a
+    /// stream, or a render its frame vouched for. The render of the frame after it does the same.
+    records_held_at: Option<i64>,
     /// The budgeted render where the current run of changes was found.
     /// Frames checked before it are read oldest first with those to rebuild,
     /// so no frame is redone from an unchecked background frame.
@@ -1159,7 +1162,10 @@ impl IncrementalRenderer {
     ///   is cleared;
     /// - in any other render, an unchanged current frame vouches for every kept record, and the
     ///   render reads like a stream: it fetches no frame it has a record of to check it. A
-    ///   changed one leaves the render to check them.
+    ///   changed one leaves the render to check them;
+    /// - a current frame with no record vouches when it is the frame after the last render's and
+    ///   that render took the records as holding ([`Self::records_held_at`]), as the first new
+    ///   frame of a play from a pause is. After a jump it doesn't.
     fn compare_current_frame<C: Depth>(
         &mut self,
         plan: &mut RenderPlan<'_>,
@@ -1191,12 +1197,14 @@ impl IncrementalRenderer {
         match (plan.fixed, matches) {
             (true, Some(false)) => self.clear_history(),
             (false, Some(true)) => plan.fixed = true,
+            (false, None) => plan.fixed = self.records_held_at == Some(plan.number - 1),
             _ => {}
         }
         // Records a frame vouched for need no check for an edit before it.
         if plan.fixed && !stream {
             self.last_unfixed_render = 0;
         }
+        self.records_held_at = plan.fixed.then_some(plan.number);
     }
 
     /// Whether a finished detection waits while the current frame's analysis is already kept, in
@@ -5715,6 +5723,80 @@ mod tests {
             let caught_up =
                 (0..renders).any(|_| render_held(&mut state, &graded, n, false).0 == want);
             assert!(caught_up, "no match within {renders} renders");
+        }
+
+        /// A jump from a paused frame onto one with no record checks the records, so it sees a
+        /// grade of the frames before it.
+        #[test]
+        fn jump_sees_grade() {
+            let frames = crossing();
+            let n = frames.len() - 1;
+            let mut state = played(&frames, n - 2);
+            render_held(&mut state, &frames, n - 2, false);
+            let graded = graded_from(&frames, 0);
+            let want = render(&mut renderer(), &graded, n);
+            let renders = catch_up_renders(&swarm_settings(), BUDGET);
+            let caught_up =
+                (0..renders).any(|_| render_held(&mut state, &graded, n, false).0 == want);
+            assert!(caught_up, "no match within {renders} renders");
+        }
+
+        /// The play from a pause: its first frame has no record and isn't a stream yet.
+        mod resume {
+            use super::*;
+
+            #[test]
+            fn reads_nothing_kept() {
+                let frames = crossing();
+                let n = frames.len() - 1;
+                let mut state = played(&frames, n - 1);
+                render_held(&mut state, &frames, n - 1, false);
+                let (_, earlier) = render_held(&mut state, &frames, n, false);
+                assert!(earlier.is_empty(), "read {earlier:?}");
+            }
+
+            /// Two passes of `crossing()`, long enough to play past a render's history.
+            fn crossing_twice() -> Vec<Vec<Argb<u8>>> {
+                [crossing(), crossing()].concat()
+            }
+
+            /// A pause at `k`, a grade upstream the host renders no frame for, then the play
+            /// from `k + 1`, whose render takes the records as holding.
+            fn graded_during_pause(graded: &[Vec<Argb<u8>>], k: usize) -> IncrementalRenderer {
+                let mut state = played(&crossing_twice(), k);
+                render_held(&mut state, &crossing_twice(), k, false);
+                render_held(&mut state, graded, k + 1, false);
+                state
+            }
+
+            /// Paused again on that first frame, every render vouches for the records the grade
+            /// made old.
+            #[test]
+            fn grade_shows_old_trail_while_paused() {
+                let graded = graded_from(&crossing_twice(), 0);
+                let k = 5;
+                let mut state = graded_during_pause(&graded, k);
+                let want = render(&mut renderer(), &graded, k + 1);
+                let renders = 3 * catch_up_renders(&swarm_settings(), BUDGET);
+                let matched =
+                    (0..renders).any(|_| render_held(&mut state, &graded, k + 1, false).0 == want);
+                assert!(!matched, "matched a fresh render while paused");
+            }
+
+            /// Playing on, the old colours leave once a render no longer reaches the frames
+            /// before the pause.
+            #[test]
+            fn grade_shows_old_trail_for_history() {
+                let graded = graded_from(&crossing_twice(), 0);
+                let k = 5;
+                let mut state = graded_during_pause(&graded, k);
+                let first_match = (k + 2..graded.len()).find(|&m| {
+                    let played = render_held(&mut state, &graded, m, true).0;
+                    played == render(&mut renderer(), &graded, m)
+                });
+                let history = crate::previous_frames_needed(&swarm_settings()) as usize;
+                assert_eq!(first_match, Some(k + 1 + history));
+            }
         }
 
         /// A kept frame whose grid is `level` everywhere, with uniform colour.
