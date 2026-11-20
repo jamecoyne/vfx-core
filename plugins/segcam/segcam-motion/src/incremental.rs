@@ -850,10 +850,6 @@ impl IncrementalRenderer {
             let analysis_plan = frame_plan.as_ref().unwrap_or(plan);
             let key = analysis_key(s, analysed.number, analysis_plan.window_start);
             own_key = (own && !swarm).then_some(key);
-            // The key leaves out the output mode and mirror, so a swarm also needs its tiles
-            // cut for this mirror after Overlay or the other mirror analysed the frame.
-            let tiles_cut = cached_tiles(&self.kept, analysed.number, &key, s.mirror).is_some()
-                && self.atlas.cut.contains(&analysed.number);
             // A held frame's grid is analysed again to take its waiting face answer, or to send
             // the request the pace held back. Its kept analysis goes first, since the analysis
             // looks for faces only where it has none to reuse.
@@ -862,11 +858,12 @@ impl IncrementalRenderer {
             if faces_due && let Some(kept) = self.kept.get_mut(&analysed.number) {
                 kept.record.analysis = None;
             }
-            if analysis_plan.to_analyse.contains(&analysed.number)
-                && (fresh_analysis(&self.kept, analysed.number, &key).is_none()
-                    || swarm && !tiles_cut
-                    || faces_due)
-            {
+            // The key leaves out the output mode and mirror, so a swarm also needs its tiles
+            // cut for this mirror after Overlay or the other mirror analysed the frame.
+            let in_atlas = self.atlas.cut.contains(&analysed.number);
+            let complete = KeptProducts::of(&self.kept, analysed.number, &key, s.mirror)
+                .complete(s.mode, in_atlas);
+            if analysis_plan.to_analyse.contains(&analysed.number) && (!complete || faces_due) {
                 #[cfg(not(target_arch = "wasm32"))]
                 let face_inputs = s
                     .faces
@@ -908,7 +905,8 @@ impl IncrementalRenderer {
             }
         }
         let shadow = swarm::shadow_kernel(SwarmMetrics::new(h).scale);
-        let own = own_key.and_then(|key| cached_analysis(&self.kept, number, &key));
+        let own =
+            own_key.and_then(|key| KeptProducts::of(&self.kept, number, &key, s.mirror).analysis);
         let (analysed, motion) = match own {
             Some(motion) => (number, motion),
             None => newest_analysis(&self.kept, plan),
@@ -927,7 +925,7 @@ impl IncrementalRenderer {
                 && !analysis_frames_used(s, number, window_start).any(|f| f == number)
             {
                 let key = analysis_key(s, number, window_start);
-                let tiles = cached_tiles(&self.kept, number, &key, s.mirror);
+                let tiles = KeptProducts::of(&self.kept, number, &key, s.mirror).tiles;
                 for (index, tile) in tiles.into_iter().flatten().enumerate() {
                     pile.push(PileEntry {
                         tile,
@@ -1365,14 +1363,13 @@ impl IncrementalRenderer {
     /// mirror in Swarm, the analysis itself in the other outputs.
     fn shows_settings(&self, plan: &RenderPlan<'_>, frame: i64) -> bool {
         let s = plan.s;
-        if s.mode == OutputMode::Swarm {
-            let key = analysis_key(s, frame, plan.window_start);
-            cached_tiles(&self.kept, frame, &key, s.mirror).is_some()
-                && self.atlas.cut.contains(&frame)
-        } else {
-            let key = analysis_key(s, frame, plan.window_start_of(frame));
-            cached_analysis(&self.kept, frame, &key).is_some()
-        }
+        let window_start = match s.mode {
+            OutputMode::Swarm => plan.window_start,
+            _ => plan.window_start_of(frame),
+        };
+        let key = analysis_key(s, frame, window_start);
+        KeptProducts::of(&self.kept, frame, &key, s.mirror)
+            .shown(s.mode, self.atlas.cut.contains(&frame))
     }
 
     /// Whether a live render from textures of a held frame finds its own faces rather than
@@ -1385,7 +1382,7 @@ impl IncrementalRenderer {
     fn finds_held_faces(&self, plan: &RenderPlan<'_>) -> bool {
         let source = face_source_frame(plan.s, plan.number, plan.window_start);
         let faces = &self.analyser.live_faces;
-        self.last_texture_frame == Some(plan.number)
+        self.repeats_held_picture(plan)
             && plan.s.faces.any()
             && source != plan.number
             && (!self.shows_settings(plan, source)
@@ -1408,9 +1405,15 @@ impl IncrementalRenderer {
             .s
             .analysis_step
             .analysis_frame(plan.number, plan.window_start);
+        self.repeats_held_picture(plan) && own != plan.number && !self.shows_settings(plan, own)
+    }
+
+    /// Whether a live render from textures repeats a picture that holds still: a render of the
+    /// frame the last texture render rendered. That relies on a live fixed source handing a
+    /// number over again only while its picture holds ([`FrameSource::live`]). The pixel path's
+    /// [`Self::drop_analysis_for_waiting_faces`] has its own test.
+    fn repeats_held_picture(&self, plan: &RenderPlan<'_>) -> bool {
         self.last_texture_frame == Some(plan.number)
-            && own != plan.number
-            && !self.shows_settings(plan, own)
     }
 
     /// Logs a failed draw once for each message and drops the drawer after a lost device.
@@ -1515,11 +1518,8 @@ impl IncrementalRenderer {
     /// when that analysis is missing.
     fn displayed_analysis_frame(&self, s: &RenderSettings, number: i64, window_start: i64) -> i64 {
         let analysis = s.analysis_step.analysis_frame(number, window_start);
-        match cached_analysis(
-            &self.kept,
-            analysis,
-            &analysis_key(s, analysis, window_start),
-        ) {
+        let key = analysis_key(s, analysis, window_start);
+        match KeptProducts::of(&self.kept, analysis, &key, s.mirror).analysis {
             Some(_) => analysis,
             None => number,
         }
@@ -1533,8 +1533,9 @@ impl IncrementalRenderer {
         window_start: i64,
     ) -> (i64, &Segmentation) {
         let frame = self.displayed_analysis_frame(s, number, window_start);
-        let motion = cached_analysis(&self.kept, frame, &analysis_key(s, frame, window_start))
-            .unwrap_or(&NO_SEGMENTS);
+        let key = analysis_key(s, frame, window_start);
+        let motion =
+            (KeptProducts::of(&self.kept, frame, &key, s.mirror).analysis).unwrap_or(&NO_SEGMENTS);
         (frame, motion)
     }
 
@@ -1621,10 +1622,8 @@ impl IncrementalRenderer {
     /// Whether `frame` has cached motion and, for the swarm, tiles cut on the current
     /// drawer, none of it stale.
     fn is_cached(&self, frame: i64, key: &AnalysisKey, s: &RenderSettings) -> bool {
-        let cut = self.drawer.is_none() || self.atlas.cut.contains(&frame);
-        fresh_analysis(&self.kept, frame, key).is_some()
-            && (s.mode != OutputMode::Swarm
-                || cached_tiles(&self.kept, frame, key, s.mirror).is_some() && cut)
+        let in_atlas = self.drawer.is_none() || self.atlas.cut.contains(&frame);
+        KeptProducts::of(&self.kept, frame, key, s.mirror).complete(s.mode, in_atlas)
     }
 
     /// Whether a render under a fetch budget found `frame` missing and it hasn't
@@ -1754,16 +1753,15 @@ impl Analyser {
         image: Option<AnalysedImage<'_, C>>,
         missing: &BTreeSet<i64>,
     ) -> RecordParts {
-        let analysis = fresh_analysis(kept, frame, &key)
-            .is_none()
-            .then(|| Analysis {
-                key,
-                segments: self.find_segments(plan, kept, frame, &key, image, missing),
-            });
+        let kept_analysis = KeptProducts::of(kept, frame, &key, plan.s.mirror).fresh_analysis();
+        let analysis = kept_analysis.is_none().then(|| Analysis {
+            key,
+            segments: self.find_segments(plan, kept, frame, &key, image, missing),
+        });
         let frame_size = image.map(|image| image.size());
         let segments = match &analysis {
             Some(found) => Some(&found.segments),
-            None => fresh_analysis(kept, frame, &key),
+            None => kept_analysis,
         };
         let tiles = segments
             .filter(|_| plan.s.mode == OutputMode::Swarm)
@@ -1812,7 +1810,9 @@ impl Analyser {
                 !missing.contains(&source_frame)
                     && kept_grid(kept, source_frame).is_some_and(|g| g.count() > 0)
             })
-            .and_then(|_| fresh_analysis(kept, source_frame, &source_key));
+            .and_then(|_| {
+                KeptProducts::of(kept, source_frame, &source_key, s.mirror).fresh_analysis()
+            });
         if let Some(before) = source_motion {
             motion.blobs.extend(reused_faces(before, source_frame));
         } else if let Some(image) = image.filter(|_| s.faces.any()) {
@@ -1949,14 +1949,53 @@ impl AtlasPlacements {
     }
 }
 
-/// The analysis of `frame`, if computed for `key`.
-fn cached_analysis<'a>(
-    kept: &'a BTreeMap<i64, KeptFrame>,
-    frame: i64,
-    key: &AnalysisKey,
-) -> Option<&'a Segmentation> {
-    let analysis = kept.get(&frame)?.record.analysis.as_ref()?;
-    (analysis.key == *key).then_some(&analysis.segments)
+/// What `kept` holds of one frame under an analysis key and a mirror. Every question of whether
+/// a frame's analysis or tiles are there is asked through it.
+#[derive(Clone, Copy, Default)]
+struct KeptProducts<'a> {
+    /// The segments analysed under the key.
+    analysis: Option<&'a Segmentation>,
+    /// Under a fetch budget, an earlier frame the analysis read has changed or wasn't read.
+    stale: bool,
+    /// The tiles cut under the key for the mirror.
+    tiles: Option<&'a [Tile]>,
+}
+
+impl<'a> KeptProducts<'a> {
+    /// What `kept` holds of `frame` under `key`, with tiles cut for `mirror`.
+    fn of(kept: &'a BTreeMap<i64, KeptFrame>, frame: i64, key: &AnalysisKey, mirror: bool) -> Self {
+        let Some(entry) = kept.get(&frame) else {
+            return Self::default();
+        };
+        let record = &entry.record;
+        let analysis = record.analysis.as_ref().filter(|found| found.key == *key);
+        let tiles = (record.tiles.as_ref()).filter(|cut| cut.key == *key && cut.mirror == mirror);
+        Self {
+            analysis: analysis.map(|found| &found.segments),
+            stale: entry.stale,
+            tiles: tiles.map(|cut| cut.tiles.as_slice()),
+        }
+    }
+
+    /// The analysis unless it is stale: what later work may build on.
+    fn fresh_analysis(&self) -> Option<&'a Segmentation> {
+        self.analysis.filter(|_| !self.stale)
+    }
+
+    /// Whether a draw in `mode` shows the frame's own products: in Swarm its tiles, placed in
+    /// the atlas when `in_atlas`; in the other outputs its analysis, stale or not.
+    fn shown(&self, mode: OutputMode, in_atlas: bool) -> bool {
+        match mode {
+            OutputMode::Swarm => self.tiles.is_some() && in_atlas,
+            _ => self.analysis.is_some(),
+        }
+    }
+
+    /// Whether a draw in `mode` leaves nothing to work out: [`Self::shown`], with an analysis
+    /// that isn't stale.
+    fn complete(&self, mode: OutputMode, in_atlas: bool) -> bool {
+        self.fresh_analysis().is_some() && self.shown(mode, in_atlas)
+    }
 }
 
 /// How many analysis steps behind `plan`'s analysis frame [`newest_analysis`] still looks.
@@ -1979,7 +2018,8 @@ fn newest_analysis<'a>(
         .rev()
         .find_map(|(&frame, _)| {
             let key = analysis_key(s, frame, plan.window_start_of(frame));
-            cached_analysis(kept, frame, &key).map(|motion| (frame, motion))
+            let analysis = KeptProducts::of(kept, frame, &key, s.mirror).analysis;
+            analysis.map(|motion| (frame, motion))
         })
         .unwrap_or((plan.number, &NO_SEGMENTS))
 }
@@ -1993,29 +2033,8 @@ fn face_readings(s: &RenderSettings, motion: &Segmentation) -> Vec<Reading> {
     crate::faces::readings(models_loaded, &motion.blobs)
 }
 
-/// [`cached_analysis`] if `frame` isn't stale, which later work may build on.
-fn fresh_analysis<'a>(
-    kept: &'a BTreeMap<i64, KeptFrame>,
-    frame: i64,
-    key: &AnalysisKey,
-) -> Option<&'a Segmentation> {
-    kept.get(&frame).filter(|kept| !kept.stale)?;
-    cached_analysis(kept, frame, key)
-}
-
 fn kept_grid(kept: &BTreeMap<i64, KeptFrame>, frame: i64) -> Option<&LumaGrid> {
     kept.get(&frame)?.record.grid.as_ref()
-}
-
-/// The tiles of `frame`, if cut for `key` and `mirror`.
-fn cached_tiles<'a>(
-    kept: &'a BTreeMap<i64, KeptFrame>,
-    frame: i64,
-    key: &AnalysisKey,
-    mirror: bool,
-) -> Option<&'a [Tile]> {
-    let cut = kept.get(&frame)?.record.tiles.as_ref()?;
-    (cut.key == *key && cut.mirror == mirror).then_some(cut.tiles.as_slice())
 }
 
 /// The pile of the `kept` tiles a swarm render of frame `number`, the last of `count`, draws
@@ -2032,7 +2051,8 @@ fn build_pile<'a>(
     let mut pile = Pile::new(width, height, s.max_tiles);
     if s.mode == OutputMode::Swarm {
         for frame in analysis_frames_used(s, number, window_start) {
-            let tiles = cached_tiles(kept, frame, &analysis_key(s, frame, window_start), s.mirror);
+            let key = analysis_key(s, frame, window_start);
+            let tiles = KeptProducts::of(kept, frame, &key, s.mirror).tiles;
             for (index, tile) in tiles.into_iter().flatten().enumerate() {
                 pile.push(PileEntry { tile, frame, index });
             }
@@ -5598,6 +5618,85 @@ mod tests {
             "the render of 15"
         );
         assert_eq!(newest_analysis(&kept, &plan(16)).0, 16, "the render of 16");
+    }
+
+    mod kept_products {
+        use super::*;
+
+        const FRAME: i64 = 4;
+
+        /// Frame [`FRAME`] analysed under `key`, `stale` or not, with tiles cut for no mirror.
+        fn kept(key: AnalysisKey, stale: bool) -> BTreeMap<i64, KeptFrame> {
+            let record = FrameRecord {
+                grid: None,
+                analysis: Some(Analysis {
+                    key,
+                    segments: Segmentation::default(),
+                }),
+                tiles: Some(CutTiles {
+                    key,
+                    mirror: false,
+                    tiles: Vec::new(),
+                }),
+            };
+            let frame = KeptFrame {
+                record,
+                stale,
+                ..KeptFrame::default()
+            };
+            BTreeMap::from([(FRAME, frame)])
+        }
+
+        fn key() -> AnalysisKey {
+            analysis_key(&RenderSettings::default(), FRAME, 0)
+        }
+
+        #[test]
+        fn other_key_finds_nothing() {
+            let other = AnalysisKey {
+                background_start: key().background_start - 1,
+                ..key()
+            };
+            let frames = kept(key(), false);
+            let products = KeptProducts::of(&frames, FRAME, &other, false);
+            assert!(products.analysis.is_none() && products.tiles.is_none());
+        }
+
+        #[test]
+        fn other_mirror_finds_no_tiles() {
+            let frames = kept(key(), false);
+            let products = KeptProducts::of(&frames, FRAME, &key(), true);
+            assert!(
+                products.analysis.is_some(),
+                "the analysis is the mirror's too"
+            );
+            assert!(products.tiles.is_none());
+        }
+
+        #[test]
+        fn stale_analysis_shows_incomplete() {
+            let frames = kept(key(), true);
+            let products = KeptProducts::of(&frames, FRAME, &key(), false);
+            assert!(products.shown(OutputMode::Overlay, false));
+            assert!(!products.complete(OutputMode::Overlay, false));
+            assert!(products.fresh_analysis().is_none());
+        }
+
+        #[test]
+        fn swarm_needs_tiles_in_atlas() {
+            let frames = kept(key(), false);
+            let products = KeptProducts::of(&frames, FRAME, &key(), false);
+            assert!(!products.shown(OutputMode::Swarm, false));
+            assert!(products.complete(OutputMode::Swarm, true));
+        }
+
+        #[test]
+        fn absent_frame_shows_nothing() {
+            let frames = BTreeMap::new();
+            let products = KeptProducts::of(&frames, FRAME, &key(), false);
+            assert!(!products.shown(OutputMode::Overlay, true));
+            assert!(!products.complete(OutputMode::Swarm, true));
+        }
     }
 
     /// Which analysis a frame between analyses shows, at 120 frames a second.
