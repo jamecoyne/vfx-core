@@ -228,16 +228,19 @@ fn render(
 /// returns what differed first.
 ///
 /// Without a budget every frame must match: in several orders, with the
-/// parameter sets in `values` taking turns, after edits upstream, with frames
-/// missing and after clearing the history.
+/// parameter sets in `values` taking turns, after edits upstream that reach the
+/// frame being rendered, with frames missing and after clearing the history. An
+/// edit of earlier frames alone, which leaves the frame being rendered as it
+/// was, need not be seen: an effect may let that frame vouch for what it kept.
 ///
 /// Under a [fetch budget](FrameSource::fetch_budget) each render reads at most
 /// the budget, or twice it while catching up, and:
 /// - renders in order match, for every parameter set;
-/// - a held frame matches within [`held_catch_up_renders`] after a jump, an
-///   edit to every earlier frame, missing frames or another parameter set;
-/// - after an edit to one earlier frame, or missing frames coming back, it
-///   matches within one render more than the frames a render reads;
+/// - a held frame matches within [`held_catch_up_renders`] after a jump, a
+///   grade of every frame, missing frames or another parameter set;
+/// - after an edit to one earlier frame and the held one, or missing frames
+///   coming back, it matches within one render more than the frames a render
+///   reads;
 /// - a stream of fixed frames after a jump, over the clip repeated past what a
 ///   render reads, matches from render [`stream_catch_up_renders`] on;
 /// - a held frame that matches still matches on its next render.
@@ -296,17 +299,10 @@ pub fn check(make: fn() -> Processor, clip: &Clip, values: &[ParamValues]) -> Re
 
     let last = n - 1;
     let (values, values_after) = (&values[0], &values[1..]);
-    let edited = clip.edited_before(last);
+    let edited = clip.edited_before(n);
     let mut kept = cpu_effect(make);
     compare(&mut *kept, clip, last, &[], values, "before an edit")?;
-    compare(
-        &mut *kept,
-        &edited,
-        last,
-        &[],
-        values,
-        "earlier frames edited",
-    )?;
+    compare(&mut *kept, &edited, last, &[], values, "every frame edited")?;
     if last > 0 {
         let mut kept = cpu_effect(make);
         compare(&mut *kept, clip, last - 1, &[], values, "before an edit")?;
@@ -316,7 +312,7 @@ pub fn check(make: fn() -> Processor, clip: &Clip, values: &[ParamValues]) -> Re
             last,
             &[],
             values,
-            "next frame, earlier frames edited",
+            "next frame, every frame edited",
         )?;
     }
 
@@ -412,14 +408,7 @@ pub fn check(make: fn() -> Processor, clip: &Clip, values: &[ParamValues]) -> Re
     let (held, changed) = (held_catch_up_renders(frames, FETCH_BUDGET), frames + 1);
     let mut kept = cpu_effect(make);
     catches_up(&mut *kept, clip, &[], values, held, "after a jump")?;
-    catches_up(
-        &mut *kept,
-        &edited,
-        &[],
-        values,
-        held,
-        "earlier frames edited",
-    )?;
+    catches_up(&mut *kept, &edited, &[], values, held, "every frame edited")?;
     catches_up(&mut *kept, clip, &missing, values, held, "frames missing")?;
     catches_up(
         &mut *kept,
@@ -438,14 +427,14 @@ pub fn check(make: fn() -> Processor, clip: &Clip, values: &[ParamValues]) -> Re
     }
     let middle = last - frames_read(values).min(n as usize) as i64 / 2;
     if middle < last {
-        let one_edited = clip.edited_at(middle);
+        let one_edited = clip.edited_at(middle).edited_at(last);
         catches_up(
             &mut *kept,
             &one_edited,
             &[],
             values,
             changed,
-            "one earlier frame edited",
+            "one earlier frame and the held one edited",
         )?;
     }
 

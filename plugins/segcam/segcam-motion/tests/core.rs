@@ -721,14 +721,14 @@ fn painted_out(frames: &[Image<u8>], range: std::ops::Range<usize>) -> Vec<Image
     edited
 }
 
-/// An edit upstream that only touches frames before the one rendered, as a keyframed grade
-/// or a paint fix can, reaches the render: kept work for those frames isn't trusted blindly.
+/// An edit upstream of several frames that reaches the one rendered, as a paint fix can,
+/// reaches the render: kept work for the earlier frames isn't trusted blindly.
 #[test]
 fn earlier_frame_edit_invalidates_cache() {
     for s in [RenderSettings::default(), swarm_settings()] {
         let frames = crossing::<u8>();
         let last = frames.len() - 1;
-        let edited = painted_out(&frames, last - 4..last);
+        let edited = painted_out(&frames, last - 4..last + 1);
         let cold = render_frames(&s, &edited, last as i64).0;
         assert!(
             cold.pixels != render_frames(&s, &frames, last as i64).0.pixels,

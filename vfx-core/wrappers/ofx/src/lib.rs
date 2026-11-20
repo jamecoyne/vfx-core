@@ -703,30 +703,6 @@ impl<C: CpuDepth> FrameSource for ClipFrames<'_, C> {
         }
     }
 
-    /// `wanted` sees the host's own rows: a check that finds a frame unchanged never converts it.
-    fn with_frame_if_wanted(
-        &mut self,
-        index: usize,
-        wanted: &mut dyn FnMut(&[&[u8]]) -> bool,
-        f: &mut dyn FnMut(Option<vfx_core::cpu::Image<'_>>),
-    ) {
-        self.fetch(index);
-        let Some((_, frame)) = &self.fetched else {
-            f(None);
-            return;
-        };
-        let started = timing::start(&self.times);
-        // SAFETY: `fetched` holds the image alive through the call.
-        let convert = unsafe { cpu_pixels::with_image_bytes(&frame.image, self.canvas, wanted) };
-        if let Some(t) = &mut self.times {
-            t.row_reads += 1;
-            timing::add(&mut t.row_read, started);
-        }
-        if convert {
-            self.with_frame(index, f);
-        }
-    }
-
     fn fixed(&self) -> bool {
         self.earlier_frames_unchanged
     }

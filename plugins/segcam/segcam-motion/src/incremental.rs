@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 
 use vfx_core::cpu::{FrameSource, Image};
 use vfx_core::{Reading, RenderError, Report};
-use vfx_plugin::vfx_host::by_rows;
 
 use crate::analysed_frame::{AnalysedFrames, FinishedFrame};
 use crate::faces::{AnalysedImage, LiveFaces};
@@ -79,14 +78,95 @@ struct AnalysisKey {
     face_source: Option<(i64, i64)>,
 }
 
-/// What a render knows of a frame's pixels from having read them.
-#[derive(Clone, Copy, PartialEq)]
-enum PixelsRead {
-    /// Their hash: an upstream edit can leave the luma grid unchanged.
-    Hash(u64),
-    /// A live source numbers each frame once, so it doesn't pay for a hash. Any later check that
-    /// does hash the frame finds it changed, so it is worked out again.
-    NotHashed,
+/// The largest mean difference per block, in 8 bit levels, between a frame's analysis grid and
+/// the grid kept for it, for the frame to count as unchanged.
+const GRID_MEAN_TOLERANCE: f32 = 0.2;
+
+/// Grid blocks further apart than this, in 8 bit levels, count against [`GRID_OUTLIER_SHARE`].
+const GRID_OUTLIER_LEVELS: u8 = 2;
+
+/// The largest share of grid blocks past [`GRID_OUTLIER_LEVELS`] for a frame to count as
+/// unchanged.
+const GRID_OUTLIER_SHARE: f32 = 0.005;
+
+/// The largest difference, in 8 bit levels, of any coarse block's mean red, green or blue for a
+/// frame to count as unchanged. The grid is luma only, and a grade can keep the luma.
+const COLOUR_TOLERANCE: f32 = 0.5;
+
+/// The coarse blocks [`ColourBlocks`] averages, across and down.
+const COLOUR_BLOCKS: (usize, usize) = (16, 9);
+
+/// The mean red, green and blue of each of a frame's [`COLOUR_BLOCKS`], in 8 bit levels, from
+/// the same points [`downsample`] reads for the grid. Empty for a frame read without them.
+#[derive(Default)]
+struct ColourBlocks(Vec<[f32; 3]>);
+
+impl ColourBlocks {
+    fn of<C: Channel>(v: &View<C>, grid_width: i32) -> Self {
+        if v.is_empty() || grid_width <= 0 {
+            return Self::default();
+        }
+        let (src_w, src_h) = (v.width, v.height);
+        let gw = grid_width.min(src_w);
+        let gh = 1.max((f64::from(gw) * f64::from(src_h) / f64::from(src_w)).round() as i32);
+        let scale = |i: i32, n: i32, d: i32| (i64::from(i) * i64::from(n) / i64::from(d)) as i32;
+        let (bw, bh) = COLOUR_BLOCKS;
+        let mut sums = vec![([0.0f32; 3], 0u32); bw * bh];
+        for gy in 0..gh {
+            let y0 = scale(gy, src_h, gh);
+            let y1 = (y0 + 1).max(scale(gy + 1, src_h, gh));
+            let rows = [v.row(y0), v.row((src_h - 1).min((y0 + y1) / 2))];
+            let by = gy as usize * bh / gh as usize;
+            for gx in 0..gw {
+                let x0 = scale(gx, src_w, gw);
+                let x1 = (x0 + 1).max(scale(gx + 1, src_w, gw));
+                let xb = (src_w - 1).min((x0 + x1) / 2) as usize;
+                let (sum, n) = &mut sums[by * bw + gx as usize * bw / gw as usize];
+                for row in rows {
+                    for p in [&row[x0 as usize], &row[xb]] {
+                        sum[0] += 255.0 * p.red.to_unit();
+                        sum[1] += 255.0 * p.green.to_unit();
+                        sum[2] += 255.0 * p.blue.to_unit();
+                        *n += 1;
+                    }
+                }
+            }
+        }
+        Self(Vec::from_iter(sums.into_iter().map(|(sum, n)| {
+            let n = n.max(1) as f32;
+            [sum[0] / n, sum[1] / n, sum[2] / n]
+        })))
+    }
+}
+
+/// Whether a frame read again as `grid` and `colour` is unchanged from what `kept` holds of
+/// it, within [`GRID_MEAN_TOLERANCE`], [`GRID_OUTLIER_SHARE`] and [`COLOUR_TOLERANCE`]. A frame
+/// kept without a grid or colour, or with another size, has changed.
+fn unchanged(kept: &KeptFrame, grid: &LumaGrid, colour: &ColourBlocks) -> bool {
+    let Some(kept_grid) = kept.record.grid.as_ref() else {
+        return false;
+    };
+    if !kept.read
+        || !kept_grid.same_shape(grid)
+        || grid.pixels.is_empty()
+        || kept.colour.0.len() != colour.0.len()
+        || colour.0.is_empty()
+    {
+        return false;
+    }
+    let (mut total, mut outliers) = (0u64, 0usize);
+    for (a, b) in kept_grid.pixels.iter().zip(&grid.pixels) {
+        let d = a.abs_diff(*b);
+        total += u64::from(d);
+        outliers += usize::from(d > GRID_OUTLIER_LEVELS);
+    }
+    let blocks = grid.pixels.len() as f32;
+    let colours = kept.colour.0.iter().zip(&colour.0);
+    total as f32 / blocks <= GRID_MEAN_TOLERANCE
+        && outliers as f32 / blocks <= GRID_OUTLIER_SHARE
+        && colours
+            .flat_map(|(a, b)| (0..3).map(move |c| (a[c] - b[c]).abs()))
+            .all(|d| d <= COLOUR_TOLERANCE)
 }
 
 /// A frame's segments, with the key they were found for.
@@ -119,7 +199,11 @@ struct FrameRecord {
 #[derive(Default)]
 struct KeptFrame {
     record: FrameRecord,
-    read: Option<PixelsRead>,
+    /// The frame's pixels were read and its grid is theirs. A live source that numbers each
+    /// frame once sets it without [`Self::colour`], so a later check finds the frame changed.
+    read: bool,
+    /// The colour of the pixels read, which [`unchanged`] compares beside the grid.
+    colour: ColourBlocks,
     /// Under a fetch budget, an earlier frame its analysis used has changed
     /// or wasn't read. The analysis and tiles are drawn until redone.
     stale: bool,
@@ -150,7 +234,8 @@ pub struct IncrementalRenderer {
     /// [`KeptFrame::last_checked`].
     budgeted_render_count: u64,
     /// The last budgeted render from an unfixed source, which may follow an
-    /// edit. A stream checks the frames checked before it.
+    /// edit. A stream checks the frames checked before it. Zero once a render's
+    /// frame vouches for the records.
     last_unfixed_render: u64,
     /// The budgeted render where the current run of changes was found.
     /// Frames checked before it are read oldest first with those to rebuild,
@@ -504,7 +589,7 @@ impl IncrementalRenderer {
         }
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));
-        let current_hash = self.check_for_restart(&plan, source);
+        self.compare_current_frame::<C>(&mut plan, source);
         if !plan.live || !s.faces.any() {
             self.analyser.live_faces.forget();
         }
@@ -548,11 +633,11 @@ impl IncrementalRenderer {
         } else {
             i64::MIN
         };
-        // A hash vouches for what a frame's pixels gave. Those of a frame out of the source's reach
-        // get released, so a source that hands it over again later has it worked out again.
+        // The read mark of a frame out of the source's reach goes, so a source that hands it over
+        // again later has it worked out again.
         if plan.fixed && held != i64::MAX {
             for (_, kept) in self.kept.range_mut(..oldest_held_frame) {
-                kept.read = None;
+                kept.read = false;
             }
         }
         plan.takes_faces_on_held_picture = self.drop_analysis_for_waiting_faces(&plan);
@@ -585,10 +670,11 @@ impl IncrementalRenderer {
                 // A frame found missing is checked for its return with the
                 // verified ones, or a missing frame that is never analysed would
                 // take the budget every render.
-                let known_missing: Vec<i64> = rebuild
-                    .iter()
-                    .copied()
-                    .filter(|&f| f != number && self.is_known_missing(f))
+                let known_missing: Vec<i64> = plan
+                    .frames_feeding_analysis()
+                    .into_iter()
+                    .chain(rebuild.iter().copied())
+                    .filter(|&f| f != number && f >= oldest_held_frame && self.is_known_missing(f))
                     .collect();
                 for f in &known_missing {
                     rebuild.remove(f);
@@ -636,6 +722,14 @@ impl IncrementalRenderer {
                         *f != number && *f >= oldest_held_frame && !self.kept.contains_key(f)
                     })
                     .collect();
+                // A frame to rebuild that was read before the change was found is checked as
+                // it is read, or a stream would rebuild it from its old pixels.
+                let rebuild_unchecked: BTreeSet<i64> = rebuild
+                    .iter()
+                    .copied()
+                    .filter(|f| self.kept.get(f).is_some_and(|kept| kept.read))
+                    .filter(|f| checked(f) < verified_from)
+                    .collect();
                 let unverified = BTreeSet::from_iter(unverified);
                 let reads = Self::budgeted_reads(
                     rebuild,
@@ -647,6 +741,7 @@ impl IncrementalRenderer {
                     budget,
                 );
                 (checks, deferred) = (reads.checks, reads.deferred);
+                checks.extend(reads.read.intersection(&rebuild_unchecked));
                 reads.read
             }
         };
@@ -659,40 +754,12 @@ impl IncrementalRenderer {
         let mut cut_frames = Vec::new();
         for frame in frames_to_read {
             let index = (frame - plan.window_start) as usize;
-            let before = self.read_before(frame);
-            // A fixed source's frames are verified only when they are in `checks`; the rest reuse a
-            // known hash.
+            let read_before = self.kept.get(&frame).is_some_and(|kept| kept.read);
+            // A fixed source's frames are verified only when they are in `checks`.
             let verify = !plan.fixed || checks.contains(&frame);
-            let read_known = if !verify && before.is_some() {
-                before
-            } else if plan.numbers_identify_frames && !verify {
-                Some(PixelsRead::NotHashed)
-            } else if frame == number {
-                current_hash.map(PixelsRead::Hash)
-            } else {
-                None
-            };
-            let read = std::cell::Cell::new(read_known);
-            // A frame found unchanged with nothing left to work out needs no pixels, and
-            // converting them is most of what a check costs a host that converts. A fixed
-            // source lists only frames it needs, besides checks. Decided here, after
-            // earlier frames' changes have dropped what they invalidate.
-            let may_skip_unchanged = verify
-                && frame != number
-                && (!plan.to_analyse.contains(&frame)
-                    || self.is_cached(frame, &analysis_key(s, frame, plan.window_start), s));
-            let mut wanted = |rows: &[&[u8]]| {
-                if read_known.is_some() {
-                    return true;
-                }
-                let hashed = PixelsRead::Hash(frame_hash(rows));
-                read.set(Some(hashed));
-                !(may_skip_unchanged && before == Some(hashed))
-            };
             let mut use_frame = |image: Option<Image<'_>>| {
                 let view = image.and_then(C::view);
-                let read = read.get();
-                self.note_pixels(&plan, frame, view.as_ref(), read, verify, &mut missing);
+                changed |= self.note_pixels(&plan, frame, view.as_ref(), verify, &mut missing);
                 if self.analyse_frame(&plan, frame, view.as_ref(), &missing) {
                     cut_frames.push(frame);
                 }
@@ -700,12 +767,11 @@ impl IncrementalRenderer {
                     drawn = self.draw(s, count, number, view, out);
                 }
             };
-            source.with_frame_if_wanted(index, &mut wanted, &mut use_frame);
-            changed |= verify && before.is_some() && read.get().is_some_and(|r| Some(r) != before);
+            source.with_frame(index, &mut use_frame);
             // A frame the host didn't hand over goes to the back too, or it would take the
             // budget every render.
             if plan.fetch_budget.is_some()
-                && (verify || before.is_none())
+                && (verify || !read_before)
                 && let Some(kept) = self.kept.get_mut(&frame)
             {
                 kept.last_checked = self.budgeted_render_count;
@@ -855,7 +921,7 @@ impl IncrementalRenderer {
         if let Some(mut analysed) = finished {
             let kept = self.kept.entry(analysed.number).or_default();
             kept.record.grid = Some(std::mem::take(&mut analysed.grid));
-            kept.read = Some(PixelsRead::NotHashed);
+            kept.read = true;
             // The swarm and this render's own frame key analyses under this render's plan.
             // Marks show an earlier frame's analysis, so they key it under that frame's plan
             // (`plan.at`).
@@ -1085,37 +1151,52 @@ impl IncrementalRenderer {
         }
     }
 
-    /// Clears the history if the source started over, or if a fixed source can't hand over the
-    /// current frame, and returns the current frame's hash if that took one. A fixed source's
-    /// earlier frames never change, so only the current frame is hashed: a different hash means the
-    /// source restarted. A live source numbers each frame once, so its frames aren't hashed at all,
-    /// and a lower number means it restarted.
-    fn check_for_restart(
+    /// Compares the current frame, when it was read before, with what is kept of it.
+    ///
+    /// A live source numbers each frame once, so a lower number means it started over and the
+    /// history is cleared. Otherwise the current frame is read and compared by [`unchanged`]:
+    /// - in a stream, a changed current frame means the source started over, and the history
+    ///   is cleared;
+    /// - in any other render, an unchanged current frame vouches for every kept record, and the
+    ///   render reads like a stream: it fetches no frame it has a record of to check it. A
+    ///   changed one leaves the render to check them.
+    fn compare_current_frame<C: Depth>(
         &mut self,
-        plan: &RenderPlan<'_>,
+        plan: &mut RenderPlan<'_>,
         source: &mut dyn FrameSource,
-    ) -> Option<u64> {
-        let mut current_hash = None;
+    ) {
         if plan.numbers_identify_frames {
-            let newest_read = self.kept.iter().rev().find(|(_, k)| k.read.is_some());
+            let newest_read = self.kept.iter().rev().find(|(_, k)| k.read);
             if newest_read.is_some_and(|(&newest, _)| plan.number < newest) {
                 self.clear_history();
             }
-        } else if plan.fixed {
-            source.with_frame_if_wanted(
-                (plan.number - plan.window_start) as usize,
-                &mut |rows| {
-                    current_hash = Some(frame_hash(rows));
-                    false
-                },
-                &mut |_| {},
-            );
-            let read = self.read_before(plan.number);
-            if current_hash.is_none_or(|hash| read.is_some_and(|r| r != PixelsRead::Hash(hash))) {
-                self.clear_history();
-            }
+            return;
         }
-        current_hash
+        let matches = self
+            .kept
+            .get(&plan.number)
+            .filter(|kept| kept.read)
+            .map(|kept| {
+                let mut matches = false;
+                source.with_frame((plan.number - plan.window_start) as usize, &mut |image| {
+                    if let Some(view) = image.and_then(C::view) {
+                        let grid = downsample(&view, plan.s.grid_width);
+                        let colour = ColourBlocks::of(&view, plan.s.grid_width);
+                        matches = unchanged(kept, &grid, &colour);
+                    }
+                });
+                matches
+            });
+        let stream = plan.fixed;
+        match (plan.fixed, matches) {
+            (true, Some(false)) => self.clear_history(),
+            (false, Some(true)) => plan.fixed = true,
+            _ => {}
+        }
+        // Records a frame vouched for need no check for an edit before it.
+        if plan.fixed && !stream {
+            self.last_unfixed_render = 0;
+        }
     }
 
     /// Whether a finished detection waits while the current frame's analysis is already kept, in
@@ -1139,43 +1220,57 @@ impl IncrementalRenderer {
         }
     }
 
-    /// Records that `frame` was read as `read`, with its grid, and drops what a
-    /// change to it invalidates if the read was to `verify` it. A frame with no
-    /// pixels or no `read` counts as missing.
+    /// Records that `frame` was read as `view`, with its grid and colour, and returns whether a
+    /// read to `verify` it found it changed past [`unchanged`]'s tolerance, which drops what the
+    /// change invalidates. An unchanged frame keeps the grid it had. A frame with no pixels
+    /// counts as missing.
     fn note_pixels<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
         frame: i64,
         view: Option<&View<C>>,
-        read: Option<PixelsRead>,
         verify: bool,
         missing: &mut BTreeSet<i64>,
-    ) {
-        let (Some(v), Some(read)) = (view, read) else {
+    ) -> bool {
+        let Some(v) = view else {
             // A frame already known missing changed nothing since it was found so.
             if !self.is_known_missing(frame) {
                 self.invalidate_frame(plan, frame);
             }
             missing.insert(frame);
             // Under a fetch budget it counts as empty, as in a fresh render, so later
-            // renders don't spend the budget asking for it again. Without a hash a check
-            // still does.
+            // renders don't spend the budget asking for it again. Unread, a check still does.
             if plan.fetch_budget.is_some() {
                 self.kept.entry(frame).or_default().record.grid = Some(LumaGrid::default());
             }
-            return;
+            return false;
         };
-        if self.read_before(frame) != Some(read) {
-            // A fixed source's frame read without a check can't have changed what later
-            // frames computed from it; in other sources, and in a check, an uncached frame
-            // may have.
-            if verify {
-                self.invalidate_frame(plan, frame);
-            }
-            let kept = self.kept.entry(frame).or_default();
-            kept.record.grid = Some(downsample(v, plan.s.grid_width));
-            kept.read = Some(read);
+        let read_before = self.kept.get(&frame).is_some_and(|kept| kept.read);
+        // A fixed source's frame read before and not checked is as it was.
+        if read_before && !verify {
+            return false;
         }
+        let grid = downsample(v, plan.s.grid_width);
+        // A live source numbers each frame once and never compares one.
+        let colour = match plan.numbers_identify_frames {
+            true => ColourBlocks::default(),
+            false => ColourBlocks::of(v, plan.s.grid_width),
+        };
+        if self
+            .kept
+            .get(&frame)
+            .is_some_and(|kept| unchanged(kept, &grid, &colour))
+        {
+            return false;
+        }
+        // A fixed source's frame read without a check can't have changed what later frames
+        // computed from it; in other sources, and in a check, an uncached frame may have.
+        if verify {
+            self.invalidate_frame(plan, frame);
+        }
+        let kept = self.kept.entry(frame).or_default();
+        (kept.record.grid, kept.colour, kept.read) = (Some(grid), colour, true);
+        verify && read_before
     }
 
     /// Works out `frame`'s analysis and tiles if this render wants them and they
@@ -1662,17 +1757,14 @@ impl IncrementalRenderer {
         kept_grid(&self.kept, frame).is_some_and(|g| g.count() == 0)
     }
 
-    fn read_before(&self, frame: i64) -> Option<PixelsRead> {
-        self.kept.get(&frame)?.read
-    }
-
-    /// Drops `frame`'s grid and hash, and the motion and tiles of the frames that
+    /// Drops `frame`'s grid, colour and read mark, and the motion and tiles of the frames that
     /// used it. Under a fetch budget those are stale instead, and drawn until they
     /// are worked out again.
     fn invalidate_frame(&mut self, plan: &RenderPlan<'_>, frame: i64) {
         if let Some(kept) = self.kept.get_mut(&frame) {
             kept.record.grid = None;
-            kept.read = None;
+            kept.colour = ColourBlocks::default();
+            kept.read = false;
         }
         // The frame's own work is redone while its pixels are at hand, or, for a
         // missing frame outside the swarm, not done at all, as in a fresh render.
@@ -2287,42 +2379,6 @@ fn reused_faces(motion: &Segmentation, frame: i64) -> impl Iterator<Item = motio
             reused_from: b.reused_from.or(Some((frame, i))),
             ..*b
         })
-}
-
-const HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
-
-fn fold_hash(hashes: impl Iterator<Item = u64>) -> u64 {
-    hashes.fold(0, |h, l| {
-        (h ^ l).wrapping_mul(HASH_MULTIPLIER).rotate_left(31)
-    })
-}
-
-/// A hash of a row, read as u64 words in four lanes so it's limited by memory bandwidth.
-fn row_hash(bytes: &[u8]) -> u64 {
-    let mut lanes = [0u64; 4];
-    let (words, rest) = bytes.as_chunks::<8>();
-    for chunk in words.chunks(4) {
-        for (lane, word) in lanes.iter_mut().zip(chunk) {
-            *lane = (*lane ^ u64::from_le_bytes(*word))
-                .wrapping_mul(HASH_MULTIPLIER)
-                .rotate_left(29);
-        }
-    }
-    for &b in rest {
-        lanes[0] = (lanes[0] ^ u64::from(b)).wrapping_mul(HASH_MULTIPLIER);
-    }
-    fold_hash(lanes.into_iter())
-}
-
-/// A hash of every byte of a frame ([`FrameSource::with_frame_if_wanted`]), on the host worker
-/// threads, from the rows' hashes in order, so any thread count gives the same one. A stream's
-/// single frame hashes on threads too: one thread made a stream render slower at 1080p Float.
-fn frame_hash(rows: &[&[u8]]) -> u64 {
-    let mut hashes = vec![0u64; rows.len()];
-    by_rows(&mut hashes, 1, |y, hash| {
-        hash[0] = row_hash(rows[y]);
-    });
-    fold_hash(hashes.into_iter())
 }
 
 #[cfg(test)]
@@ -4481,8 +4537,8 @@ mod tests {
         }
     }
 
-    /// A source whose [`FrameSource::with_frame`] is costly, and which holds frames in other bytes
-    /// than it shows, as a host does: reversed rows, counting the frames it converts.
+    /// A source whose [`FrameSource::with_frame`] is costly, as a host's is, counting the frames
+    /// it converts.
     struct ConvertingFrames<'a> {
         frames: &'a [Vec<Argb<u8>>],
         converted: Vec<usize>,
@@ -4495,22 +4551,6 @@ mod tests {
                 .frames
                 .get(index)
                 .map(|p| Image::U8(View::from_pixels(p, W, H))));
-        }
-
-        fn with_frame_if_wanted(
-            &mut self,
-            index: usize,
-            wanted: &mut dyn FnMut(&[&[u8]]) -> bool,
-            f: &mut dyn FnMut(Option<Image<'_>>),
-        ) {
-            if let Some(pixels) = self.frames.get(index) {
-                let mut rows = View::from_pixels(pixels, W, H).byte_rows();
-                rows.reverse();
-                if !wanted(&rows) {
-                    return;
-                }
-            }
-            self.with_frame(index, f);
         }
     }
 
@@ -4566,16 +4606,6 @@ mod tests {
         fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
             self.record_earlier(index);
             self.frames.with_frame(index, f);
-        }
-
-        fn with_frame_if_wanted(
-            &mut self,
-            index: usize,
-            wanted: &mut dyn FnMut(&[&[u8]]) -> bool,
-            f: &mut dyn FnMut(Option<Image<'_>>),
-        ) {
-            self.record_earlier(index);
-            self.frames.with_frame_if_wanted(index, wanted, f);
         }
 
         fn fetch_budget(&self) -> Option<usize> {
@@ -4733,10 +4763,20 @@ mod tests {
         for _ in 0..3 * catch_up_renders(&s, 4) {
             render(&mut state, &frames, 30, false, Some(4));
         }
+        let unedited = frames.clone();
+        // The edit reaches the paused frame, which the stream's first render compares.
         match edit_every_frame {
-            true => invert_red(&mut frames[..30]),
-            false => invert_red(&mut frames[22..=22]),
+            true => invert_red(&mut frames[..=30]),
+            false => {
+                invert_red(&mut frames[22..=22]);
+                invert_red(&mut frames[30..=30]);
+            }
         }
+        assert!(
+            render(&mut renderer(), &frames, 31, false, None)
+                != render(&mut renderer(), &unedited, 31, false, None),
+            "the edit leaves frame 31 as it was"
+        );
         // Play starts with a render that isn't a stream, then streams.
         render(&mut state, &frames, 30, false, Some(4));
         let mut matched_from = None;
@@ -5328,10 +5368,11 @@ mod tests {
             let earlier = (crate::previous_frames_needed(&s) as usize).min(n);
             let mut state = renderer();
             let settled = (0..8).any(|_| {
-                render_budgeted(&mut state, &s, &frames, n, usize::MAX).converted == [earlier]
+                let render = render_budgeted(&mut state, &s, &frames, n, usize::MAX);
+                converted_only(&render.converted, earlier)
             });
             assert!(settled, "renders before the edit never settled");
-            invert_red(&mut frames[..n]);
+            invert_red(&mut frames[..=n]);
             let cold = render_budgeted(&mut renderer(), &s, &frames, n, usize::MAX);
             let renders = catch_up_renders(&s, 2);
             let mut converted = vec![0; earlier];
@@ -5350,23 +5391,24 @@ mod tests {
         }
 
         /// An edit to earlier frames found by a budgeted check leaves the motion
-        /// that used them drawn until it is redone, so the trail doesn't empty.
+        /// that used them kept and drawn until it is redone, so the trail doesn't empty.
         #[test]
         fn draws_stale_motion_after_edit() {
             let s = swarm_settings();
             let mut frames = crossing();
             let n = frames.len() - 1;
             let mut state = renderer();
-            let (before, _) = render_converting(&mut state, &frames, n);
-            invert_red(&mut frames[..n]);
+            render_converting(&mut state, &frames, n);
+            invert_red(&mut frames[..=n]);
             let first = render_budgeted(&mut state, &s, &frames, n, 2);
             assert_eq!(first.earlier.len(), 2);
-            assert!(
-                first.pixels == before,
-                "the first check after the edit drew what was kept"
-            );
+            let kept_stale = state
+                .kept
+                .range(..n as i64)
+                .filter(|(_, kept)| kept.stale && kept.record.analysis.is_some());
+            assert!(kept_stale.count() > 0, "no motion kept to draw");
             let (cold, _) = render_converting(&mut renderer(), &frames, n);
-            assert!(cold != before, "the edit changes the picture");
+            assert!(cold != first.pixels, "caught up in one render");
             let renders = catch_up_renders(&s, 2);
             let caught_up = (1..=renders).any(|_| {
                 let render = render_budgeted(&mut state, &s, &frames, n, 2);
@@ -5378,34 +5420,6 @@ mod tests {
                 render.pixels == cold
             });
             assert!(caught_up, "not caught up in {renders} renders");
-        }
-
-        /// An edit to the frame a settled held frame's checks just read waits for the
-        /// rotation to come back, and the frames checked before then are read again:
-        /// 27 renders here, where a jump takes at most 15.
-        #[test]
-        fn catches_up_after_one_frame_edit() {
-            let s = RenderSettings {
-                background_frames: 16,
-                trail_frames: 12,
-                ..swarm_settings()
-            };
-            let mut frames: Vec<_> = (0..40).map(|f| crossing()[f % 14].clone()).collect();
-            let n = frames.len() - 1;
-            let start = n - (crate::previous_frames_needed(&s) as usize).min(n);
-            let mut state = renderer();
-            for _ in 0..2 * catch_up_renders(&s, 2) {
-                render_budgeted(&mut state, &s, &frames, n, 2);
-            }
-            let checked = render_budgeted(&mut state, &s, &frames, n, 2).earlier;
-            let just_checked = start + checked.last().expect("a settled render checks");
-            invert_red(&mut frames[just_checked..=just_checked]);
-            let cold = render_budgeted(&mut renderer(), &s, &frames, n, usize::MAX);
-            let renders = (1..=40)
-                .find(|_| render_budgeted(&mut state, &s, &frames, n, 2).pixels == cold.pixels);
-            assert_eq!(renders, Some(27), "frame {just_checked} edited");
-            let again = render_budgeted(&mut state, &s, &frames, n, 2);
-            assert!(again.pixels == cold.pixels, "stays caught up");
         }
 
         /// Threshold reads no background, so a frame's change reaches no later frame.
@@ -5438,20 +5452,16 @@ mod tests {
 
         /// A stream after an edit reads its stale and unchecked frames oldest first
         /// as a held frame does, so frames aren't rebuilt from background frames not
-        /// checked yet: 6 renders after an edit to every earlier frame, 8 after an
-        /// edit to one, with a budget of 4 for 28 earlier frames.
+        /// checked yet: 4 renders after an edit to every frame, 1 after an edit to
+        /// one earlier frame and the paused one, with a budget of 4 for 28 earlier
+        /// frames.
         #[test]
         fn stream_after_edit_catches_up() {
-            assert_eq!(
+            let renders = (
                 stream_renders_after_edit(true),
-                6,
-                "every earlier frame edited"
-            );
-            assert_eq!(
                 stream_renders_after_edit(false),
-                8,
-                "one earlier frame edited"
             );
+            assert_eq!(renders, (4, 1), "(every frame edited, two frames edited)");
         }
 
         /// Playback that dropped frames keeps no hashes of earlier frames. A held
@@ -5528,127 +5538,6 @@ mod tests {
         }
     }
 
-    mod frame_hash {
-        use super::*;
-
-        /// An odd width, so rows of 8-bit pixels don't end on a whole word of the hash.
-        const SIZE: (i32, i32) = (201, 130);
-
-        fn u8_pixels() -> Vec<Argb<u8>> {
-            (0..SIZE.0 * SIZE.1)
-                .map(|i| {
-                    let v = (i * 7919 % 256) as u8;
-                    Argb {
-                        alpha: 255,
-                        red: v,
-                        green: v.wrapping_add(1),
-                        blue: v.wrapping_add(2),
-                    }
-                })
-                .collect()
-        }
-
-        /// Hashes are compared across renders that may run on different numbers of threads.
-        #[test]
-        fn equals_folded_row_hashes() {
-            let (w, h) = SIZE;
-            let pixels = u8_pixels();
-            let rows = View::from_pixels(&pixels, w, h).byte_rows();
-            assert_eq!(
-                frame_hash(&rows),
-                fold_hash(rows.iter().map(|row| row_hash(row)))
-            );
-
-            let floats: Vec<Argb<f32>> = (0..w * h)
-                .map(|i| Argb {
-                    alpha: 1.0,
-                    red: i as f32 / 7.0,
-                    green: 0.25,
-                    blue: 0.5,
-                })
-                .collect();
-            let rows = View::from_pixels(&floats, w, h).byte_rows();
-            assert_eq!(
-                frame_hash(&rows),
-                fold_hash(rows.iter().map(|row| row_hash(row)))
-            );
-        }
-
-        #[test]
-        fn changes_with_any_pixel_or_row_order() {
-            let (w, h) = SIZE;
-            let mut pixels = u8_pixels();
-            let hash = |pixels: &[Argb<u8>]| {
-                let rows = View::from_pixels(pixels, w, h).byte_rows();
-                let hash = frame_hash(&rows);
-                assert_eq!(hash, fold_hash(rows.iter().map(|row| row_hash(row))));
-                hash
-            };
-            let before = hash(&pixels);
-            let last = pixels.len() - 1;
-            for at in [0, w as usize - 1, last / 2, last] {
-                pixels[at].green ^= 1;
-                assert_ne!(hash(&pixels), before, "a change at pixel {at}");
-                pixels[at].green ^= 1;
-            }
-            assert_eq!(hash(&pixels), before);
-            let (top, bottom) = pixels.split_at_mut(w as usize);
-            top.swap_with_slice(&mut bottom[..w as usize]);
-            assert_ne!(hash(&pixels), before, "two rows swapped");
-        }
-
-        /// A Float frame hashes as its bits. Equal bits are the same frame, whatever the values, NaN
-        /// included. Equal values in other bits, 0 and -0 or NaNs with other payloads, are a changed
-        /// frame: that costs the work again, and never keeps work for pixels that changed.
-        #[test]
-        fn float_rows_hash_by_bits() {
-            let (w, h) = (5, 3);
-            let mut floats = vec![
-                Argb {
-                    alpha: 1.0f32,
-                    red: 0.0,
-                    green: 0.5,
-                    blue: 0.25,
-                };
-                (w * h) as usize
-            ];
-            let hash =
-                |floats: &[Argb<f32>]| frame_hash(&View::from_pixels(floats, w, h).byte_rows());
-            let zero = hash(&floats);
-            floats[7].red = -0.0;
-            assert_ne!(hash(&floats), zero, "-0 in place of 0");
-            floats[7].red = f32::NAN;
-            let nan = hash(&floats);
-            assert_eq!(hash(&floats), nan, "the same NaN");
-            floats[7].red = f32::from_bits(f32::NAN.to_bits() | 1);
-            assert!(floats[7].red.is_nan());
-            assert_ne!(hash(&floats), nan, "a NaN with another payload");
-            floats[7].red = 0.0;
-            assert_eq!(hash(&floats), zero);
-        }
-
-        /// A host's padding after each row is no part of the frame: a view's rows end at its width.
-        #[test]
-        fn skips_row_padding() {
-            let (w, h) = (3, 4);
-            let row = w as usize * size_of::<Argb<u8>>();
-            let stride = row + 8;
-            let packed: Vec<u8> = (0..h as usize * row)
-                .map(|i| (i * 13 % 256) as u8)
-                .collect();
-            let expected = frame_hash(&View::<u8>::new(&packed, w, h, row).byte_rows());
-            let mut padded = vec![0u8; h as usize * stride];
-            for fill in [0x00, 0xff] {
-                for (y, line) in padded.chunks_mut(stride).enumerate() {
-                    line[..row].copy_from_slice(&packed[y * row..(y + 1) * row]);
-                    line[row..].fill(fill);
-                }
-                let rows = View::<u8>::new(&padded, w, h, stride).byte_rows();
-                assert_eq!(frame_hash(&rows), expected, "padding {fill:#x}");
-            }
-        }
-    }
-
     /// Renders `crossing()` with frame 7's canvas over the drawer's readback limit. Returns
     /// frame 7's result and the GPU draws of the frames after it.
     fn render_oversized_frame() -> (Result<Vec<Argb<u8>>, RenderError>, Vec<bool>) {
@@ -5702,9 +5591,187 @@ mod tests {
         );
     }
 
+    /// Whether a render converted the frame it draws, `n`, and no other.
+    fn converted_only(converted: &[usize], n: usize) -> bool {
+        !converted.is_empty() && converted.iter().all(|&f| f == n)
+    }
+
+    /// `frames` with colours inverted from frame `from` on, as a grade upstream would change them.
+    fn graded_from(frames: &[Vec<Argb<u8>>], from: usize) -> Vec<Vec<Argb<u8>>> {
+        let mut graded = frames.to_vec();
+        for p in graded[from..].iter_mut().flatten() {
+            (p.red, p.green, p.blue) = (255 - p.red, 255 - p.green, 255 - p.blue);
+        }
+        graded
+    }
+
+    mod vouch {
+        use super::*;
+
+        const BUDGET: usize = 2;
+
+        /// Frames under a fetch budget, a stream when `fixed`, recording the earlier frames read.
+        struct Held<'a> {
+            frames: &'a [Vec<Argb<u8>>],
+            fixed: bool,
+            earlier: BTreeSet<usize>,
+        }
+
+        impl FrameSource for Held<'_> {
+            fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
+                if index + 1 != self.frames.len() {
+                    self.earlier.insert(index);
+                }
+                f(self
+                    .frames
+                    .get(index)
+                    .map(|p| Image::U8(View::from_pixels(p, W, H))));
+            }
+
+            fn fixed(&self) -> bool {
+                self.fixed
+            }
+
+            fn fetch_budget(&self) -> Option<usize> {
+                Some(BUDGET)
+            }
+        }
+
+        /// Renders frame `n`, as a stream when `fixed`, and returns its pixels and the numbers
+        /// of the earlier frames it read.
+        fn render_held(
+            state: &mut IncrementalRenderer,
+            frames: &[Vec<Argb<u8>>],
+            n: usize,
+            fixed: bool,
+        ) -> (Vec<Argb<u8>>, BTreeSet<usize>) {
+            let s = swarm_settings();
+            let start = n.saturating_sub(crate::previous_frames_needed(&s) as usize);
+            let clip = &frames[start..=n];
+            let mut source = Held {
+                frames: clip,
+                fixed,
+                earlier: BTreeSet::new(),
+            };
+            let mut pixels = vec![Argb::default(); (W * H) as usize];
+            let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+            state
+                .render_frame(&s, &mut source, clip.len(), n as i64, out)
+                .unwrap();
+            (pixels, source.earlier.iter().map(|i| i + start).collect())
+        }
+
+        /// Frames 0 to `last` played as a stream, as Resolve hands them over once playback runs.
+        fn played(frames: &[Vec<Argb<u8>>], last: usize) -> IncrementalRenderer {
+            let mut state = renderer();
+            for n in 0..=last {
+                render_held(&mut state, frames, n, true);
+            }
+            state
+        }
+
+        #[test]
+        fn pause_reads_nothing_kept() {
+            let frames = crossing();
+            let n = frames.len() - 1;
+            let mut state = played(&frames, n);
+            let (_, earlier) = render_held(&mut state, &frames, n, false);
+            assert!(earlier.is_empty(), "read {earlier:?}");
+        }
+
+        /// A stop onto a frame with no record checks; the pause on it after reads nothing kept.
+        #[test]
+        fn pause_after_stop_reads_nothing_kept() {
+            let frames = crossing();
+            let n = frames.len() - 1;
+            let mut state = played(&frames, n - 3);
+            render_held(&mut state, &frames, n, false);
+            for _ in 0..3 {
+                let (_, earlier) = render_held(&mut state, &frames, n, false);
+                assert!(earlier.is_empty(), "read {earlier:?}");
+            }
+        }
+
+        #[test]
+        fn unread_frames_still_read() {
+            let frames = crossing();
+            let n = frames.len() - 1;
+            let mut state = played(&frames, n - 3);
+            render_held(&mut state, &frames, n - 3, false);
+            let (_, earlier) = render_held(&mut state, &frames, n, false);
+            assert_eq!(earlier, BTreeSet::from([n - 2, n - 1]));
+        }
+
+        #[test]
+        fn changed_frame_redoes_trail() {
+            let frames = crossing();
+            let n = frames.len() - 1;
+            let mut state = played(&frames, n);
+            let graded = graded_from(&frames, 0);
+            let (_, earlier) = render_held(&mut state, &graded, n, false);
+            assert!(!earlier.is_empty(), "read nothing");
+            let want = render(&mut renderer(), &graded, n);
+            let renders = catch_up_renders(&swarm_settings(), BUDGET);
+            let caught_up =
+                (0..renders).any(|_| render_held(&mut state, &graded, n, false).0 == want);
+            assert!(caught_up, "no match within {renders} renders");
+        }
+
+        /// A kept frame whose grid is `level` everywhere, with uniform colour.
+        fn kept_flat(level: u8) -> KeptFrame {
+            let (w, h) = (192, 108);
+            let blocks = COLOUR_BLOCKS.0 * COLOUR_BLOCKS.1;
+            KeptFrame {
+                record: FrameRecord {
+                    grid: Some(LumaGrid {
+                        width: w,
+                        height: h,
+                        pixels: vec![level; (w * h) as usize],
+                    }),
+                    ..FrameRecord::default()
+                },
+                read: true,
+                colour: ColourBlocks(vec![[f32::from(level); 3]; blocks]),
+                ..KeptFrame::default()
+            }
+        }
+
+        /// A grid of `level`, raised by 1 in `ones` of every 1000 blocks and by 3 in `threes`.
+        fn grid_with(level: u8, ones: usize, threes: usize) -> LumaGrid {
+            let pixels = Vec::from_fn(192 * 108, |i| match i % 1000 {
+                k if k < threes => level + 3,
+                k if k < threes + ones => level + 1,
+                _ => level,
+            });
+            LumaGrid {
+                width: 192,
+                height: 108,
+                pixels,
+            }
+        }
+
+        /// Resolve's playback against paused on a 4K timeline that scales 1080p media: a grid
+        /// mean of 0.106 with 0.21% of blocks over 2 levels.
+        #[test]
+        fn playback_noise_unchanged() {
+            let kept = kept_flat(100);
+            let colour = ColourBlocks(kept.colour.0.clone());
+            assert!(unchanged(&kept, &grid_with(100, 100, 2), &colour));
+        }
+
+        /// The same frame at another resolution: a grid mean of 0.31.
+        #[test]
+        fn rescaled_frame_changed() {
+            let kept = kept_flat(100);
+            let colour = ColourBlocks(kept.colour.0.clone());
+            assert!(!unchanged(&kept, &grid_with(100, 310, 0), &colour));
+        }
+    }
+
     mod check {
         use super::*;
 
+        /// The current frame vouches for every kept record, so a repeat reads nothing else.
         #[test]
         fn unchanged_converts_only_drawn_frame() {
             let frames = crossing();
@@ -5713,30 +5780,51 @@ mod tests {
             let (first, _) = render_converting(&mut state, &frames, n);
             let (same, converted) = render_converting(&mut state, &frames, n);
             assert_eq!(same, first);
-            assert_eq!(converted, [n], "nothing changed");
+            assert!(converted_only(&converted, n), "read {converted:?}");
         }
 
-        /// A change anywhere in an earlier frame converts that frame again and none before it.
+        /// An edit of earlier frames alone leaves the current frame vouching, so it isn't seen.
         #[test]
-        fn earlier_edit_matches_cold_render() {
-            let mut frames = crossing();
+        fn earlier_edit_alone_unseen() {
+            let frames = crossing();
             let n = frames.len() - 1;
             let mut state = renderer();
-            for _ in 0..2 {
-                render_converting(&mut state, &frames, n);
-            }
+            let (before, _) = render_converting(&mut state, &frames, n);
+            let mut edited = frames.clone();
+            edited[4] = graded_from(&frames, 4)[4].clone();
+            let (after, converted) = render_converting(&mut state, &edited, n);
+            assert!(converted_only(&converted, n), "read {converted:?}");
+            assert_eq!(after, before);
+        }
 
-            for pixel in [0, frames[4].len() - 1, frames[4].len() / 2] {
-                frames[4][pixel].alpha ^= 1;
-                let (_, converted) = render_converting(&mut state, &frames, n);
-                assert!(converted.contains(&4), "a change at pixel {pixel}");
-                assert!(!converted.contains(&3), "frames before it are unchanged");
-                let (again, converted) = render_converting(&mut state, &frames, n);
-                assert_eq!(converted, [n], "the change is taken in");
-                let mut fresh = renderer();
-                let (cold, _) = render_converting(&mut fresh, &frames, n);
-                assert_eq!(again, cold);
+        /// A grade that reaches the current frame is seen, and the trail is redone.
+        #[test]
+        fn graded_frames_match_cold_render() {
+            let frames = crossing();
+            let n = frames.len() - 1;
+            let mut state = renderer();
+            render_converting(&mut state, &frames, n);
+            let graded = graded_from(&frames, 0);
+            let (after, converted) = render_converting(&mut state, &graded, n);
+            assert!(converted.contains(&4), "read {converted:?}");
+            assert_eq!(after, render_converting(&mut renderer(), &graded, n).0);
+        }
+
+        /// The same luma in other colours is a change too.
+        #[test]
+        fn colour_change_matches_cold_render() {
+            let frames = crossing();
+            let n = frames.len() - 1;
+            let mut state = renderer();
+            render_converting(&mut state, &frames, n);
+            // 0.299 x 10 and 0.114 x 26 keep the luma within 0.03 of a level.
+            let mut recoloured = frames.clone();
+            for p in recoloured.iter_mut().flatten() {
+                (p.red, p.blue) = (p.red.saturating_add(10), p.blue.saturating_sub(26));
             }
+            let (after, converted) = render_converting(&mut state, &recoloured, n);
+            assert!(converted.contains(&4), "read {converted:?}");
+            assert_eq!(after, render_converting(&mut renderer(), &recoloured, n).0);
         }
 
         /// [`ConvertingFrames`] with the frame at index `.1` missing.
@@ -5748,18 +5836,6 @@ mod tests {
                     f(None);
                 } else {
                     self.0.with_frame(index, f);
-                }
-            }
-            fn with_frame_if_wanted(
-                &mut self,
-                index: usize,
-                wanted: &mut dyn FnMut(&[&[u8]]) -> bool,
-                f: &mut dyn FnMut(Option<Image<'_>>),
-            ) {
-                if index == self.1 {
-                    f(None);
-                } else {
-                    self.0.with_frame_if_wanted(index, wanted, f);
                 }
             }
         }
@@ -5786,15 +5862,16 @@ mod tests {
             pixels
         }
 
+        /// A frame that goes missing after it was read is an edit of earlier frames alone: the
+        /// unchanged current frame vouches for its record.
         #[test]
-        fn missing_frame_renders_like_cold_render() {
+        fn missing_earlier_frame_unseen() {
             let frames = crossing();
             let n = frames.len() - 1;
             let mut state = renderer();
-            render_converting(&mut state, &frames, n);
+            let (first, _) = render_converting(&mut state, &frames, n);
             let after_gap = render_without_frame_4(&mut state, &frames, n);
-            let cold = render_without_frame_4(&mut renderer(), &frames, n);
-            assert_eq!(after_gap, cold, "the missing frame counts as empty");
+            assert_eq!(after_gap, first, "frame 4's record was dropped");
         }
 
         #[test]
@@ -5883,7 +5960,10 @@ mod tests {
         fn checked_device_loss() -> DeviceLoss {
             let loss = render_across_device_loss();
             let on_first = &loss.on_first;
-            assert_eq!(on_first.converted, [loss.n], "nothing changed");
+            assert!(
+                converted_only(&on_first.converted, loss.n),
+                "nothing changed"
+            );
             assert!(on_first.drawn > 0, "drawing on the GPU before the loss");
             let cold = cold_render(&loss.frames, loss.n);
             assert!(
@@ -5906,7 +5986,7 @@ mod tests {
         fn loss_changes_no_frame() {
             let _lock = gpu_test_lock();
             let loss = checked_device_loss();
-            assert_eq!(loss.after_loss.1, [loss.n]);
+            assert!(converted_only(&loss.after_loss.1, loss.n));
         }
 
         mod new_device {
@@ -5920,7 +6000,9 @@ mod tests {
                 let loss = checked_device_loss();
                 let trail = swarm_settings().trail_frames as usize;
                 let n = loss.n;
-                assert_eq!(loss.on_second.converted, Vec::from_iter(n + 1 - trail..=n));
+                // The current frame first, to vouch for the records, then the trail.
+                let trail_frames = Vec::from_iter(n + 1 - trail..=n);
+                assert_eq!(loss.on_second.converted, [&[n][..], &trail_frames].concat());
             }
 
             /// The whole trail draws on the new device, within the GPU bound of a cold render.
@@ -5942,21 +6024,20 @@ mod tests {
             }
 
             #[test]
-            fn finds_earlier_edit() {
+            fn finds_grade() {
                 let _lock = gpu_test_lock();
                 let DeviceLoss {
                     mut state,
-                    mut frames,
+                    frames,
                     n,
                     ..
                 } = render_across_device_loss();
-                frames[4][0].alpha ^= 1;
-                let (_, converted) = render_converting(&mut state, &frames, n);
+                let graded = graded_from(&frames, 0);
+                let (_, converted) = render_converting(&mut state, &graded, n);
                 assert!(converted.contains(&4), "the change on the new device");
-                assert!(!converted.contains(&3), "frames before it are unchanged");
-                let (edited, converted) = render_converting(&mut state, &frames, n);
-                assert_eq!(converted, [n], "the change is taken in");
-                assert!(within_gpu_bound(&cold_render(&frames, n), &edited));
+                let (edited, converted) = render_converting(&mut state, &graded, n);
+                assert!(converted_only(&converted, n), "the change is taken in");
+                assert!(within_gpu_bound(&cold_render(&graded, n), &edited));
             }
         }
     }

@@ -27,16 +27,16 @@ Box matte match the C++ byte for byte, and Motion matte within one level. See
 
 `CpuEffect::frames_before` asks for the frames of the **Background** analyses before the current
 one, plus **Trail frames** minus one in Swarm, plus what the analysis rate adds (below).
-`src/incremental.rs` keeps each frame's grid, motion and tiles until they age out, keyed by a hash
-of the frame's bytes as the host holds them. A check hashes every frame the render depends on, so an
-upstream edit is found however far back it is. Only frames whose hash changed are analysed again,
-with the motion and tiles that depend on them. `FrameSource::with_frame_if_wanted` lets the check
-hash a frame without converting it, and only frames that need analysis get converted.
+`src/incremental.rs` keeps each frame's grid, motion and tiles until they age out, with the mean
+colour of 16 by 9 blocks of the pixels it read. A render that isn't a stream first compares the
+current frame with what it kept of it. Unchanged within the tolerance, that frame vouches for
+everything kept, and nothing else is read to check it. Changed, the render checks every frame it
+depends on the same way, and only frames that changed are analysed again, with the motion and tiles
+that depend on them. An edit of earlier frames alone isn't seen while the current frame vouches.
 
 While Resolve streams, a render reads the current frame and the frames not yet analysed. An edit is
-caught when its frame renders, or at the next full check, which runs on the first two renders after
-a pause or a jump. A frame the host couldn't hand over counts as empty for that render and is read
-again on the next. In the OpenFX mini host, renders run forwards, backwards, shuffled and cold give
+caught when a frame it reached renders again, as the frame at the playhead does after an edit. A
+frame the host couldn't hand over counts as empty for that render and is read again on the next. In the OpenFX mini host, renders run forwards, backwards, shuffled and cold give
 the same output ([OpenFX](#openfx)). After Effects makes a new effect per render, and Multi Frame
 Rendering on and off give the same frames.
 
