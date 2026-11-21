@@ -128,7 +128,8 @@ static void within_budget(int mode) {
     for(int i=0;i<renders && !caught_up;i++) {
         set_budget("1");
         render_frame(e,23);
-        CHECK(reads<=BUDGET_FRAMES+1,"mode %d: a check under a budget read %d frames",mode,reads);
+        /* The current frame is fetched twice: to compare it with its record, and to draw it. */
+        CHECK(reads<=BUDGET_FRAMES+2,"mode %d: a check under a budget read %d frames",mode,reads);
         memcpy(streamed[0],output.data,sizeof streamed[0]);
         set_budget(NULL);
         caught_up=same_as_fresh(mode,23,streamed[0]);
