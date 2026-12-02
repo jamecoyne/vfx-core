@@ -69,6 +69,7 @@ We've also developed a few other example effects using vfx core! Give them a try
 | [Gaussian Blur](plugins/gaussian-blur) | separable blur, horizontal, vertical or both, on the GPU |
 | [Vignette](plugins/vignette) | fades towards a colour away from a centre, on the GPU |
 | [Blend](plugins/blend) | a second layer over the input: normal, add, multiply or screen, on the GPU |
+| [Content Aware Scale](plugins/content-aware-scale) | seam carving on every frame, scaled back to the frame: the squashed faces look |
 | [VFX Preview](plugins/vfx-chain) | the four above as one chain, with an optional linear light stage |
 | [core effects](vfx-core/src/effects) | the building blocks behind the four, and Flip and Feedback Trail, which the preview offers too |
 

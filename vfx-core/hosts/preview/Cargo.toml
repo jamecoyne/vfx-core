@@ -24,6 +24,7 @@ gaussian-blur = { path = "../../../plugins/gaussian-blur" }
 vignette = { path = "../../../plugins/vignette" }
 blend = { path = "../../../plugins/blend" }
 segcam-motion = { path = "../../../plugins/segcam/segcam-motion" }
+content-aware-scale = { path = "../../../plugins/content-aware-scale" }
 wgpu = "=30.0.2"
 # egui's winit backend targets winit 0.30.
 winit = "0.30.13"
