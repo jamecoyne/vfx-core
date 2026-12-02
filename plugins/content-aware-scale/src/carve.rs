@@ -5,6 +5,8 @@
 //! Each pass works out the energy and its cumulative minimum once, then takes several seams
 //! that don't touch from that one map, so `passes` trades exactness (one seam a pass) for speed.
 
+use vfx_host::by_rows;
+
 /// A picture in RAM: alpha, red, green, blue in the unit range (floats may exceed it), rows top
 /// to bottom.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +102,10 @@ pub struct Carver {
     pub passes: usize,
     /// Treats skin coloured pixels as detail, so seams go round faces and hands.
     pub protect_skin: bool,
+    /// 1 finds seams pixel by pixel. 2 or 4 finds them on a copy that size smaller and takes
+    /// out (or puts in) whole blocks of 2 or 4 columns, which is about 4 or 16 times less work;
+    /// the last few columns to the size are still single seams, so sizes stay exact.
+    pub detail: usize,
 }
 
 /// Energy a skin coloured pixel gains: more than any edge, so seams cross skin last.
@@ -120,77 +126,140 @@ impl Carver {
         if picture.width == 0 || picture.height == 0 || width == picture.width {
             return picture.clone();
         }
-        if width < picture.width {
-            let mut grid = Grid::new(self, picture);
-            grid.remove(picture.width - width, self.passes, None);
-            grid.gather(picture)
-        } else {
-            self.grow(picture, width)
+        let block = self.detail.max(1);
+        let mut blocked = None;
+        if block > 1 && picture.height >= block && picture.width / block >= 3 {
+            let blocks = (width as isize - picture.width as isize) / block as isize;
+            if blocks < 0 {
+                blocked = Some(self.remove(picture, blocks.unsigned_abs(), block));
+            } else if blocks > 0 {
+                blocked = Some(self.grow(picture, blocks as usize, block));
+            }
+        }
+        // What blocks didn't reach, in single seams.
+        let picture = blocked.as_ref().unwrap_or(picture);
+        match width.cmp(&picture.width) {
+            std::cmp::Ordering::Less => self.remove(picture, picture.width - width, 1),
+            std::cmp::Ordering::Greater => self.grow(picture, width - picture.width, 1),
+            std::cmp::Ordering::Equal => picture.clone(),
         }
     }
 
-    /// Adds seams where removing them would have cost least, each a blend of its neighbours.
-    /// More than half the width again goes in rounds, so a round doesn't stretch the same seams.
-    fn grow(&self, picture: &Picture, width: usize) -> Picture {
-        let total = width - picture.width;
+    /// `picture` without `count` seams of `block` columns.
+    fn remove(&self, picture: &Picture, count: usize, block: usize) -> Picture {
+        let mut grid = Grid::new(self, picture, block);
+        grid.remove(count, self.passes, None);
+        grid.gather(picture)
+    }
+
+    /// Adds `count` seams of `block` columns where removing them would have cost least, each a
+    /// blend of its neighbours. More than half the width again goes in rounds, so a round
+    /// doesn't stretch the same seams.
+    fn grow(&self, picture: &Picture, count: usize, block: usize) -> Picture {
         let mut out = picture.clone();
         let mut added = 0;
-        while added < total {
-            let step = (total - added).min((out.width / 2).max(1));
-            let passes = (self.passes * step).div_ceil(total).max(1);
-            let mut removed = vec![Vec::new(); out.height];
-            let mut grid = Grid::new(self, &out);
+        while added < count {
+            let columns = (out.width / block).max(1);
+            let step = (count - added).min((columns / 2).max(1));
+            let passes = (self.passes * step).div_ceil(count).max(1);
+            let mut grid = Grid::new(self, &out, block);
+            let mut removed = vec![Vec::new(); grid.height];
             grid.remove(step, passes, Some(&mut removed));
-            out = insert(&out, &removed);
+            if removed[0].is_empty() {
+                break;
+            }
+            out = insert(&out, &removed, block);
             added += step;
         }
         out
     }
 }
 
-/// The columns of a picture left after carving: per row, the source column of each pixel,
-/// `width` of them in a row of `stride`.
+/// One cell of the grid, a pixel or a block of them: its column in the source's row of cells,
+/// and what its energy is made from.
+#[derive(Clone, Copy, Default)]
+struct Px {
+    column: u32,
+    luma: f32,
+    alpha: f32,
+    /// The skin bonus.
+    bonus: f32,
+}
+
+/// The source columns of cell column `c` of `cells`, with any left over in the last.
+fn block_columns(c: usize, cells: usize, block: usize, width: usize) -> std::ops::Range<usize> {
+    c * block..if c + 1 == cells {
+        width
+    } else {
+        (c + 1) * block
+    }
+}
+
+/// The cells of a picture left after carving, `width` of them in each row of `stride`. A cell is
+/// a `block` by `block` square of the picture (wider and taller at the right and bottom edges,
+/// where the size doesn't divide). Rows are independent but for the cumulative energy, so the
+/// work on them is shared out over threads.
 struct Grid {
     width: usize,
     height: usize,
     stride: usize,
-    columns: Vec<u32>,
-    /// Per source pixel: luma, alpha and the skin bonus.
-    luma: Vec<f32>,
-    alpha: Vec<f32>,
-    bonus: Vec<f32>,
+    block: usize,
+    /// The source picture's width.
+    source_width: usize,
+    /// The last column is a wider cell, which seams must not take: every row loses as many
+    /// source columns as the others.
+    keep_last: bool,
+    px: Vec<Px>,
+    /// Each cell's gradient, then its cheapest seam from the top.
     energy: Vec<f32>,
-    /// `pass + 1` where a seam of that pass runs.
+    /// The pass a seam through the cell was taken in; earlier passes' marks are stale.
     taken: Vec<u32>,
     pass: u32,
 }
 
 impl Grid {
-    fn new(carver: &Carver, picture: &Picture) -> Self {
-        let (width, height) = (picture.width, picture.height);
-        let mut luma = Vec::with_capacity(width * height);
-        let mut alpha = Vec::with_capacity(width * height);
-        let mut bonus = Vec::with_capacity(width * height);
-        for &[a, r, g, b] in &picture.pixels {
-            luma.push(0.299 * r + 0.587 * g + 0.114 * b);
-            alpha.push(a);
-            bonus.push(if carver.protect_skin && a > 0.0 && is_skin(r, g, b) {
-                SKIN
-            } else {
-                0.0
-            });
-        }
-        let columns = (0..height)
-            .flat_map(|_| 0..width as u32)
-            .collect::<Vec<_>>();
+    fn new(carver: &Carver, picture: &Picture, block: usize) -> Self {
+        let block = block.max(1);
+        let (source_width, source_height) = (picture.width, picture.height);
+        let width = (source_width / block).max(1);
+        let height = (source_height / block).max(1);
+        let protect = carver.protect_skin;
+        let mut px = vec![Px::default(); width * height];
+        by_rows(&mut px, width, |r, row| {
+            let ys = block_columns(r, height, block, source_height);
+            for (c, p) in row.iter_mut().enumerate() {
+                let xs = block_columns(c, width, block, source_width);
+                let mut sum = [0.0f32; 4];
+                for y in ys.clone() {
+                    for x in xs.clone() {
+                        let q = picture.pixels[y * source_width + x];
+                        for (s, v) in sum.iter_mut().zip(q) {
+                            *s += v;
+                        }
+                    }
+                }
+                let n = (ys.len() * xs.len()) as f32;
+                let [a, r, g, b] = sum.map(|s| s / n);
+                *p = Px {
+                    column: c as u32,
+                    luma: 0.299 * r + 0.587 * g + 0.114 * b,
+                    alpha: a,
+                    bonus: if protect && a > 0.0 && is_skin(r, g, b) {
+                        SKIN
+                    } else {
+                        0.0
+                    },
+                };
+            }
+        });
         Self {
             width,
             height,
             stride: width,
-            columns,
-            luma,
-            alpha,
-            bonus,
+            block,
+            source_width,
+            keep_last: width * block != source_width,
+            px,
             energy: vec![0.0; width * height],
             taken: vec![0; width * height],
             pass: 0,
@@ -198,9 +267,10 @@ impl Grid {
     }
 
     /// Removes `count` seams in up to `passes` passes (at least one seam each). With
-    /// `removed`, records each seam's source column per row.
+    /// `removed`, records each seam's source cell column per row of cells.
     fn remove(&mut self, count: usize, passes: usize, mut removed: Option<&mut Vec<Vec<u32>>>) {
-        let count = count.min(self.width - 1);
+        let keep_last = usize::from(self.keep_last);
+        let count = count.min(self.width.saturating_sub(1 + keep_last));
         let mut left = count;
         let mut passes_left = passes.max(1);
         let mut path = vec![0usize; self.height];
@@ -212,11 +282,13 @@ impl Grid {
             self.pass += 1;
             let stamp = self.pass;
             let (w, h, s) = (self.width, self.height, self.stride);
+            // Columns a seam may take: all but a kept last one.
+            let open = w - keep_last;
             let last = (h - 1) * s;
             order.clear();
-            order.extend(0..w);
+            order.extend(0..open);
             let energy = &self.energy;
-            order.sort_by(|&a, &b| energy[last + a].total_cmp(&energy[last + b]));
+            order.sort_unstable_by(|&a, &b| energy[last + a].total_cmp(&energy[last + b]));
             let mut found = 0;
             for &start in &order {
                 if found == want {
@@ -231,7 +303,7 @@ impl Grid {
                     let below = path[y + 1];
                     let row = y * s;
                     let mut best: Option<usize> = None;
-                    for x in below.saturating_sub(1)..=(below + 1).min(w - 1) {
+                    for x in below.saturating_sub(1)..=(below + 1).min(open - 1) {
                         if self.taken[row + x] == stamp {
                             continue;
                         }
@@ -253,101 +325,125 @@ impl Grid {
                 for (y, &x) in path.iter().enumerate() {
                     self.taken[y * s + x] = stamp;
                     if let Some(removed) = removed.as_deref_mut() {
-                        removed[y].push(self.columns[y * s + x]);
+                        removed[y].push(self.px[y * s + x].column);
                     }
                 }
                 found += 1;
             }
             // The cheapest start always makes a whole seam, so every pass takes one.
             debug_assert!(found > 0);
-            for y in 0..h {
-                let row = y * s;
-                let mut to = row;
-                for from in row..row + w {
-                    if self.taken[from] != stamp {
-                        self.columns[to] = self.columns[from];
-                        self.taken[to] = self.taken[from];
+            let taken = &self.taken;
+            by_rows(&mut self.px, s, |y, row| {
+                let marks = &taken[y * s..y * s + w];
+                let mut to = 0;
+                for from in 0..w {
+                    if marks[from] != stamp {
+                        row[to] = row[from];
                         to += 1;
                     }
                 }
-            }
+            });
             self.width -= found;
             left -= found;
         }
     }
 
-    /// Fills `energy` with each pixel's gradient, then each pixel's cheapest seam from the top.
+    /// Fills `energy` with each cell's gradient, then each cell's cheapest seam from the top.
     fn cumulative_energy(&mut self) {
         let (w, h, s) = (self.width, self.height, self.stride);
-        let source = |y: usize, x: usize| y * s + self.columns[y * s + x] as usize;
-        for y in 0..h {
-            let (up, down) = (y.saturating_sub(1), (y + 1).min(h - 1));
+        let px = &self.px;
+        by_rows(&mut self.energy, s, |y, out| {
+            let row = &px[y * s..y * s + w];
+            let up = &px[y.saturating_sub(1) * s..][..w];
+            let down = &px[(y + 1).min(h - 1) * s..][..w];
+            let out = &mut out[..w];
             for x in 0..w {
-                let (l, r) = (
-                    source(y, x.saturating_sub(1)),
-                    source(y, (x + 1).min(w - 1)),
-                );
-                let (u, d) = (source(up, x), source(down, x));
-                let here = source(y, x);
-                self.energy[y * s + x] = (self.luma[r] - self.luma[l]).abs()
-                    + (self.luma[d] - self.luma[u]).abs()
-                    + (self.alpha[r] - self.alpha[l]).abs()
-                    + (self.alpha[d] - self.alpha[u]).abs()
-                    + self.bonus[here];
+                // Steps to each neighbour, not across them: a line one cell wide differs from
+                // both sides, which a central difference doesn't see.
+                let c = &row[x];
+                let (l, r) = (&row[x.saturating_sub(1)], &row[(x + 1).min(w - 1)]);
+                let (u, d) = (&up[x], &down[x]);
+                let step = |a: &Px, b: &Px| (a.luma - b.luma).abs() + (a.alpha - b.alpha).abs();
+                out[x] = (step(c, l) + step(c, r) + step(c, u) + step(c, d)) * 0.5 + c.bonus;
             }
-        }
+        });
         for y in 1..h {
-            let (above, row) = ((y - 1) * s, y * s);
-            for x in 0..w {
-                let mut least = self.energy[above + x];
-                if x > 0 {
-                    least = least.min(self.energy[above + x - 1]);
-                }
-                if x + 1 < w {
-                    least = least.min(self.energy[above + x + 1]);
-                }
-                self.energy[row + x] += least;
+            let (above, rest) = self.energy[(y - 1) * s..].split_at_mut(s);
+            let (above, row) = (&above[..w], &mut rest[..w]);
+            if w == 1 {
+                row[0] += above[0];
+                continue;
+            }
+            row[0] += above[0].min(above[1]);
+            row[w - 1] += above[w - 2].min(above[w - 1]);
+            for (e, a) in row[1..w - 1].iter_mut().zip(above.windows(3)) {
+                *e += a[0].min(a[1]).min(a[2]);
             }
         }
     }
 
-    /// The pixels left, from the picture the grid was made from.
+    /// The pixels left, from the picture the grid was made from: each row takes the cells its
+    /// row of cells kept.
     fn gather(&self, picture: &Picture) -> Picture {
-        let mut out = Picture::new(self.width, self.height);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let column = self.columns[y * self.stride + x] as usize;
-                out.pixels[y * self.width + x] = picture.at(column, y);
+        let (w, s, block) = (self.width, self.stride, self.block);
+        let gone = (self.stride - w) * block;
+        let out_width = self.source_width - gone;
+        let mut out = Picture::new(out_width, picture.height);
+        by_rows(&mut out.pixels, out_width, |y, row| {
+            let cells = &self.px[cell_row(y, block, self.height) * s..][..w];
+            let source = &picture.pixels[y * picture.width..(y + 1) * picture.width];
+            let mut to = 0;
+            for p in cells {
+                let xs = block_columns(p.column as usize, s, block, self.source_width);
+                row[to..to + xs.len()].copy_from_slice(&source[xs.clone()]);
+                to += xs.len();
             }
-        }
+        });
         out
     }
 }
 
-/// `picture` with a pixel added after each of `removed`'s columns in each row (every row lists
-/// as many), a blend of that column and the next.
-fn insert(picture: &Picture, removed: &[Vec<u32>]) -> Picture {
+/// The row of cells source row `y` is in.
+fn cell_row(y: usize, block: usize, rows: usize) -> usize {
+    (y / block).min(rows - 1)
+}
+
+/// `picture` with a seam of `block` columns added after each of `removed`'s cell columns in each
+/// row of cells (every row lists as many), a blend of that cell and the next.
+fn insert(picture: &Picture, removed: &[Vec<u32>], block: usize) -> Picture {
     let added = removed.first().map_or(0, Vec::len);
-    let width = picture.width + added;
-    let mut out = Picture::new(width, picture.height);
-    let mut seam = vec![false; picture.width];
-    for (y, columns) in removed.iter().enumerate() {
-        seam.fill(false);
-        for &c in columns {
-            seam[c as usize] = true;
-        }
-        let mut to = y * width;
-        for (x, &after) in seam.iter().enumerate() {
-            let here = picture.at(x, y);
-            out.pixels[to] = here;
-            to += 1;
+    let (width, cells) = (picture.width, (picture.width / block).max(1));
+    let out_width = width + added * block;
+    let mut out = Picture::new(out_width, picture.height);
+    let marks: Vec<Vec<bool>> = removed
+        .iter()
+        .map(|columns| {
+            let mut seam = vec![false; cells];
+            for &c in columns {
+                seam[c as usize] = true;
+            }
+            seam
+        })
+        .collect();
+    by_rows(&mut out.pixels, out_width, |y, row| {
+        let seam = &marks[cell_row(y, block, removed.len())];
+        let source = &picture.pixels[y * width..(y + 1) * width];
+        let mut to = 0;
+        for (c, &after) in seam.iter().enumerate() {
+            let xs = block_columns(c, cells, block, width);
+            row[to..to + xs.len()].copy_from_slice(&source[xs.clone()]);
+            to += xs.len();
             if after {
-                let next = picture.at((x + 1).min(picture.width - 1), y);
-                out.pixels[to] = mix(here, next, 0.5);
-                to += 1;
+                let next = (c + 1).min(cells - 1) * block;
+                for j in 0..block {
+                    let here = source[(c * block + j).min(width - 1)];
+                    let there = source[(next + j).min(width - 1)];
+                    row[to] = mix(here, there, 0.5);
+                    to += 1;
+                }
             }
         }
-    }
+    });
     out
 }
 
@@ -403,6 +499,7 @@ mod tests {
             let carver = Carver {
                 passes,
                 protect_skin: false,
+                detail: 1,
             };
             let out = carver.scale(&p, 12, 12);
             assert_eq!((out.width, out.height), (12, 12));
@@ -416,6 +513,7 @@ mod tests {
         let carver = Carver {
             passes: 8,
             protect_skin: false,
+            detail: 1,
         };
         let out = carver.scale(&p, 70, 10);
         assert_eq!((out.width, out.height), (70, 10));
@@ -430,6 +528,7 @@ mod tests {
         let carver = Carver {
             passes: 3,
             protect_skin: false,
+            detail: 1,
         };
         let out = carver.scale(&p, 40, 9).transposed();
         assert_eq!((out.width, out.height), (9, 40));
@@ -447,6 +546,7 @@ mod tests {
         let carver = Carver {
             passes: 5,
             protect_skin: false,
+            detail: 1,
         };
         for width in [1, 2, 17, 29] {
             let out = carver.scale(&p, width, 8);
@@ -475,10 +575,47 @@ mod tests {
         let carver = Carver {
             passes: 30,
             protect_skin: true,
+            detail: 1,
         };
         let out = carver.scale(&p, 8, 6);
         let kept = out.pixels.iter().filter(|&&c| c == skin).count();
         assert_eq!(kept, 6 * 6);
+    }
+
+    /// A grey picture with a white stripe in columns `from..from + 4`.
+    fn stripe_picture(width: usize, height: usize, from: usize) -> Picture {
+        let mut p = Picture::new(width, height);
+        for (i, px) in p.pixels.iter_mut().enumerate() {
+            *px = if (from..from + 4).contains(&(i % width)) {
+                WHITE
+            } else {
+                GREY
+            };
+        }
+        p
+    }
+
+    /// At half and quarter detail sizes are still exact, whole blocks go, and the stripe stays,
+    /// whether or not the width divides into blocks.
+    #[test]
+    fn blocks_keep_detail_and_exact_sizes() {
+        for detail in [2, 4] {
+            for (width, target) in [(40, 13), (41, 13), (43, 70), (40, 97)] {
+                let p = stripe_picture(width, 10, 8);
+                let carver = Carver {
+                    passes: 6,
+                    protect_skin: false,
+                    detail,
+                };
+                let out = carver.scale(&p, target, 10);
+                let at = format!("detail {detail}, {width} to {target}");
+                assert_eq!((out.width, out.height), (target, 10), "{at}");
+                for y in 0..10 {
+                    let white = (0..target).filter(|&x| out.at(x, y) == WHITE).count();
+                    assert_eq!(white, 4, "{at}, row {y}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Runs the effect on one image, through ffmpeg, and says how long it took:
 //!
 //! ```text
-//! cargo run --release -p content-aware-scale --example still -- in.png out.png WIDTH% HEIGHT% [METHOD] [PASSES] [skin]
+//! cargo run --release -p content-aware-scale --example still -- in.png out.png WIDTH% HEIGHT% [METHOD] [PASSES] [skin|-] [DETAIL]
 //! ```
 //!
-//! METHOD is 0 to 3, as in the Method menu.
+//! METHOD is 0 to 3, as in the Method menu; DETAIL is the block size, 1, 2 or 4.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -15,7 +15,7 @@ use content_aware_scale::{Carver, Picture, Settings};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 4 {
-        eprintln!("usage: still IN OUT WIDTH% HEIGHT% [METHOD] [PASSES] [skin]");
+        eprintln!("usage: still IN OUT WIDTH% HEIGHT% [METHOD] [PASSES] [skin|-] [DETAIL]");
         std::process::exit(2);
     }
     let number = |i: usize, default: f32| args.get(i).map_or(default, |a| a.parse().unwrap());
@@ -26,7 +26,9 @@ fn main() {
         carver: Carver {
             passes: number(5, 24.0) as usize,
             protect_skin: args.get(6).is_some_and(|a| a == "skin"),
+            detail: number(7, 1.0) as usize,
         },
+        live_passes: usize::MAX,
     };
 
     let probe = Command::new("ffprobe")

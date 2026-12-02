@@ -536,6 +536,7 @@ version = "0.1.0"
 dependencies = [
  "vfx-build",
  "vfx-core",
+ "vfx-host",
  "vfx-plugin",
 ]
 
