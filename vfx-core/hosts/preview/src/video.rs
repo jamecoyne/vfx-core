@@ -180,6 +180,14 @@ pub fn cameras() -> Vec<String> {
 pub enum VideoError {
     #[error("couldn't start ffprobe (is it on PATH?): {0}")]
     ProbeSpawn(#[source] std::io::Error),
+    #[error(
+        "ffprobe got no answer in {} s; for a camera, check that the app that started the \
+         preview may use it (System Settings, Privacy & Security, Camera)",
+        PROBE_TIMEOUT.as_secs()
+    )]
+    ProbeTimeout,
+    #[error("couldn't wait for ffprobe: {0}")]
+    ProbeWait(#[source] std::io::Error),
     #[error("no video stream found")]
     NoVideoStream,
     #[error("no frame rate the camera supports worked")]
@@ -196,6 +204,41 @@ pub enum VideoError {
     EncodeFailed(std::process::ExitStatus),
     #[error("couldn't wait for ffmpeg: {0}")]
     EncodeWait(#[source] std::io::Error),
+}
+
+/// How long ffprobe may take. A camera the app may not use doesn't answer at all (macOS can hold
+/// the request for the permission), and the probe runs on the window's thread.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What `command` (an ffprobe) prints, or [`VideoError::ProbeTimeout`] if it takes longer than
+/// `timeout`, when it is stopped.
+fn probe_output(mut command: Command, timeout: Duration) -> Result<Vec<u8>, VideoError> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(VideoError::ProbeSpawn)?;
+    let until = Instant::now() + timeout;
+    // ffprobe prints a few lines, far less than a pipe holds, so it never waits on the read.
+    loop {
+        match child.try_wait().map_err(VideoError::ProbeWait)? {
+            Some(_) => break,
+            None if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VideoError::ProbeTimeout);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout
+            .read_to_end(&mut out)
+            .map_err(VideoError::ProbeWait)?;
+    }
+    Ok(out)
 }
 
 /// What ffprobe says about an input, plus the size frames are decoded at.
@@ -244,7 +287,8 @@ impl Info {
                 .collect(),
         };
         for input in candidates {
-            let out = Command::new("ffprobe")
+            let mut command = Command::new("ffprobe");
+            command
                 .args([
                     "-v",
                     "error",
@@ -255,11 +299,9 @@ impl Info {
                     "-of",
                     "default=noprint_wrappers=1",
                 ])
-                .args(input.args())
-                .stdin(Stdio::null())
-                .output()
-                .map_err(VideoError::ProbeSpawn)?;
-            let text = String::from_utf8_lossy(&out.stdout);
+                .args(input.args());
+            let out = probe_output(command, PROBE_TIMEOUT)?;
+            let text = String::from_utf8_lossy(&out);
             let field = |key: &str| {
                 text.lines()
                     .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
@@ -734,6 +776,22 @@ impl Drop for SoundPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe that never answers is stopped, and one that does is read.
+    #[cfg(unix)]
+    #[test]
+    fn probe_gives_up_on_silence() {
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("30");
+        let start = Instant::now();
+        let result = probe_output(sleeper, Duration::from_millis(200));
+        assert!(matches!(result, Err(VideoError::ProbeTimeout)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let mut echo = Command::new("echo");
+        echo.arg("width=640");
+        let out = probe_output(echo, Duration::from_secs(5)).unwrap();
+        assert_eq!(out, b"width=640\n");
+    }
 
     #[test]
     fn default_camera_prefers_built_in() {
