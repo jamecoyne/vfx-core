@@ -36,5 +36,10 @@ vfx-plugin = { path = "../../vfx-core/wrappers/plugin" }
 # Its frame workers, for the rows of a carving pass.
 vfx-host = { path = "../../vfx-core/wrappers/common" }
 
+# The GPU carver: wgpu comes from vfx-core. The browser build carves on the CPU.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bytemuck = "1.25.2"
+thiserror = "2.0.21"
+
 [build-dependencies]
 vfx-build = { path = "../../vfx-core/wrappers/build" }

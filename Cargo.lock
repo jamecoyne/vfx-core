@@ -534,6 +534,8 @@ dependencies = [
 name = "content-aware-scale"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "thiserror 2.0.21",
  "vfx-build",
  "vfx-core",
  "vfx-host",
