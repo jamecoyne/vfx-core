@@ -33,6 +33,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 vfx-core = { path = "../../vfx-core" }
 vfx-plugin = { path = "../../vfx-core/wrappers/plugin" }
+# Its frame workers, for the rows of a carving pass.
+vfx-host = { path = "../../vfx-core/wrappers/common" }
 
 [build-dependencies]
 vfx-build = { path = "../../vfx-core/wrappers/build" }
