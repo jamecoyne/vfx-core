@@ -531,6 +531,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "content-aware-scale"
+version = "0.1.0"
+dependencies = [
+ "vfx-build",
+ "vfx-core",
+ "vfx-plugin",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3617,6 +3626,7 @@ dependencies = [
  "bytemuck",
  "colour-adjust",
  "console_error_panic_hook",
+ "content-aware-scale",
  "egui",
  "egui-wgpu",
  "egui-winit",
