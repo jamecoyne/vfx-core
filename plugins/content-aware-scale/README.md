@@ -16,7 +16,8 @@ with `CONTENT_AWARE_GPU=0`. The status line says which one drew ("GPU (Apple M5,
 detail, 12 passes, live"), and why when the GPU was passed over.
 
 The two don't draw the same picture: the CPU carver picks a pass's seams one after another,
-and the GPU traces them side by side. Both keep what has detail and take what is flat.
+and the GPU traces them all at once from the middle line outwards and moves apart those that
+meet. Both keep what has detail and take what is flat.
 
 | Control | What it does |
 |---|---|
@@ -32,18 +33,18 @@ GPU / CPU:
 
 | Settings | Full | Half | Quarter |
 |---|---|---|---|
-| 50% width, 24 passes | 37 / 54 ms | 15 / 19 ms | 8 / 11 ms |
-| 50% width, 128 passes | 184 / 139 ms | 70 / 40 ms | 32 / 20 ms |
-| Carve twice, 50% width | 67 / 111 ms | 28 / 29 ms | 14 / 15 ms |
-| 200% both ways | 168 / 413 ms | 71 / 154 ms | 33 / 78 ms |
+| 50% width, 24 passes | 23 / 54 ms | 10 / 19 ms | 6 / 11 ms |
+| 50% width, 128 passes | 106 / 139 ms | 38 / 40 ms | 18 / 20 ms |
+| Carve twice, 50% width | 40 / 111 ms | 16 / 29 ms | 9 / 15 ms |
+| 200% both ways | 96 / 413 ms | 37 / 154 ms | 18 / 78 ms |
 
-A pass costs the GPU about as much whatever the detail (its lines are walked one after
-another), so many passes on few pixels is where the CPU is ahead: set `CONTENT_AWARE_GPU=0`
-for renders like the second row.
+A pass costs the GPU about as much whatever the detail (a thread walks half a seam's lines one
+after another, and that is what takes the time), so many passes on few pixels is where the
+two are closest.
 
 In the preview at 1080p, where nothing is read back, the defaults (12 live passes) play at about
-48 fps on the GPU (32 on the CPU), Half detail at about 105 (50) and Quarter at the display's 120
-(65).
+71 fps on the GPU (32 on the CPU), and Half and Quarter detail at the display's rate (50 and 65
+on the CPU).
 
 Try it on a still, through ffmpeg:
 
