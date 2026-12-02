@@ -3,9 +3,12 @@
 // seam takes one cell from every line. `idx` holds, for each cell left in a line, the column it
 // had when the carve began; a pass finds `seams` seams that don't touch and closes `idx` up.
 //
-// The stages of a pass, in order: energy, cumulate, rank, starts, march, apply. cumulate and
-// march go line by line, each line reading the one before, so their workgroups loop over lines
-// with a barrier between them: no dispatch per line.
+// The stages of a pass, in order: energy, cumulate, join, rank, starts, march, spread, apply.
+//
+// What costs time is a thread doing one thing after another, far more than how many threads
+// there are: cumulate and march go line by line, each line reading the one before. So both work
+// from the middle line: cumulate down to it from the first line and up to it from the last, and
+// march from a seam's cell there to both ends, which halves the lines a thread goes through.
 
 struct Params {
     // Cells in a line when the carve began: the row length of every buffer.
@@ -36,13 +39,14 @@ struct Params {
 @group(0) @binding(1) var<storage, read_write> feat: array<vec2<f32>>;
 @group(0) @binding(2) var<storage, read_write> idx_in: array<u32>;
 @group(0) @binding(3) var<storage, read_write> idx_out: array<u32>;
-// Each cell's energy.
+// Each cell's energy. After cumulate its first line holds what `join` writes.
 @group(0) @binding(4) var<storage, read_write> cost: array<f32>;
 // Per line, the columns of this pass's seams, rising.
 @group(0) @binding(5) var<storage, read_write> seam: array<u32>;
-// Per column of the last line, whether a seam starts there.
+// Per column, whether a seam crosses the middle there.
 @group(0) @binding(6) var<storage, read_write> sel: array<u32>;
-// Each cell's cheapest seam from the first line: its energy and every cell's before it.
+// Each cell's cheapest seam from the first line, for the lines above the middle, and from the
+// last line for the rest: its energy and every cell's on the way.
 @group(0) @binding(7) var<storage, read_write> total: array<f32>;
 @group(1) @binding(0) var src: texture_2d<f32>;
 
@@ -133,42 +137,56 @@ fn energy(@builtin(global_invocation_id) id: vec3<u32>) {
         (change(c, l) + change(c, r) + change(c, up) + change(c, down)) * 0.5 + bonus;
 }
 
-// A band of `BAND` lines in one dispatch, the next band in the next. A workgroup owns `TILE`
-// columns and works on `BAND` more each side, a thread to a column, in memory of its own: what
-// it can't know of the columns beyond those spoils one more column a line, and reaches the
-// columns it owns only after the band's last line.
-const BAND: u32 = 32u;
-const TILE: u32 = 192u;
+// The lines above the middle: seams are joined, and start, on the last of them.
+fn upper() -> u32 {
+    return (P.lines + 1u) / 2u;
+}
+
+// A band of `BAND` lines in one dispatch, the next band in the next; the workgroups with
+// `group.y` 0 go down from the first line and the others up from the last. A workgroup owns
+// `TILE` columns and works on `BAND` more each side, a thread to a column, in memory of its
+// own: what it can't know of the columns beyond those spoils one more column a line, and
+// reaches the columns it owns only after the band's last line.
+const BAND: u32 = 64u;
+const TILE: u32 = 128u;
 const NEVER: f32 = 1.0e30;
 var<workgroup> held: array<f32, 512>;
+
+// The line `step` lines in from the first (or, going `up`, from the last).
+fn line_of(step: u32, up: bool) -> u32 {
+    return select(step, P.lines - 1u - step, up) * P.stride;
+}
 
 @compute @workgroup_size(256)
 fn cumulate(
     @builtin(workgroup_id) group: vec3<u32>,
     @builtin(local_invocation_index) thread: u32,
 ) {
+    let up = group.y == 1u;
+    let steps = select(upper(), P.lines - upper(), up);
     let column = i32(group.x * TILE + thread) - i32(BAND);
-    let inside = column >= 0 && column < i32(P.width);
+    let inside = column >= 0 && column < i32(P.width) && P.row < steps;
     let owned = inside && thread >= BAND && thread < BAND + TILE;
     let u = u32(max(column, 0));
     var before = NEVER;
     if inside {
         if P.row == 0u {
-            before = cost[u];
+            before = cost[line_of(0u, up) + u];
             if owned {
-                total[u] = before;
+                total[line_of(0u, up) + u] = before;
             }
         } else {
-            before = total[(P.row - 1u) * P.stride + u];
+            before = total[line_of(P.row - 1u, up) + u];
         }
     }
     held[thread] = before;
     workgroupBarrier();
     var now = 0u;
-    let stop = min(P.row + BAND, P.lines);
-    for (var v = max(P.row, 1u); v < stop; v++) {
+    // The same for every workgroup, as a loop with a barrier has to be.
+    let stop = min(P.row + BAND, upper());
+    for (var step = max(P.row, 1u); step < stop; step++) {
         var value = NEVER;
-        if inside {
+        if inside && step < steps {
             var least = held[now + thread];
             if thread > 0u {
                 least = min(least, held[now + thread - 1u]);
@@ -176,9 +194,10 @@ fn cumulate(
             if thread < THREADS - 1u {
                 least = min(least, held[now + thread + 1u]);
             }
-            value = cost[v * P.stride + u] + least;
+            let cell = line_of(step, up) + u;
+            value = cost[cell] + least;
             if owned {
-                total[v * P.stride + u] = value;
+                total[cell] = value;
             }
         }
         now = THREADS - now;
@@ -187,18 +206,41 @@ fn cumulate(
     }
 }
 
-// Marks the `seams` cheapest ends in the last line; equal costs go to the lower column.
+// The cheapest seam through each cell of the middle line, into the first line of `cost`: the
+// way to it from the first line and the cheapest way on to the last.
+@compute @workgroup_size(64)
+fn join(@builtin(global_invocation_id) id: vec3<u32>) {
+    let u = id.x;
+    if u >= P.open {
+        return;
+    }
+    let middle = upper() - 1u;
+    var whole = total[middle * P.stride + u];
+    if upper() < P.lines {
+        let below = upper() * P.stride;
+        var least = total[below + u];
+        if u > 0u {
+            least = min(least, total[below + u - 1u]);
+        }
+        if u + 1u < P.open {
+            least = min(least, total[below + u + 1u]);
+        }
+        whole += least;
+    }
+    cost[u] = whole;
+}
+
+// Marks the `seams` cheapest cells of the middle line; equal costs go to the lower column.
 @compute @workgroup_size(64)
 fn rank(@builtin(global_invocation_id) id: vec3<u32>) {
     let u = id.x;
     if u >= P.open {
         return;
     }
-    let last = (P.lines - 1u) * P.stride;
-    let mine = total[last + u];
+    let mine = cost[u];
     var cheaper = 0u;
     for (var x = 0u; x < P.open; x++) {
-        let other = total[last + x];
+        let other = cost[x];
         if other < mine || (other == mine && x < u) {
             cheaper++;
         }
@@ -206,7 +248,7 @@ fn rank(@builtin(global_invocation_id) id: vec3<u32>) {
     sel[u] = u32(cheaper < P.seams);
 }
 
-// Lists the marked columns in order: the seams' ends.
+// Lists the marked columns in order: where the seams cross the middle line.
 @compute @workgroup_size(64)
 fn starts(@builtin(global_invocation_id) id: vec3<u32>) {
     let u = id.x;
@@ -217,52 +259,61 @@ fn starts(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var x = 0u; x < u; x++) {
         before += sel[x];
     }
-    seam[(P.lines - 1u) * P.seam_stride + min(before, P.seams - 1u)] = u;
+    seam[(upper() - 1u) * P.seam_stride + min(before, P.seams - 1u)] = u;
 }
 
-// Traces every seam up from its end, a line at a time, each to the cheapest of the three cells
-// above it. A seam moves towards a neighbour only with three cells between them, so that
-// whatever the neighbour does they stay in order and never share a cell.
-@compute @workgroup_size(256)
-fn march(@builtin(local_invocation_index) thread: u32) {
-    let k = P.seams;
-    let run = (k + THREADS - 1u) / THREADS;
-    let first = min(thread * run, k);
-    let stop = min(first + run, k);
-    for (var n = 1u; n < P.lines; n++) {
-        let v = P.lines - 1u - n;
-        let below = (v + 1u) * P.seam_stride;
-        let here = v * P.seam_stride;
+// Traces a seam from its cell in the middle line to the first line (`id.y` 0) or to the last,
+// each line to the cheapest of the three cells next to it there: a thread to each half of a
+// seam and none waiting for another. Seams in order stay in order, but two may come to share
+// cells.
+@compute @workgroup_size(64)
+fn march(@builtin(global_invocation_id) id: vec3<u32>) {
+    let j = id.x;
+    if j >= P.seams {
+        return;
+    }
+    let down = id.y == 1u;
+    let middle = upper() - 1u;
+    let steps = select(middle, P.lines - upper(), down);
+    var c = seam[middle * P.seam_stride + j];
+    for (var n = 1u; n <= steps; n++) {
+        let v = select(middle - n, middle + n, down);
         let line = v * P.stride;
-        for (var j = first; j < stop; j++) {
-            let c = seam[below + j];
-            var best = c;
-            var least = total[line + c];
-            if c > 0u {
-                var free = true;
-                if j > 0u {
-                    free = seam[below + j - 1u] + 2u < c;
-                }
-                let left = total[line + c - 1u];
-                if free && left < least {
-                    least = left;
-                    best = c - 1u;
-                }
+        var best = c;
+        var least = total[line + c];
+        if c > 0u {
+            let left = total[line + c - 1u];
+            if left < least {
+                least = left;
+                best = c - 1u;
             }
-            if c + 1u < P.open {
-                var free = true;
-                if j + 1u < k {
-                    free = seam[below + j + 1u] > c + 2u;
-                }
-                let right = total[line + c + 1u];
-                if free && right < least {
-                    least = right;
-                    best = c + 1u;
-                }
-            }
-            seam[here + j] = best;
         }
-        storageBarrier();
+        if c + 1u < P.open {
+            let right = total[line + c + 1u];
+            if right < least {
+                best = c + 1u;
+            }
+        }
+        c = best;
+        seam[v * P.seam_stride + j] = c;
+    }
+}
+
+// Moves the seams of a line apart, a thread to a line: each to the first column after the seam
+// before it, and no further right than leaves room for the seams after it.
+@compute @workgroup_size(64)
+fn spread(@builtin(global_invocation_id) id: vec3<u32>) {
+    let v = id.x;
+    if v >= P.lines {
+        return;
+    }
+    let seams = v * P.seam_stride;
+    let room = i32(P.open) - i32(P.seams);
+    var last = -1;
+    for (var j = 0u; j < P.seams; j++) {
+        let at = clamp(i32(seam[seams + j]), last + 1, room + i32(j));
+        seam[seams + j] = u32(at);
+        last = at;
     }
 }
 

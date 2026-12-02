@@ -4,7 +4,7 @@
 //! the host offers one on this device, or into a frame that is read back.
 //!
 //! Seams are found the way the shaders describe, which is not the CPU carver's greedy search:
-//! a pass's seams are traced side by side. The two draw different pictures of the same kind.
+//! a pass's seams are traced all at once, from the middle line outwards. The two draw different pictures of the same kind.
 //!
 //! It needs compute shaders, so a device without them (WebGL2), a software adapter, or any
 //! failure leaves the render to the CPU carver.
@@ -28,10 +28,10 @@ const PARAMS_BYTES: u64 = 64;
 const KEPT: usize = 2;
 /// The lines one dispatch of `cumulate` covers, and the columns one of its workgroups owns: as
 /// `BAND` and `TILE` in `carve.wgsl`.
-const BAND: u32 = 32;
-const TILE: u32 = 192;
-const COMPUTE_STAGES: [&str; 7] = [
-    "features", "energy", "cumulate", "rank", "starts", "march", "apply",
+const BAND: u32 = 64;
+const TILE: u32 = 128;
+const COMPUTE_STAGES: [&str; 9] = [
+    "features", "energy", "cumulate", "join", "rank", "starts", "march", "spread", "apply",
 ];
 const FORMATS: [wgpu::TextureFormat; 2] = [
     wgpu::TextureFormat::Rgba8Unorm,
@@ -77,7 +77,7 @@ pub fn enabled_by_env() -> bool {
 
 /// The effect's shaders on one device, and what recent renders left to reuse.
 pub struct Pipelines {
-    compute: [wgpu::ComputePipeline; 7],
+    compute: [wgpu::ComputePipeline; 9],
     /// For each of [`FORMATS`], the pipelines that draw into it.
     gather: [wgpu::RenderPipeline; 2],
     blit: [wgpu::RenderPipeline; 2],
@@ -139,7 +139,7 @@ impl Room {
             room.seams = room.seams.max(u64::from(most) * lines);
             room.line = room.line.max(u64::from(c.stride));
             // A block for a pass and each of its bands, and one each for the cells and the picture.
-            room.blocks += 2 + c.seams.len() as u64 * (1 + lines.div_ceil(u64::from(BAND)));
+            room.blocks += 2 + c.seams.len() as u64 * (1 + u64::from(row_blocks(c.lines)));
         }
         room
     }
@@ -188,6 +188,12 @@ impl Blocks {
         self.bytes.resize(offset + self.align, 0);
         offset as u32
     }
+}
+
+/// The `Params` blocks of a pass that give `cumulate` a band's first line: a band of the lines
+/// above the middle and one of those below share one.
+fn row_blocks(lines: u32) -> u32 {
+    lines.div_ceil(2).div_ceil(BAND)
 }
 
 fn format_index(format: wgpu::TextureFormat) -> Option<usize> {
@@ -571,7 +577,17 @@ impl Pipelines {
         c: &Carve,
         words: &dyn Fn(u32, u32, u32) -> [u32; 16],
     ) -> usize {
-        let [features, energy, cumulate, rank, starts, march, apply] = &self.compute;
+        let [
+            features,
+            energy,
+            cumulate,
+            join,
+            rank,
+            starts,
+            march,
+            spread,
+            apply,
+        ] = &self.compute;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("content aware carve"),
             timestamp_writes: None,
@@ -597,21 +613,32 @@ impl Pipelines {
             pass.set_pipeline(energy);
             let (x, y, z) = grid(width);
             pass.dispatch_workgroups(x, y, z);
-            // A band of lines at a time, each reading the band before.
+            // From the first line down and the last line up at once, to meet in the middle: a
+            // band of lines at a time, each reading the band before.
             pass.set_pipeline(cumulate);
-            for row in (0..c.lines).step_by(BAND as usize) {
+            for row in (0..c.lines.div_ceil(2)).step_by(BAND as usize) {
                 if row > 0 {
                     let offset = blocks.push(words(width, seams, row));
                     pass.set_bind_group(0, &buffers.compute[current], &[offset]);
                 }
-                pass.dispatch_workgroups(width.div_ceil(TILE), 1, 1);
+                pass.dispatch_workgroups(width.div_ceil(TILE), 2, 1);
             }
+            if row_blocks(c.lines) > 1 {
+                // Back to the pass's first block.
+                let offset = blocks.push(words(width, seams, 0));
+                pass.set_bind_group(0, &buffers.compute[current], &[offset]);
+            }
+            pass.set_pipeline(join);
+            pass.dispatch_workgroups(open.div_ceil(64), 1, 1);
             pass.set_pipeline(rank);
             pass.dispatch_workgroups(open.div_ceil(64), 1, 1);
             pass.set_pipeline(starts);
             pass.dispatch_workgroups(open.div_ceil(64), 1, 1);
+            // A thread to each half of a seam, then a thread to a line.
             pass.set_pipeline(march);
-            pass.dispatch_workgroups(1, 1, 1);
+            pass.dispatch_workgroups(seams.div_ceil(64), 2, 1);
+            pass.set_pipeline(spread);
+            pass.dispatch_workgroups(c.lines.div_ceil(64), 1, 1);
             pass.set_pipeline(apply);
             let (x, y, z) = grid(width - seams);
             pass.dispatch_workgroups(x, y, z);
