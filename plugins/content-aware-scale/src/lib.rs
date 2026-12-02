@@ -14,8 +14,16 @@
 //! Speed: Detail finds seams on a half or quarter size copy and moves whole blocks of pixels, and
 //! Live Passes caps Passes where frames arrive live (the preview, Resolume), so a show keeps its
 //! frame rate while a render (After Effects, OpenFX) uses every pass.
+//!
+//! Where there is a GPU with compute shaders the carving runs on it (`gpu.rs`), and the CPU
+//! carver (`carve.rs`) takes the frames it can't: in a browser, on a software adapter, while the
+//! device opens on a live host, or with `CONTENT_AWARE_GPU=0`. The status line says which ran.
 
 mod carve;
+#[cfg(not(target_arch = "wasm32"))]
+mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
+mod plan;
 
 pub use carve::{Carver, Picture};
 use vfx_core::cpu::{Argb, Depth, FrameSource, ImageMut, ViewMut};
@@ -58,10 +66,27 @@ const PARAMS: &[ParamSpec] = &[
         .slider(1.0, 64.0),
 ];
 
-#[derive(Default)]
 pub struct ContentAwareScale {
+    /// Whether renders try the GPU first.
+    pub use_gpu: bool,
     /// What the last render did, for the host's status line.
     last: Option<String>,
+    /// Why the last render's GPU pass didn't draw it.
+    fault: Option<String>,
+}
+
+impl Default for ContentAwareScale {
+    fn default() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let use_gpu = gpu::enabled_by_env();
+        #[cfg(target_arch = "wasm32")]
+        let use_gpu = false;
+        Self {
+            use_gpu,
+            last: None,
+            fault: None,
+        }
+    }
 }
 
 /// One render's settings, read from the parameters.
@@ -103,22 +128,27 @@ impl Settings {
         self
     }
 
-    /// What a render with these settings does, in a few words.
-    pub fn describe(&self, live: bool) -> String {
+    /// The size the frame is carved (or resized) to before it comes back to its own.
+    pub fn target(&self, width: usize, height: usize) -> (usize, usize) {
+        let size = |n: usize, f: f32| ((n as f32 * f).round() as usize).clamp(1, n * 2);
+        (size(width, self.width), size(height, self.height))
+    }
+
+    /// What a render with these settings does on `on` ("CPU"), in a few words.
+    pub fn describe(&self, on: &str, live: bool) -> String {
         let detail = match self.carver.detail {
             1 => "full",
             2 => "half",
             _ => "quarter",
         };
         let live = if live { ", live" } else { "" };
-        format!("CPU, {detail} detail, {} passes{live}", self.carver.passes)
+        format!("{on}, {detail} detail, {} passes{live}", self.carver.passes)
     }
 
     /// `frame` scaled, and brought back to its own size.
     pub fn apply(&self, frame: &Picture) -> Picture {
         let (w, h) = (frame.width, frame.height);
-        let size = |n: usize, f: f32| ((n as f32 * f).round() as usize).clamp(1, n * 2);
-        let (tw, th) = (size(w, self.width), size(h, self.height));
+        let (tw, th) = self.target(w, h);
         let carver = &self.carver;
         match self.method {
             1 => carver.scale(&frame.resized(tw, th), w, h),
@@ -138,13 +168,27 @@ impl CpuEffect for ContentAwareScale {
         &mut self,
         frames: &mut dyn FrameSource,
         count: usize,
-        out: FrameOut<'_>,
+        #[cfg_attr(target_arch = "wasm32", expect(unused_mut))] mut out: FrameOut<'_>,
         params: &ParamValues,
         _ctx: &Context,
     ) -> Result<(), RenderError> {
         let live = frames.live();
         let settings = Settings::from_params(params).for_host(live);
-        self.last = Some(settings.describe(live));
+        self.fault = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.use_gpu {
+            match on_gpu(frames, count, &mut out, &settings, live) {
+                Ok(name) => {
+                    self.last = Some(settings.describe(&format!("GPU ({name})"), live));
+                    return Ok(());
+                }
+                // Nothing wrong: the CPU draws until the device is open, or copies the frame.
+                Err(Skipped::Gpu(gpu::GpuError::NoDevice(vfx_core::device::NoDevice::Opening)))
+                | Err(Skipped::NothingToDo) => {}
+                Err(why) => self.fault = Some(why.to_string()),
+            }
+        }
+        self.last = Some(settings.describe("CPU", live));
         out.with_pixels(|pixels| match pixels {
             ImageMut::U8(out) => run(frames, count, out, &settings),
             ImageMut::U16(out) => run(frames, count, out, &settings),
@@ -155,8 +199,76 @@ impl CpuEffect for ContentAwareScale {
     fn report(&self) -> Report {
         let mut report = Report::default();
         report.draw = self.last.clone();
+        report.gpu_fault = self.fault.clone();
         report
     }
+}
+
+/// Why the GPU didn't draw a render.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, thiserror::Error)]
+enum Skipped {
+    #[error(transparent)]
+    Gpu(#[from] gpu::GpuError),
+    #[error("the settings leave the frame as it is")]
+    NothingToDo,
+    #[error("the host's frame is on another device, or not the input's size")]
+    NotOurs,
+    #[error("the host gave no frame")]
+    NoFrame,
+}
+
+/// Draws the render on the GPU, and returns the adapter's name.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_gpu(
+    frames: &mut dyn FrameSource,
+    count: usize,
+    out: &mut FrameOut<'_>,
+    settings: &Settings,
+    live: bool,
+) -> Result<String, Skipped> {
+    let pipelines = gpu::pipelines(live).map_err(gpu::GpuError::from)?;
+    let skin = settings.carver.protect_skin;
+    let mut drawn = Err(Skipped::NoFrame);
+    frames.with_frame(count - 1, &mut |image| {
+        let Some(image) = image else {
+            return;
+        };
+        let (width, height) = image.size();
+        let (width, height) = (width.max(0) as usize, height.max(0) as usize);
+        let steps = plan::plan(settings, width, height);
+        if steps.is_empty() || width == 0 || height == 0 {
+            drawn = Err(Skipped::NothingToDo);
+            return;
+        }
+        let same = |w: i32, h: i32| (w as usize, h as usize) == (width, height);
+        let done = match out {
+            FrameOut::Texture(host) => {
+                let frame = host.frame;
+                if pipelines.draws_into(host) && same(frame.width as i32, frame.height as i32) {
+                    let none = None::<&mut ViewMut<'_, u8>>;
+                    pipelines.render(image, &steps, skin, Some(frame), none)
+                } else {
+                    drawn = Err(Skipped::NotOurs);
+                    return;
+                }
+            }
+            FrameOut::Pixels(pixels) => {
+                let (w, h) = pixels.size();
+                if !same(w, h) {
+                    drawn = Err(Skipped::NotOurs);
+                    return;
+                }
+                match pixels {
+                    ImageMut::U8(out) => pipelines.render(image, &steps, skin, None, Some(out)),
+                    ImageMut::U16(out) => pipelines.render(image, &steps, skin, None, Some(out)),
+                    ImageMut::F32(out) => pipelines.render(image, &steps, skin, None, Some(out)),
+                }
+            }
+        };
+        drawn = done.map_err(Skipped::from);
+    });
+    drawn.map(|()| pipelines.name().to_owned())
 }
 
 fn run<C: Depth>(
@@ -204,6 +316,10 @@ fn run<C: Depth>(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::redundant_closure,
+    reason = "a variant as a function takes one lifetime, and the helpers need any"
+)]
 mod tests {
     use super::*;
     use vfx_core::ParamValue;
@@ -220,7 +336,7 @@ mod tests {
     }
 
     /// Frames as an After Effects or OpenFX render gets them: not live.
-    struct Rendered<'a>(&'a mut History<u8>);
+    struct Rendered<'a>(&'a mut dyn FrameSource);
 
     impl FrameSource for Rendered<'_> {
         fn with_frame(
@@ -241,16 +357,8 @@ mod tests {
         (input, out)
     }
 
-    /// The input, the output and what the effect reported, on a live host or not.
-    fn render_u8_on(
-        live: bool,
-        width: i32,
-        height: i32,
-        values: &[(&str, ParamValue)],
-    ) -> (Vec<Argb<u8>>, Vec<Argb<u8>>, String) {
-        let mut history = History::<u8>::default();
-        history.resize(width, height);
-        let input: Vec<Argb<u8>> = (0..width * height)
+    fn checks(width: i32, height: i32) -> Vec<Argb<u8>> {
+        (0..width * height)
             .map(|i| {
                 let (x, y) = (i % width, i / width);
                 let v = if (x / 3 + y / 3) % 2 == 0 { 200 } else { 30 };
@@ -261,26 +369,223 @@ mod tests {
                     blue: (y * 4) as u8,
                 }
             })
-            .collect();
-        history.push_slot(0, 0).copy_from_slice(&input);
+            .collect()
+    }
+
+    /// The input, the output and what the effect reported, on a live host or not.
+    fn render_u8_on(
+        live: bool,
+        width: i32,
+        height: i32,
+        values: &[(&str, ParamValue)],
+    ) -> (Vec<Argb<u8>>, Vec<Argb<u8>>, String) {
+        let input = checks(width, height);
+        let mut effect = ContentAwareScale {
+            use_gpu: false,
+            ..Default::default()
+        };
+        let out = render_pixels(&mut effect, live, width, &input, values, |v| {
+            ImageMut::U8(v)
+        });
+        (input, out, effect.report().draw.unwrap_or_default())
+    }
+
+    fn render_pixels<C: Depth + Default>(
+        effect: &mut ContentAwareScale,
+        live: bool,
+        width: i32,
+        input: &[Argb<C>],
+        values: &[(&str, ParamValue)],
+        wrap: for<'a> fn(ViewMut<'a, C>) -> ImageMut<'a>,
+    ) -> Vec<Argb<C>> {
+        let height = input.len() as i32 / width;
+        let mut history = History::<C>::default();
+        history.resize(width, height);
+        history.push_slot(0, 0).copy_from_slice(input);
         let mut params = ParamValues::new(PARAMS);
         for (name, value) in values {
             params.set(name, *value).unwrap();
         }
-        let mut out = vec![Argb::<u8>::default(); (width * height) as usize];
-        let mut effect = ContentAwareScale::default();
+        let mut out = vec![Argb::<C>::default(); (width * height) as usize];
         let mut rendered = Rendered(&mut history);
         let frames: &mut dyn FrameSource = if live { rendered.0 } else { &mut rendered };
         effect
             .render(
                 frames,
                 1,
-                FrameOut::Pixels(ImageMut::U8(ViewMut::from_pixels(&mut out, width, height))),
+                FrameOut::Pixels(wrap(ViewMut::from_pixels(&mut out, width, height))),
                 &params,
                 &Context::at(0.0),
             )
             .unwrap();
-        (input, out, effect.report().draw.unwrap_or_default())
+        out
+    }
+
+    /// An effect that draws on the GPU, or `None` on a machine without one for it.
+    fn gpu_effect() -> Option<ContentAwareScale> {
+        use vfx_core::device::NoDevice;
+        match gpu::pipelines(false) {
+            Ok(_) => {}
+            Err(why @ (NoDevice::NoAdapter(_) | NoDevice::SoftwareOnly(_))) => {
+                eprintln!("no GPU test: {why}");
+                return None;
+            }
+            Err(why) => panic!("{why:?}"),
+        }
+        Some(ContentAwareScale {
+            use_gpu: true,
+            ..Default::default()
+        })
+    }
+
+    fn drew_on_gpu(effect: &ContentAwareScale, at: &str) {
+        let report = effect.report();
+        let draw = report.draw.unwrap_or_default();
+        assert!(
+            draw.starts_with("GPU ("),
+            "{at}: {draw}, {:?}",
+            report.gpu_fault
+        );
+    }
+
+    #[test]
+    fn gpu_fills_the_frame_with_every_method() {
+        let Some(mut effect) = gpu_effect() else {
+            return;
+        };
+        let input = checks(33, 21);
+        for detail in 0..DETAILS.len() as i32 {
+            for method in 0..METHODS.len() as i32 {
+                for (w, h) in [(40.0, 100.0), (150.0, 60.0), (5.0, 5.0), (200.0, 200.0)] {
+                    let values = [
+                        ("width", ParamValue::Float(w)),
+                        ("height", ParamValue::Float(h)),
+                        ("method", ParamValue::Int(method)),
+                        ("detail", ParamValue::Int(detail)),
+                        ("protect_skin", ParamValue::Bool(true)),
+                        ("passes", ParamValue::Int(5)),
+                    ];
+                    let out =
+                        render_pixels(&mut effect, false, 33, &input, &values, |v| ImageMut::U8(v));
+                    let at = format!("method {method}, detail {detail}, {w}x{h}");
+                    drew_on_gpu(&effect, &at);
+                    assert_ne!(input, out, "{at}");
+                    if method != 3 {
+                        assert!(out.iter().all(|p| p.alpha == 255), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Seams go around a line one pixel wide, and what is left keeps its exact values, at
+    /// every depth.
+    #[test]
+    fn gpu_carves_around_a_stripe() {
+        fn stripe<C: Depth + Default + PartialEq + std::fmt::Debug>(
+            passes: i32,
+            (width, height): (i32, i32),
+            wrap: for<'a> fn(ViewMut<'a, C>) -> ImageMut<'a>,
+        ) {
+            let Some(mut effect) = gpu_effect() else {
+                return;
+            };
+            let grey = |v: f32| Argb {
+                alpha: C::from_unit(1.0),
+                red: C::from_unit(v),
+                green: C::from_unit(v),
+                blue: C::from_unit(v),
+            };
+            let input: Vec<Argb<C>> = (0..width * height)
+                .map(|i| {
+                    grey(if i % width == width * 5 / 8 {
+                        1.0
+                    } else {
+                        0.25
+                    })
+                })
+                .collect();
+            let values = [
+                ("width", ParamValue::Float(50.0)),
+                ("method", ParamValue::Int(3)),
+                ("passes", ParamValue::Int(passes)),
+            ];
+            let out = render_pixels(&mut effect, false, width, &input, &values, wrap);
+            let at = format!("{passes} passes, {width}x{height}");
+            drew_on_gpu(&effect, &at);
+            let clear = Argb::<C>::default();
+            for row in out.chunks(width as usize) {
+                // Carve only: half the columns left, centred.
+                let (left, right) = (width as usize / 4, width as usize * 3 / 4);
+                assert!(
+                    row[..left].iter().chain(&row[right..]).all(|p| *p == clear),
+                    "{at}"
+                );
+                let lit = row.iter().filter(|p| **p == grey(1.0)).count();
+                let dim = row.iter().filter(|p| **p == grey(0.25)).count();
+                assert_eq!((lit, dim), (1, width as usize / 2 - 1), "{at}");
+            }
+        }
+        for passes in [1, 4, 32] {
+            stripe(passes, (64, 24), |v| ImageMut::U8(v));
+            stripe(passes, (64, 24), |v| ImageMut::U16(v));
+            stripe(passes, (64, 24), |v| ImageMut::F32(v));
+            // Wider than a workgroup's tile and taller than a band of `cumulate`.
+            stripe(passes, (600, 100), |v| ImageMut::U8(v));
+        }
+    }
+
+    /// A render after a wider, shorter one gets textures tall enough for it.
+    #[test]
+    fn gpu_reuses_textures_that_fit() {
+        let Some(mut effect) = gpu_effect() else {
+            return;
+        };
+        let input = checks(40, 30);
+        for (w, h) in [(150.0, 50.0), (140.0, 150.0), (60.0, 180.0), (190.0, 20.0)] {
+            let values = [
+                ("width", ParamValue::Float(w)),
+                ("height", ParamValue::Float(h)),
+                ("method", ParamValue::Int(3)),
+            ];
+            let out = render_pixels(&mut effect, false, 40, &input, &values, |v| ImageMut::U8(v));
+            drew_on_gpu(&effect, &format!("{w}x{h}"));
+            assert_ne!(input, out, "{w}x{h}");
+        }
+    }
+
+    /// Growing doubles seams' cells and keeps every cell of the source, in order.
+    #[test]
+    fn gpu_grows_in_order() {
+        let Some(mut effect) = gpu_effect() else {
+            return;
+        };
+        let (width, height) = (40, 12);
+        let input: Vec<Argb<u8>> = (0..width * height)
+            .map(|i| {
+                let v = (i % width * 6) as u8;
+                Argb {
+                    alpha: 255,
+                    red: v,
+                    green: v,
+                    blue: v,
+                }
+            })
+            .collect();
+        // Stretched to half, then carved back: every row still rises left to right.
+        let values = [
+            ("width", ParamValue::Float(50.0)),
+            ("method", ParamValue::Int(1)),
+            ("passes", ParamValue::Int(3)),
+        ];
+        let out = render_pixels(&mut effect, false, width, &input, &values, |v| {
+            ImageMut::U8(v)
+        });
+        drew_on_gpu(&effect, "grow");
+        for row in out.chunks(width as usize) {
+            assert!(row.is_sorted_by_key(|p| p.red), "{row:?}");
+            assert!(row[0].red < 12 && row[39].red > 220, "{row:?}");
+        }
     }
 
     /// Live Passes caps Passes on a live host only, and the report says what ran.
