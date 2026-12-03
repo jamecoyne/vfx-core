@@ -9,6 +9,9 @@
 // there are: cumulate and march go line by line, each line reading the one before. So both work
 // from the middle line: cumulate down to it from the first line and up to it from the last, and
 // march from a seam's cell there to both ends, which halves the lines a thread goes through.
+//
+// Everything a seam depends on is a whole number, from the cells' levels on, so the CPU carver
+// (`carve.rs`, which follows this file stage by stage) finds the same seams to the pixel.
 
 struct Params {
     // Cells in a line when the carve began: the row length of every buffer.
@@ -32,27 +35,31 @@ struct Params {
     protect_skin: u32,
     // cumulate: the first line of this dispatch's band.
     row: u32,
+    // 255 where the picture is 8 bits a channel, 65535 where it is floats.
+    quantum: u32,
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
-// Per cell of the source grid: luma, and alpha plus SKIN_MARK where the cell is skin.
-@group(0) @binding(1) var<storage, read_write> feat: array<vec2<f32>>;
+// Per cell of the source grid: luma in the low 16 bits, alpha in the next 8, then SKIN_BIT.
+@group(0) @binding(1) var<storage, read_write> feat: array<u32>;
 @group(0) @binding(2) var<storage, read_write> idx_in: array<u32>;
 @group(0) @binding(3) var<storage, read_write> idx_out: array<u32>;
 // Each cell's energy. After cumulate its first line holds what `join` writes.
-@group(0) @binding(4) var<storage, read_write> cost: array<f32>;
+@group(0) @binding(4) var<storage, read_write> cost: array<u32>;
 // Per line, the columns of this pass's seams, rising.
 @group(0) @binding(5) var<storage, read_write> seam: array<u32>;
 // Per column, whether a seam crosses the middle there.
 @group(0) @binding(6) var<storage, read_write> sel: array<u32>;
 // Each cell's cheapest seam from the first line, for the lines above the middle, and from the
 // last line for the rest: its energy and every cell's on the way.
-@group(0) @binding(7) var<storage, read_write> total: array<f32>;
+@group(0) @binding(7) var<storage, read_write> total: array<u32>;
 @group(1) @binding(0) var src: texture_2d<f32>;
 
-const SKIN_MARK: f32 = 16.0;
+const SKIN_BIT: u32 = 0x1000000u;
 // Energy a skin coloured cell gains: more than any edge, so seams cross skin last.
-const SKIN_ENERGY: f32 = 4.0;
+const SKIN_ENERGY: u32 = 0x20000u;
+// More than any seam's cost: a cell's energy is under 2^18, and a picture has under 2^14 lines.
+const NEVER: u32 = 0xffffffffu;
 const THREADS: u32 = 256u;
 
 fn src_px(along: u32, other: u32) -> vec4<f32> {
@@ -65,19 +72,23 @@ fn cell_pixels(c: u32, cells: u32, len: u32) -> vec2<u32> {
     return vec2<u32>(c * P.block, select((c + 1u) * P.block, len, c + 1u == cells));
 }
 
-// A common RGB rule for skin in daylight (Kovac, Peer and Solina, 2003), on straight colour.
-fn is_skin(c: vec3<f32>) -> bool {
-    let v = c * 255.0;
-    let high = max(v.r, max(v.g, v.b));
-    let low = min(v.r, min(v.g, v.b));
-    return v.r > 95.0 && v.g > 40.0 && v.b > 20.0 && high - low > 15.0
-        && abs(v.r - v.g) > 15.0 && v.r > v.g && v.r > v.b;
+// A common RGB rule for skin in daylight (Kovac, Peer and Solina, 2003), on 8 bit levels.
+fn is_skin(c: vec3<u32>) -> bool {
+    let high = max(c.r, max(c.g, c.b));
+    let low = min(c.r, min(c.g, c.b));
+    return c.r > 95u && c.g > 40u && c.b > 20u && high - low > 15u
+        && max(c.r, c.g) - min(c.r, c.g) > 15u && c.r > c.g && c.r > c.b;
 }
 
-// `x`, or 0 if it is infinite or not a number: one such cost would break the ranking.
-fn finite(x: f32) -> f32 {
-    let bits = bitcast<u32>(x);
-    return select(x, 0.0, (bits & 0x7f800000u) == 0x7f800000u);
+// A pixel as whole levels, 0 to `quantum`. A float that is infinite or not a number counts as 0.
+fn levels(c: vec4<f32>) -> vec4<u32> {
+    if P.quantum == 255u {
+        return vec4<u32>(round(c * 255.0));
+    }
+    let bits = bitcast<vec4<u32>>(c);
+    let finite = (bits & vec4<u32>(0x7f800000u)) != vec4<u32>(0x7f800000u);
+    let unit = clamp(select(vec4<f32>(0.0), c, finite), vec4<f32>(0.0), vec4<f32>(1.0));
+    return vec4<u32>(round(unit * 65535.0));
 }
 
 @compute @workgroup_size(8, 8)
@@ -89,34 +100,38 @@ fn features(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let along = cell_pixels(u, P.stride, P.src_len);
     let across = cell_pixels(v, P.lines, P.src_other);
-    var sum = vec4<f32>(0.0);
+    var sum = vec4<u32>(0u);
     for (var o = across.x; o < across.y; o++) {
         for (var a = along.x; a < along.y; a++) {
-            sum += src_px(a, o);
+            sum += levels(src_px(a, o));
         }
     }
-    let c = sum / f32((along.y - along.x) * (across.y - across.x));
-    let luma = clamp(finite(dot(c.rgb, vec3<f32>(0.299, 0.587, 0.114))), -1.0e6, 1.0e6);
-    var alpha = clamp(finite(c.a), 0.0, 4.0);
-    if P.protect_skin != 0u && c.a > 0.0 && is_skin(c.rgb) {
-        alpha += SKIN_MARK;
+    // The cell's mean, as 8 bit levels.
+    var mean = sum / vec4<u32>((along.y - along.x) * (across.y - across.x));
+    if P.quantum != 255u {
+        mean = mean >> vec4<u32>(8u);
+    }
+    var packed = (77u * mean.r + 150u * mean.g + 29u * mean.b) | (mean.a << 16u);
+    if P.protect_skin != 0u && mean.a > 0u && is_skin(mean.rgb) {
+        packed |= SKIN_BIT;
     }
     let i = v * P.stride + u;
-    feat[i] = vec2<f32>(luma, alpha);
+    feat[i] = packed;
     idx_in[i] = u;
 }
 
-fn cell(u: u32, v: u32) -> vec2<f32> {
+fn cell(u: u32, v: u32) -> u32 {
     let line = v * P.stride;
     return feat[line + idx_in[line + u]];
 }
 
-fn alpha_of(f: vec2<f32>) -> f32 {
-    return select(f.y, f.y - SKIN_MARK, f.y >= SKIN_MARK * 0.5);
+fn apart(a: u32, b: u32) -> u32 {
+    return max(a, b) - min(a, b);
 }
 
-fn change(a: vec2<f32>, b: vec2<f32>) -> f32 {
-    return abs(a.x - b.x) + abs(alpha_of(a) - alpha_of(b));
+// How far two cells are apart: in luma, and in alpha on the same scale.
+fn change(a: u32, b: u32) -> u32 {
+    return apart(a & 0xffffu, b & 0xffffu) + 256u * apart((a >> 16u) & 0xffu, (b >> 16u) & 0xffu);
 }
 
 // Steps to each neighbour, not across them: a line one cell wide differs from both sides.
@@ -132,9 +147,9 @@ fn energy(@builtin(global_invocation_id) id: vec3<u32>) {
     let r = cell(min(u + 1u, P.width - 1u), v);
     let up = cell(u, max(v, 1u) - 1u);
     let down = cell(u, min(v + 1u, P.lines - 1u));
-    let bonus = select(0.0, SKIN_ENERGY, c.y >= SKIN_MARK * 0.5);
+    let bonus = select(0u, SKIN_ENERGY, (c & SKIN_BIT) != 0u);
     cost[v * P.stride + u] =
-        (change(c, l) + change(c, r) + change(c, up) + change(c, down)) * 0.5 + bonus;
+        ((change(c, l) + change(c, r) + change(c, up) + change(c, down)) >> 3u) + bonus;
 }
 
 // The lines above the middle: seams are joined, and start, on the last of them.
@@ -149,8 +164,7 @@ fn upper() -> u32 {
 // reaches the columns it owns only after the band's last line.
 const BAND: u32 = 64u;
 const TILE: u32 = 128u;
-const NEVER: f32 = 1.0e30;
-var<workgroup> held: array<f32, 512>;
+var<workgroup> held: array<u32, 512>;
 
 // The line `step` lines in from the first (or, going `up`, from the last).
 fn line_of(step: u32, up: bool) -> u32 {

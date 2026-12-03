@@ -18,14 +18,14 @@
 //! Where there is a GPU with compute shaders the carving runs on it (`gpu.rs`), and the CPU
 //! carver (`carve.rs`) takes the frames it can't: in a browser, on a software adapter, while the
 //! device opens on a live host, or with `CONTENT_AWARE_GPU=0`. The status line says which ran.
+//! Both draw the same pixels: the CPU carver follows the shaders, and the tests compare them.
 
 mod carve;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu;
-#[cfg(not(target_arch = "wasm32"))]
 mod plan;
 
-pub use carve::{Carver, Picture};
+pub use carve::{Carver, Levels, Picture};
 use vfx_core::cpu::{Argb, Depth, FrameSource, ImageMut, ViewMut};
 use vfx_core::{Context, CpuEffect, FrameOut, ParamSpec, ParamValues, RenderError, Report, Unit};
 
@@ -145,17 +145,10 @@ impl Settings {
         format!("{on}, {detail} detail, {} passes{live}", self.carver.passes)
     }
 
-    /// `frame` scaled, and brought back to its own size.
-    pub fn apply(&self, frame: &Picture) -> Picture {
-        let (w, h) = (frame.width, frame.height);
-        let (tw, th) = self.target(w, h);
-        let carver = &self.carver;
-        match self.method {
-            1 => carver.scale(&frame.resized(tw, th), w, h),
-            2 => carver.scale(&carver.scale(frame, tw, th), w, h),
-            3 => carver.scale(frame, tw, th).centred(w, h),
-            _ => carver.scale(frame, tw, th).resized(w, h),
-        }
+    /// `frame` scaled, and brought back to its own size, on the CPU.
+    pub fn apply(&self, frame: &Picture, levels: Levels) -> Picture {
+        let steps = plan::plan(self, frame.width, frame.height);
+        carve::run(frame, &steps, levels, self.carver.protect_skin)
     }
 }
 
@@ -299,7 +292,12 @@ fn run<C: Depth>(
                 ];
             }
         }
-        let result = settings.apply(&frame);
+        let levels = if size_of::<C>() == 1 {
+            Levels::Eight
+        } else {
+            Levels::Float
+        };
+        let result = settings.apply(&frame, levels);
         for y in out.rows() {
             let sy = (y as usize).min(result.height - 1);
             for (x, o) in out.row_mut(y).iter_mut().enumerate() {
@@ -552,6 +550,132 @@ mod tests {
             drew_on_gpu(&effect, &format!("{w}x{h}"));
             assert_ne!(input, out, "{w}x{h}");
         }
+    }
+
+    /// A busy picture: noise, ramps, a soft edge in alpha and a patch of skin, with floats
+    /// above 1 and below 0 where the depth holds them.
+    fn busy<C: Depth>(width: i32, height: i32, seed: u32) -> Vec<Argb<C>> {
+        let mut state = seed.wrapping_mul(2654435761).wrapping_add(1);
+        let mut noise = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / (1 << 24) as f32
+        };
+        (0..width * height)
+            .map(|i| {
+                let (x, y) = ((i % width) as f32, (i / width) as f32);
+                let (u, v) = (x / width as f32, y / height as f32);
+                let skin = (0.3..0.5).contains(&u) && (0.2..0.7).contains(&v);
+                let [r, g, b] = if skin {
+                    [0.8, 0.55, 0.45]
+                } else if u > 0.7 {
+                    [noise(), noise(), noise()]
+                } else {
+                    [u * 1.3 - 0.1, v, (x * 0.37 + y * 0.11).sin() * 0.5 + 0.5]
+                };
+                let alpha = if v > 0.8 { 1.0 - (v - 0.8) * 4.0 } else { 1.0 };
+                Argb {
+                    alpha: C::from_unit(alpha),
+                    red: C::from_unit(r + noise() * 0.02),
+                    green: C::from_unit(g),
+                    blue: C::from_unit(b),
+                }
+            })
+            .collect()
+    }
+
+    /// The GPU and the CPU draw the same pixels, to the bit, whatever the settings.
+    fn same_on_gpu_and_cpu<C: Depth + Default + PartialEq + std::fmt::Debug>(
+        wrap: for<'a> fn(ViewMut<'a, C>) -> ImageMut<'a>,
+        sizes: &[(i32, i32)],
+        cases: u32,
+    ) {
+        let Some(mut gpu) = gpu_effect() else {
+            return;
+        };
+        let mut cpu = ContentAwareScale {
+            use_gpu: false,
+            ..Default::default()
+        };
+        let mut state = 12345u32;
+        let mut pick = |n: u32| {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            (state >> 16) % n
+        };
+        let scales = [
+            5.0, 23.0, 50.0, 77.0, 99.0, 100.0, 101.0, 130.0, 160.0, 200.0,
+        ];
+        let mut failed = Vec::new();
+        for case in 0..cases {
+            let (width, height) = sizes[pick(sizes.len() as u32) as usize];
+            let values = [
+                ("width", ParamValue::Float(scales[pick(10) as usize])),
+                ("height", ParamValue::Float(scales[pick(10) as usize])),
+                ("method", ParamValue::Int(pick(4) as i32)),
+                ("detail", ParamValue::Int(pick(3) as i32)),
+                ("protect_skin", ParamValue::Bool(pick(2) == 1)),
+                (
+                    "passes",
+                    ParamValue::Int([1, 2, 7, 24, 150][pick(5) as usize]),
+                ),
+            ];
+            let input = busy::<C>(width, height, case);
+            let on_gpu = render_pixels(&mut gpu, false, width, &input, &values, wrap);
+            let report = gpu.report();
+            let on_cpu = render_pixels(&mut cpu, false, width, &input, &values, wrap);
+            let at = format!("case {case}, {width}x{height}, {values:?}");
+            if !report
+                .draw
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("GPU (")
+            {
+                // Nothing to do: both copied the frame.
+                assert_eq!(report.gpu_fault, None, "{at}");
+                assert_eq!(on_cpu, input, "{at}");
+                continue;
+            }
+            let differ = on_gpu.iter().zip(&on_cpu).filter(|(a, b)| a != b).count();
+            if differ > 0 {
+                let first = on_gpu
+                    .iter()
+                    .zip(&on_cpu)
+                    .position(|(a, b)| a != b)
+                    .unwrap();
+                let (x, y) = (first as i32 % width, first as i32 / width);
+                failed.push(format!(
+                    "{at}: {differ} pixels differ, first at {x},{y}: GPU {:?}, CPU {:?}",
+                    on_gpu[first], on_cpu[first]
+                ));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} of {cases} cases:\n{}",
+            failed.len(),
+            failed.join("\n")
+        );
+    }
+
+    const SMALL: &[(i32, i32)] = &[(33, 21), (64, 48), (7, 5), (40, 90), (1, 9), (9, 1)];
+    // Wider than a workgroup's tile and taller than two bands of `cumulate`.
+    const LARGE: &[(i32, i32)] = &[(300, 290), (517, 143), (141, 400)];
+
+    #[test]
+    fn gpu_matches_cpu_at_8_bits() {
+        same_on_gpu_and_cpu(|v| ImageMut::U8(v), SMALL, 150);
+        same_on_gpu_and_cpu(|v| ImageMut::U8(v), LARGE, 30);
+    }
+
+    #[test]
+    fn gpu_matches_cpu_at_16_bits() {
+        same_on_gpu_and_cpu(|v| ImageMut::U16(v), SMALL, 150);
+        same_on_gpu_and_cpu(|v| ImageMut::U16(v), LARGE, 30);
+    }
+
+    #[test]
+    fn gpu_matches_cpu_in_floats() {
+        same_on_gpu_and_cpu(|v| ImageMut::F32(v), SMALL, 150);
+        same_on_gpu_and_cpu(|v| ImageMut::F32(v), LARGE, 30);
     }
 
     /// Growing doubles seams' cells and keeps every cell of the source, in order.
