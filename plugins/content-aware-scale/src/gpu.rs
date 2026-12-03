@@ -3,8 +3,8 @@
 //! and draws its picture (`draw.wgsl`), and the last step draws into the host's frame where
 //! the host offers one on this device, or into a frame that is read back.
 //!
-//! Seams are found the way the shaders describe, which is not the CPU carver's greedy search:
-//! a pass's seams are traced all at once, from the middle line outwards. The two draw different pictures of the same kind.
+//! The CPU carver (`carve.rs`) follows the shaders stage by stage and draws the same pixels, to
+//! the bit: `gpu_matches_cpu` in `lib.rs` holds them to it.
 //!
 //! It needs compute shaders, so a device without them (WebGL2), a software adapter, or any
 //! failure leaves the render to the CPU carver.
@@ -228,11 +228,10 @@ impl Pipelines {
         };
         let (compute, fragment) = (wgpu::ShaderStages::COMPUTE, wgpu::ShaderStages::FRAGMENT);
         let uniform = wgpu::BufferBindingType::Uniform;
-        let mut entries = vec![buffer(0, compute, uniform, 52)];
+        let mut entries = vec![buffer(0, compute, uniform, 56)];
         entries.extend((1..=7).map(|binding| {
             let ty = wgpu::BufferBindingType::Storage { read_only: false };
-            // `feat` holds pairs.
-            buffer(binding, compute, ty, if binding == 1 { 8 } else { 4 })
+            buffer(binding, compute, ty, 4)
         }));
         let compute_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("content aware carve"),
@@ -242,7 +241,7 @@ impl Pipelines {
         let draw_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("content aware draw"),
             entries: &[
-                buffer(0, fragment, uniform, 48),
+                buffer(0, fragment, uniform, 56),
                 buffer(1, fragment, read, 4),
             ],
         });
@@ -397,11 +396,17 @@ impl Pipelines {
             Image::U8(_) => wgpu::TextureFormat::Rgba8Unorm,
             _ => wgpu::TextureFormat::Rgba32Float,
         };
+        // What the shaders count a pixel's levels in.
+        let quantum: u32 = if work == wgpu::TextureFormat::Rgba8Unorm {
+            255
+        } else {
+            65535
+        };
 
         // Room for everything, before anything is made.
         let room = Room::of(steps);
         let align = u64::from(limits.min_uniform_buffer_offset_alignment).max(PARAMS_BYTES);
-        let largest = (room.cells * 8)
+        let largest = (room.cells * 4)
             .max(room.seams * 4)
             .max(room.blocks * align);
         let side = (steps.iter().flat_map(|s| s.size).chain(frame))
@@ -483,7 +488,7 @@ impl Pipelines {
                     let words = |width: u32, seams: u32, row: u32| {
                         let most = c.seams.iter().copied().max().unwrap_or(1);
                         let mut words = [0u32; 16];
-                        words[..13].copy_from_slice(&[
+                        words[..14].copy_from_slice(&[
                             c.stride,
                             c.lines,
                             width,
@@ -497,6 +502,7 @@ impl Pipelines {
                             u32::from(c.grow),
                             u32::from(protect_skin),
                             row,
+                            quantum,
                         ]);
                         words
                     };
@@ -508,12 +514,13 @@ impl Pipelines {
                 kind => {
                     let mut words = [0u32; 16];
                     let mode = u32::from(matches!(kind, Kind::Centre));
-                    words[..5].copy_from_slice(&[
+                    words[..6].copy_from_slice(&[
                         size[0],
                         size[1],
                         step.size[0],
                         step.size[1],
                         mode,
+                        quantum,
                     ]);
                     (&self.blit[format], &buffers.draw[0], blocks.push(words))
                 }
@@ -664,7 +671,7 @@ impl Pipelines {
             room.blocks * align,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
-        let feat = buffer("content aware cells", room.cells * 8, storage);
+        let feat = buffer("content aware cells", room.cells * 4, storage);
         let idx = [0, 1].map(|_| buffer("content aware columns", room.cells * 4, storage));
         let cost = buffer("content aware cost", room.cells * 4, storage);
         let seam = buffer("content aware seams", room.seams * 4, storage);

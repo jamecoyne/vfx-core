@@ -1,6 +1,6 @@
-//! What a GPU render does, worked out before anything is drawn: the steps, and the size of the
-//! picture after each. Every size follows from the settings alone, as [`crate::carve`] would
-//! reach it, so nothing is read back from the GPU to decide the next step.
+//! What a render does, worked out before anything is drawn: the steps, and the size of the
+//! picture after each. The GPU and the CPU carver both draw a render's steps; every size follows
+//! from the settings alone, so nothing is read back from the GPU to decide the next step.
 
 use crate::Settings;
 use crate::carve::Carver;
@@ -91,7 +91,7 @@ impl Plan {
         }
     }
 
-    /// As [`Carver::scale`]: the width, then the height.
+    /// The width, then the height.
     fn scale(&mut self, to: [u32; 2]) {
         self.carve(0, to[0].max(1));
         self.carve(1, to[1].max(1));
@@ -128,7 +128,7 @@ impl Plan {
         }
     }
 
-    /// More than half the width again goes in rounds, as [`Carver`] grows.
+    /// More than half the width again goes in rounds: a seam can't be doubled twice in one.
     fn grow(&mut self, axis: usize, count: u32, block: u32) {
         let mut added = 0;
         while added < count {
@@ -184,7 +184,6 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::carve::Picture;
 
     fn settings(width: f32, height: f32, method: i32, passes: usize, detail: usize) -> Settings {
         Settings {
@@ -231,31 +230,6 @@ mod tests {
     fn nothing_to_do_at_full_size() {
         for method in 0..4 {
             assert!(plan(&settings(1.0, 1.0, method, 5, 2), 64, 48).is_empty());
-        }
-    }
-
-    /// The size after each direction's carves is the size the CPU carver reaches.
-    #[test]
-    fn sizes_match_the_cpu_carver() {
-        for (w, h) in [(40, 30), (41, 23), (9, 14)] {
-            for detail in [1, 2, 4] {
-                for (tw, th) in [(13, 30), (40, 11), (70, 45), (1, 1), (80, 60), (33, 31)] {
-                    let s = settings(1.0, 1.0, 3, 4, detail);
-                    let mut plan = Plan {
-                        carver: s.carver,
-                        size: [w, h],
-                        steps: Vec::new(),
-                    };
-                    plan.scale([tw, th]);
-                    let cpu = (s.carver).scale(
-                        &Picture::new(w as usize, h as usize),
-                        tw as usize,
-                        th as usize,
-                    );
-                    let at = format!("{w}x{h} to {tw}x{th}, detail {detail}");
-                    assert_eq!(plan.size, [cpu.width as u32, cpu.height as u32], "{at}");
-                }
-            }
         }
     }
 }

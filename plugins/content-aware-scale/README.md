@@ -15,9 +15,12 @@ browser, on a software adapter, on a live host while the device opens, after any
 with `CONTENT_AWARE_GPU=0`. The status line says which one drew ("GPU (Apple M5, metal), half
 detail, 12 passes, live"), and why when the GPU was passed over.
 
-The two don't draw the same picture: the CPU carver picks a pass's seams one after another,
-and the GPU traces them all at once from the middle line outwards and moves apart those that
-meet. Both keep what has detail and take what is flat.
+The two draw the same pixels, to the bit, at 8 bits, 16 bits and in floats: the CPU carver
+follows the shaders stage by stage, everything a seam depends on is a whole number, and blends
+are whole numbers at 8 bits and sums and halvings in floats, which no GPU rounds differently.
+The tests render a few hundred mixes of sizes and settings both ways and compare every pixel
+(`gpu_matches_cpu_*`). One case is outside that: a host that hands floats in and takes an 8 bit
+texture back has the GPU round the last step, which can differ from the CPU by one level.
 
 | Control | What it does |
 |---|---|
@@ -33,17 +36,17 @@ GPU / CPU:
 
 | Settings | Full | Half | Quarter |
 |---|---|---|---|
-| 50% width, 24 passes | 23 / 54 ms | 10 / 19 ms | 6 / 11 ms |
-| 50% width, 128 passes | 106 / 139 ms | 38 / 40 ms | 18 / 20 ms |
-| Carve twice, 50% width | 40 / 111 ms | 16 / 29 ms | 9 / 15 ms |
-| 200% both ways | 96 / 413 ms | 37 / 154 ms | 18 / 78 ms |
+| 50% width, 24 passes | 23 / 42 ms | 10 / 17 ms | 7 / 12 ms |
+| 50% width, 128 passes | 101 / 151 ms | 36 / 49 ms | 18 / 29 ms |
+| Carve twice, 50% width | 41 / 74 ms | 16 / 33 ms | 9 / 23 ms |
+| 200% both ways | 92 / 282 ms | 38 / 127 ms | 19 / 84 ms |
 
 A pass costs the GPU about as much whatever the detail (a thread walks half a seam's lines one
 after another, and that is what takes the time), so many passes on few pixels is where the
 two are closest.
 
 In the preview at 1080p, where nothing is read back, the defaults (12 live passes) play at about
-71 fps on the GPU (32 on the CPU), and Half and Quarter detail at the display's rate (50 and 65
+72 fps on the GPU (29 on the CPU), and Half and Quarter detail at the display's rate (50 and 62
 on the CPU).
 
 Try it on a still, through ffmpeg:
