@@ -84,6 +84,7 @@ fn main() {
             .render(
                 &mut Export(&mut history),
                 1,
+                vfx_core::FrameIn::Pixels,
                 FrameOut::Pixels(pixels),
                 &params,
                 &Context::at(0.0),

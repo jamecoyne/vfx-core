@@ -27,7 +27,9 @@ mod plan;
 
 pub use carve::{Carver, Levels, Picture};
 use vfx_core::cpu::{Argb, Depth, FrameSource, ImageMut, ViewMut};
-use vfx_core::{Context, CpuEffect, FrameOut, ParamSpec, ParamValues, RenderError, Report, Unit};
+use vfx_core::{
+    Context, CpuEffect, FrameIn, FrameOut, ParamSpec, ParamValues, RenderError, Report, Unit,
+};
 
 vfx_plugin::export!(cpu: ContentAwareScale);
 
@@ -161,6 +163,7 @@ impl CpuEffect for ContentAwareScale {
         &mut self,
         frames: &mut dyn FrameSource,
         count: usize,
+        _input: FrameIn<'_>,
         #[cfg_attr(target_arch = "wasm32", expect(unused_mut))] mut out: FrameOut<'_>,
         params: &ParamValues,
         _ctx: &Context,
@@ -411,6 +414,7 @@ mod tests {
             .render(
                 frames,
                 1,
+                FrameIn::Pixels,
                 FrameOut::Pixels(wrap(ViewMut::from_pixels(&mut out, width, height))),
                 &params,
                 &Context::at(0.0),
