@@ -1,5 +1,6 @@
 //! The effect on the GPU: the steps of a [`crate::plan`] as compute and render passes, in one
-//! submit. The frame goes up as a texture, each carve works on storage buffers (`carve.wgsl`)
+//! submit. The frame is the host's texture where the host has one on this device, and otherwise
+//! goes up as one. Each carve works on storage buffers (`carve.wgsl`)
 //! and draws its picture (`draw.wgsl`), and the last step draws into the host's frame where
 //! the host offers one on this device, or into a frame that is read back.
 //!
@@ -157,6 +158,24 @@ impl Room {
             seams: self.seams.max(other.seams),
             line: self.line.max(other.line),
             blocks: self.blocks.max(other.blocks),
+        }
+    }
+}
+
+/// The picture a render starts from.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    Pixels(Image<'a>),
+    /// A live host's frame on this device ([`Pipelines::reads`]). Live hosts hand out 8-bit
+    /// pixels, so a float frame is worked on at 8 bits too and draws what its pixels would.
+    Texture(&'a Frame),
+}
+
+impl Input<'_> {
+    pub fn size(&self) -> (i32, i32) {
+        match self {
+            Self::Pixels(image) => image.size(),
+            Self::Texture(frame) => (frame.width as i32, frame.height as i32),
         }
     }
 }
@@ -339,11 +358,20 @@ impl Pipelines {
             && format_index(frame.frame.format).is_some()
     }
 
-    /// Runs `steps` on `image` and draws the result into `host`, a frame on this device, or
+    /// Whether a render can start from `frame` ([`Input::Texture`]): it is on this device and in
+    /// a format hosts share frames in.
+    pub fn reads(&self, frame: &GpuFrame<'_>) -> bool {
+        self.device.host_shared()
+            && self.faults.same_device(&frame.gpu.faults())
+            && (format_index(frame.frame.format).is_some()
+                || frame.frame.format == wgpu::TextureFormat::Bgra8Unorm)
+    }
+
+    /// Runs `steps` on `input` and draws the result into `host`, a frame on this device, or
     /// reads it back into `pixels`.
     pub fn render<C: Depth>(
         &self,
-        image: Image<'_>,
+        input: Input<'_>,
         steps: &[Step],
         protect_skin: bool,
         host: Option<&Frame>,
@@ -354,7 +382,7 @@ impl Pipelines {
         }
         let errors_before = self.faults.error_count();
         let mut scratch = self.kept().pop().unwrap_or_default();
-        self.run(&mut scratch, image, steps, protect_skin, host, pixels)?;
+        self.run(&mut scratch, input, steps, protect_skin, host, pixels)?;
         if self.device.lost().is_some() {
             return Err(GpuError::Lost);
         }
@@ -378,7 +406,7 @@ impl Pipelines {
     fn run<C: Depth>(
         &self,
         scratch: &mut Scratch,
-        image: Image<'_>,
+        input: Input<'_>,
         steps: &[Step],
         protect_skin: bool,
         host: Option<&Frame>,
@@ -386,15 +414,15 @@ impl Pipelines {
     ) -> Result<(), GpuError> {
         let gpu = self.device.gpu();
         let limits = gpu.device.limits();
-        let (width, height) = image.size();
+        let (width, height) = input.size();
         let frame = [width as u32, height as u32];
         let Some(last) = steps.last() else {
             return Ok(());
         };
         debug_assert_eq!(last.size, frame);
-        let work = match image {
-            Image::U8(_) => wgpu::TextureFormat::Rgba8Unorm,
-            _ => wgpu::TextureFormat::Rgba32Float,
+        let work = match input {
+            Input::Pixels(Image::U8(_)) | Input::Texture(_) => wgpu::TextureFormat::Rgba8Unorm,
+            Input::Pixels(_) => wgpu::TextureFormat::Rgba32Float,
         };
         // What the shaders count a pixel's levels in.
         let quantum: u32 = if work == wgpu::TextureFormat::Rgba8Unorm {
@@ -429,7 +457,7 @@ impl Pipelines {
                 s.frame.format == work && if exact { has == size } else { holds }
             })
         };
-        if !fits(&scratch.input, frame, true) {
+        if matches!(input, Input::Pixels(_)) && !fits(&scratch.input, frame, true) {
             scratch.input = Some(self.source(frame, work));
         }
         // The pictures between steps share two textures, as large as the largest of them.
@@ -458,14 +486,20 @@ impl Pipelines {
             }
         }
 
-        let (Some(buffers), Some(input)) = (&scratch.buffers, &scratch.input) else {
-            unreachable!("made above");
+        let buffers = scratch.buffers.as_ref().expect("made above");
+        let host_input;
+        let first = match input {
+            Input::Pixels(image) => {
+                let upload = scratch.input.as_ref().expect("made above");
+                let frame = &upload.frame;
+                (GpuFrame { gpu, frame }.write(image)).map_err(|_| GpuError::Lost)?;
+                &upload.bind
+            }
+            Input::Texture(frame) => {
+                host_input = self.bind(frame);
+                &host_input
+            }
         };
-        let upload = GpuFrame {
-            gpu,
-            frame: &input.frame,
-        };
-        upload.write(image).map_err(|_| GpuError::Lost)?;
 
         let out = host.or(scratch.out.as_ref()).expect("made above");
         let mut blocks = Blocks {
@@ -475,7 +509,7 @@ impl Pipelines {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let (mut source, mut size) = (input, frame);
+        let (mut source, mut size) = (first, frame);
         for (i, step) in steps.iter().enumerate() {
             let target = if i + 1 == steps.len() {
                 out
@@ -546,12 +580,12 @@ impl Pipelines {
             pass.set_scissor_rect(0, 0, w, h);
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind, &[offset]);
-            pass.set_bind_group(1, &source.bind, &[]);
+            pass.set_bind_group(1, source, &[]);
             pass.draw(0..3, 0..1);
             drop(pass);
             size = step.size;
             if let Some(next) = &scratch.between[i % 2] {
-                source = next;
+                source = &next.bind;
             }
         }
         gpu.queue.write_buffer(&buffers.uniform, 0, &blocks.bytes);
@@ -580,7 +614,7 @@ impl Pipelines {
         encoder: &mut wgpu::CommandEncoder,
         blocks: &mut Blocks,
         buffers: &Buffers,
-        source: &Source,
+        source: &wgpu::BindGroup,
         c: &Carve,
         words: &dyn Fn(u32, u32, u32) -> [u32; 16],
     ) -> usize {
@@ -600,7 +634,7 @@ impl Pipelines {
             timestamp_writes: None,
         });
         let grid = |width: u32| (width.div_ceil(8), c.lines.div_ceil(8), 1);
-        pass.set_bind_group(1, &source.bind, &[]);
+        pass.set_bind_group(1, source, &[]);
         pass.set_bind_group(
             0,
             &buffers.compute[0],
@@ -729,17 +763,21 @@ impl Pipelines {
     }
 
     fn source(&self, size: [u32; 2], format: wgpu::TextureFormat) -> Source {
-        let gpu = self.device.gpu();
-        let frame = Frame::new(gpu, size[0], size[1], format);
-        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let frame = Frame::new(self.device.gpu(), size[0], size[1], format);
+        let bind = self.bind(&frame);
+        Source { frame, bind }
+    }
+
+    fn bind(&self, frame: &Frame) -> wgpu::BindGroup {
+        let device = &self.device.gpu().device;
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("content aware picture"),
             layout: &self.texture_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(&frame.view),
             }],
-        });
-        Source { frame, bind }
+        })
     }
 }
 

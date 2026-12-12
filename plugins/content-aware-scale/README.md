@@ -10,7 +10,8 @@ It runs in After Effects, OpenFX hosts (Resolve, Nuke, Natron), Resolume and the
 the desktop and in the browser. The hosts see a CPU effect, and it does its carving on the GPU
 where there is one with compute shaders: the whole render is one submit (`src/gpu.rs`, with the
 seam search in `src/carve.wgsl`), drawn straight into the host's texture where the host offers
-one (the preview) and read back otherwise. The CPU carver (`src/carve.rs`) takes over in the
+one (the preview) and read back otherwise. Where the host has the frame as a texture too, the
+render starts from that texture and the frame never goes through RAM. The CPU carver (`src/carve.rs`) takes over in the
 browser, on a software adapter, on a live host while the device opens, after any GPU error, and
 with `CONTENT_AWARE_GPU=0`. The status line says which one drew ("GPU (Apple M5, metal), half
 detail, 12 passes, live"), and why when the GPU was passed over.

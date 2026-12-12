@@ -163,7 +163,7 @@ impl CpuEffect for ContentAwareScale {
         &mut self,
         frames: &mut dyn FrameSource,
         count: usize,
-        _input: FrameIn<'_>,
+        #[cfg_attr(target_arch = "wasm32", expect(unused_variables))] input: FrameIn<'_>,
         #[cfg_attr(target_arch = "wasm32", expect(unused_mut))] mut out: FrameOut<'_>,
         params: &ParamValues,
         _ctx: &Context,
@@ -173,7 +173,7 @@ impl CpuEffect for ContentAwareScale {
         self.fault = None;
         #[cfg(not(target_arch = "wasm32"))]
         if self.use_gpu {
-            match on_gpu(frames, count, &mut out, &settings, live) {
+            match on_gpu(frames, count, input, &mut out, &settings, live) {
                 Ok(name) => {
                     self.last = Some(settings.describe(&format!("GPU ({name})"), live));
                     return Ok(());
@@ -214,56 +214,64 @@ enum Skipped {
     NoFrame,
 }
 
-/// Draws the render on the GPU, and returns the adapter's name.
+/// Draws the render on the GPU, and returns the adapter's name. `frames` is asked for the frame
+/// only when `input` isn't a texture the GPU can start from.
 #[cfg(not(target_arch = "wasm32"))]
 fn on_gpu(
     frames: &mut dyn FrameSource,
     count: usize,
+    input: FrameIn<'_>,
     out: &mut FrameOut<'_>,
     settings: &Settings,
     live: bool,
 ) -> Result<String, Skipped> {
     let pipelines = gpu::pipelines(live).map_err(gpu::GpuError::from)?;
     let skin = settings.carver.protect_skin;
-    let mut drawn = Err(Skipped::NoFrame);
-    frames.with_frame(count - 1, &mut |image| {
-        let Some(image) = image else {
-            return;
-        };
-        let (width, height) = image.size();
+    let mut draw = |input: gpu::Input<'_>| -> Result<(), Skipped> {
+        let (width, height) = input.size();
         let (width, height) = (width.max(0) as usize, height.max(0) as usize);
         let steps = plan::plan(settings, width, height);
         if steps.is_empty() || width == 0 || height == 0 {
-            drawn = Err(Skipped::NothingToDo);
-            return;
+            return Err(Skipped::NothingToDo);
         }
         let same = |w: i32, h: i32| (w as usize, h as usize) == (width, height);
-        let done = match out {
+        match out {
             FrameOut::Texture(host) => {
                 let frame = host.frame;
-                if pipelines.draws_into(host) && same(frame.width as i32, frame.height as i32) {
-                    let none = None::<&mut ViewMut<'_, u8>>;
-                    pipelines.render(image, &steps, skin, Some(frame), none)
-                } else {
-                    drawn = Err(Skipped::NotOurs);
-                    return;
+                if !pipelines.draws_into(host) || !same(frame.width as i32, frame.height as i32) {
+                    return Err(Skipped::NotOurs);
                 }
+                let none = None::<&mut ViewMut<'_, u8>>;
+                pipelines.render(input, &steps, skin, Some(frame), none)?;
             }
             FrameOut::Pixels(pixels) => {
                 let (w, h) = pixels.size();
                 if !same(w, h) {
-                    drawn = Err(Skipped::NotOurs);
-                    return;
+                    return Err(Skipped::NotOurs);
                 }
                 match pixels {
-                    ImageMut::U8(out) => pipelines.render(image, &steps, skin, None, Some(out)),
-                    ImageMut::U16(out) => pipelines.render(image, &steps, skin, None, Some(out)),
-                    ImageMut::F32(out) => pipelines.render(image, &steps, skin, None, Some(out)),
+                    ImageMut::U8(out) => pipelines.render(input, &steps, skin, None, Some(out))?,
+                    ImageMut::U16(out) => pipelines.render(input, &steps, skin, None, Some(out))?,
+                    ImageMut::F32(out) => pipelines.render(input, &steps, skin, None, Some(out))?,
                 }
             }
-        };
-        drawn = done.map_err(Skipped::from);
-    });
+        }
+        Ok(())
+    };
+    let drawn = match input {
+        FrameIn::Texture(texture) if pipelines.reads(&texture) => {
+            draw(gpu::Input::Texture(texture.frame))
+        }
+        _ => {
+            let mut drawn = Err(Skipped::NoFrame);
+            frames.with_frame(count - 1, &mut |image| {
+                if let Some(image) = image {
+                    drawn = draw(gpu::Input::Pixels(image));
+                }
+            });
+            drawn
+        }
+    };
     drawn.map(|()| pipelines.name().to_owned())
 }
 
