@@ -36,8 +36,8 @@ Status: done (on `main`), PR (written, in review), todo.
 | F1 | Detection finds motion, threshold, faces, eyes, mouths and bodies as the reference does | against jamecoyne's C++ CLI ("Checking it" in `segcam-motion/DEVELOPING.md`): Overlay and Box matte byte for byte, Motion matte within one level, Swarm as F8. `tests/core.rs` passes | done |
 | F2 | Output modes Overlay, Motion matte, Box matte and Swarm, with every control in the effect README | each mode renders in all three hosts; Overlay and Swarm compared with the CLI by the mini hosts | done |
 | F3 | In editing hosts a kept render equals a fresh render, within the limits in "Kept renders" below | `vfx_host::contract::check` passes, without a budget and under one, for a held frame after every kind of change and for a stream longer than a render reads; OpenFX mini host 144 comparisons identical; `ofx-tests/host.c` checks a stream, a held frame and a stream after a jump under a budget | PR |
-| F4 | While an editing host streams, earlier frames are taken as unchanged. In Resolve one render fetches at most 1 GiB of earlier frames (32 at 1080p in float, 8 at 4K): after a pause or a jump it reads the frames it has nothing kept for together with those not checked since the last change found, oldest first, then checks the kept ones read longest ago, and draws what it kept until then; a stream goes on checking what the jump left unread. At Trail 120 and Background 64 (184 frames) a held frame is whole after 7 renders (more after an edit to some frames), a stream after a jump after 6 at 1080p in float and 27 at 4K, and play from a pause took 12 renders and 6.1 to 6.7 s at 1080p, as Resolve hands over a frame in playback as other bytes than paused and each changed frame is rebuilt. Resolve playback that skips frames doesn't read them | Resolve export of frames 0 to 299 identical to main's, 300 of 300, and to stepping frame by frame, also after frames Resolve skipped while stepping (294 frames, 6 skipped); VRAM over play, stops, steps, seeks and an edit at 1080p on an RTX 4070 5.4 GB at most (5.6 GB with exports), against 10.2 GB with every frame checked | PR |
-| F5 | An export's first renders check earlier frames | an edit followed by an immediate export renders the edited frames | done, except under the Resolve fetch budget (F4), where an export that starts mid clip draws its first frames from what was kept until it has read the rest: 5 to 7 frames at 1080p in float, Trail 120 and Background 64, by the order Resolve renders the first ones in (7 when it rendered frame 606 before 600). Resolve 21 sends a one frame begin around every render, so how it starts an export does the check: a step back or a repeat isn't a stream, and the render after that checks too. On Windows (i7-12700K, H.264) and macOS (M4, H.264), one run each, an edit a few seconds before an export matched a fresh start; the replay in `ofx-tests/host.c` covers the orders seen |
+| F4 | While an editing host streams, earlier frames are taken as unchanged, and so they are after a render whose frame vouches for them ("Kept renders"): a pause, the play from it, or a step onto a frame read before. In Resolve one render fetches at most 1 GiB of earlier frames (32 at 1080p in float, 8 at 4K): it reads the frames it has nothing kept for, and after a change found, those not checked since, oldest first, then the kept ones read longest ago, and draws what it kept until then; a stream goes on checking what the jump left unread. At Trail 120 and Background 64 (184 frames) a held frame is whole after 7 renders (more after an edit to some frames) and a stream after a jump after 6 at 1080p in float and 27 at 4K. Resolve hands over a frame in playback as other bytes than paused, within the tolerance at 1080p and 4K. Resolve playback that skips frames doesn't read them | Resolve export of frames 0 to 299 identical to main's, 300 of 300, and to stepping frame by frame, also after frames Resolve skipped while stepping (294 frames, 6 skipped); VRAM over play, stops, steps, seeks and an edit at 1080p on an RTX 4070 5.4 GB at most (5.6 GB with exports), against 10.2 GB with every frame checked | PR |
+| F5 | An export's first renders check earlier frames unless the frame they render vouches for them: it was read before and is within the tolerance, or it is the frame after the last render's in that instance, which took the records as holding | an edit that reaches the playhead frame followed by an immediate export renders the edited frames | done, except under the Resolve fetch budget (F4), where an export that starts mid clip draws its first frames from what was kept until it has read the rest: 5 to 7 frames at 1080p in float, Trail 120 and Background 64, by the order Resolve renders the first ones in (7 when it rendered frame 606 before 600). Resolve 21 sends a one frame begin around every render, so how it starts an export does the check: a step back or a repeat isn't a stream, and the render after that checks too. On Windows (i7-12700K, H.264) and macOS (M4, H.264), one run each, an edit a few seconds before an export matched a fresh start; the replay in `ofx-tests/host.c` covers the orders seen |
 | F6 | A clip keeps its start: frames before the clip's first are never requested or used | Resolve render of a trimmed clip identical to the same frames rendered alone | done |
 | F7 | Faces run on every 2nd analysis, the even host frame numbers (`ctx.frame`) below 90 fps; the analysis between reuses the faces and window IDs of the one before, or runs faces if it isn't available. A live render on macOS runs faces on every analysis, and a live Swarm there still makes face windows from every second answer. A live source never waits for faces: it takes the newest faces finished so far, so they can arrive late | F3 still passes on a face fixture at 60 and 120 fps, with the analysis before missing, shuffled and backwards, for sources that aren't live; a live render returns with the models locked; face cost halved in Resolve, and in Resolume on Windows, in the benchmark | done |
 | F8 | Every output draws on the GPU, every render. A machine without a GPU draws on a software adapter | matches stored references within a bound on every supported GPU (`tests/gpu.rs`, "The bound" below) | done offline; the lossless Resolve export is to run again on the render passes |
@@ -51,16 +51,33 @@ Status: done (on `main`), PR (written, in review), todo.
 
 F3 holds a kept render in an editing host to what a fresh render gives.
 
-- A kept render equals a fresh render in any order, after earlier frames change, and with
-  frames missing.
+- A kept render equals a fresh render in any order and with frames missing.
+- A render that isn't a stream first compares the frame being rendered with what it kept of
+  that frame. It compares the analysis grid and the mean colour of 16 by 9 blocks. Within the
+  tolerance (`GRID_MEAN_TOLERANCE`, `GRID_OUTLIER_SHARE` and `COLOUR_TOLERANCE` in
+  `incremental.rs`) that frame vouches for everything kept, and nothing kept is read again to
+  check it.
+- A frame that a stream read vouches alone only for what that stream read. If the render also
+  depends on frames read before the stream began, it reads the oldest of them and compares it
+  too. When that one is unchanged, later renders don't read it again. When it has changed, the
+  render checks everything. A pause soon after a play or a seek costs this one read.
+- A render of the frame after the last render's, with no record of its own, takes the records
+  as holding when that render did. This covers the first new frame of a play from a pause. A
+  jump checks. An edit upstream that the host renders no frame for before this render is then
+  seen only once the play has gone past the render's history.
+- After an edit upstream a kept render equals a fresh render once the edit reaches a frame that
+  was read before and is rendered again. A grade of the whole clip does at once.
+- An edit of earlier frames alone, which leaves the frame being rendered within the tolerance,
+  is not seen until those frames are read again, such as after their records are dropped.
 - Where the host sets a fetch budget, as the OpenFX plugin does in Resolve, that holds for
   renders in order.
 - After a pause, a jump, an edit or a parameter change, each render reads at most the budget.
 - In the counts below, frames are the frames a render depends on, the current one included.
 - A frame held still matches a fresh render within frames / budget + 1 renders, rounded up.
-  This holds after a jump, a change to every earlier frame, or a parameter change.
+  This holds after a jump, a grade of every frame, or a parameter change.
 - A stream after a jump matches from render (frames - budget) / (budget - 1) + 1 on, rounded up.
-- After a change to some earlier frames, or frames coming back, the catch up takes longer,
+- After a change to some earlier frames and the held one, or frames coming back, the catch up
+  takes longer,
   because the checks first have to find the change. In a test with Background 16, Trail 12 and
   a budget of 2 it took 18 to 25 renders, where a jump takes 15.
 - The budget is never under 2 frames. Two frames pass 1 GiB only above 8K in float.
