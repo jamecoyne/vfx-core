@@ -263,12 +263,11 @@ pub fn open(request: &DeviceRequest) -> Result<Gpu, NoDevice> {
 
 fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
     let mut flags = wgpu::InstanceFlags::from_build_config() - wgpu::InstanceFlags::VALIDATION;
-    // Linux's Vulkan loader can crash when one thread names an object while another opens a
-    // device. `WGPU_DISCARD_HAL_LABELS=0` brings the names back for a debugger.
-    flags.set(
-        wgpu::InstanceFlags::DISCARD_HAL_LABELS,
-        cfg!(target_os = "linux"),
-    );
+    // Linux's Vulkan loader can crash when one thread names an object, which wgpu does with
+    // `DEBUG`, while another opens a device. `WGPU_DEBUG=1` brings the names back.
+    if cfg!(target_os = "linux") {
+        flags -= wgpu::InstanceFlags::DEBUG;
+    }
     wgpu::InstanceDescriptor {
         backends,
         flags: flags.with_env(),
