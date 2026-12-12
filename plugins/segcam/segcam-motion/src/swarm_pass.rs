@@ -1363,7 +1363,7 @@ impl SwarmPass {
             mask_samples: None,
             targets: None,
             instances: None,
-            readback_timeout: Duration::from_secs(1),
+            readback_timeout: Duration::from_secs(10),
             #[cfg(test)]
             time_out_next_readback: false,
             shared,
