@@ -16,7 +16,7 @@ use objc2_vision as _;
 use crate::{Image, Kind, MIN_PART, Parts, Rect, Segment};
 
 /// 1.1 gives Vision 1280x720 camera frames, so wider frames are scaled down to this.
-const MAX_WIDTH: usize = 1280;
+pub const MAX_WIDTH: usize = 1280;
 /// 1.1 pads each box by this fraction of its size on each side.
 const FACE_PADDING: f64 = 0.05;
 const EYE_PADDING: f64 = 0.4;

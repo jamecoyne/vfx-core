@@ -672,9 +672,8 @@ mod live {
                 self.asked_about = None;
                 self.next_request = Some(retry_at);
             }
-            if self.unasked(frame) && self.may_request() {
+            if self.unasked(frame) && self.may_request() && self.request(image, parts, cells) {
                 self.asked_about = Some(frame);
-                self.request(image, parts, cells);
             }
         }
 
@@ -773,17 +772,24 @@ mod live {
             }
         }
 
+        /// Sends a detection of `frame` to the worker. Returns whether the frame counts as
+        /// asked: a request went out, or no models run to answer one. It doesn't when:
+        /// - the worker thread couldn't start,
+        /// - `frame` is a copy with no readback to read it through,
+        /// - the worker's queue is gone.
         fn request<C: Channel>(
             &mut self,
             frame: AnalysedImage<'_, C>,
             parts: FaceParts,
             cells: usize,
-        ) {
+        ) -> bool {
             // Failed models find nothing, so a copy of the frame would be wasted.
             if super::runs_on().is_none() {
-                return;
+                return true;
             }
-            let Some(worker) = worker() else { return };
+            let Some(worker) = worker() else {
+                return false;
+            };
             let looked_for_bodies =
                 parts.body && self.next_bodies.is_none_or(|at| Instant::now() >= at);
             let run_parts = FaceParts {
@@ -823,7 +829,7 @@ mod live {
                     }
                     AnalysedImage::Texture {
                         face_inputs: None, ..
-                    } => return,
+                    } => return false,
                     AnalysedImage::Texture {
                         copy,
                         face_inputs: Some(inputs),
@@ -874,7 +880,9 @@ mod live {
             self.requested.store(true, Ordering::Release);
             if worker.send(Box::new(job)).is_err() {
                 self.requested.store(false, Ordering::Release);
+                return false;
             }
+            true
         }
 
         /// Drops the faces held and any answer on its way: the frames changed, a render stopped
@@ -897,6 +905,18 @@ mod live {
 
         pub fn holds_faces(&self) -> bool {
             self.held.is_some()
+        }
+
+        /// Whether the held faces wait for the next answer to make windows. On macOS the faces
+        /// of every second answer do ([`WINDOWS_FROM_EVERY_SECOND_ANSWER`]).
+        pub fn windows_wait(&self) -> bool {
+            self.held.as_ref().is_some_and(|held| held.window_waits)
+        }
+
+        /// Forgets which frame was asked about, so the next [`LiveFaces::exchange`] may ask
+        /// about it.
+        pub fn forget_asked(&mut self) {
+            self.asked_about = None;
         }
 
         #[cfg(test)]
@@ -1129,7 +1149,7 @@ const INPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// [`find_in`] in `copy`, an analysed frame's RGBA8 copy. YuNet's and PicoDet's inputs are
 /// made from it on the GPU and read back first, a face's mesh crop when the mesh asks.
 /// Returns `None` when a read failed, so the faces held stay.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
 fn find_on_gpu(
     copy: &crate::analysed_frame::FrameCopy,
     readback: &std::sync::Mutex<crate::face_inputs::FaceInputReadback>,
@@ -1170,6 +1190,25 @@ fn find_on_gpu(
     (!frame.failed_read.into_inner()).then_some(found)
 }
 
+/// [`find_in`] in `copy`, an analysed frame's RGBA8 copy, with Vision. Vision's input, the
+/// frame scaled as Vision scales it, is made from the copy on the GPU and read back.
+/// Returns `None` when the read failed, so the faces held stay.
+#[cfg(target_os = "macos")]
+fn find_on_gpu(
+    copy: &crate::analysed_frame::FrameCopy,
+    readback: &std::sync::Mutex<crate::face_inputs::FaceInputReadback>,
+    parts: FaceParts,
+    cells: usize,
+) -> Option<Found> {
+    use crate::face_inputs::{ModelInput, VisionInput};
+
+    let input = VisionInput::for_frame(copy.size());
+    let inputs = [ModelInput::Vision(input)];
+    let read = lock_readback(readback).read(&copy.view, copy.size(), &inputs, INPUT_TIMEOUT);
+    let bytes = read.ok()?;
+    Some(find_in(&input.image(&bytes), parts, cells))
+}
+
 /// Locks `readback` for one read. A read that panicked leaves at most a slot taken, which the
 /// next read frees, so a poisoned lock is still used.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1183,7 +1222,7 @@ fn lock_readback(
 
 /// The models' inputs for a frame on the GPU: the detectors' bytes read back, and the
 /// readback that makes a mesh crop's bytes from the frame's copy.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
 struct GpuModelInputs<'a> {
     size: (usize, usize),
     yunet: Option<&'a [u8]>,
@@ -1194,7 +1233,7 @@ struct GpuModelInputs<'a> {
     failed_read: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
 impl segcam_face::ModelInputs for GpuModelInputs<'_> {
     fn frame_size(&self) -> (usize, usize) {
         self.size
@@ -1339,6 +1378,12 @@ impl LiveFaces {
     pub fn holds_faces(&self) -> bool {
         false
     }
+
+    pub fn windows_wait(&self) -> bool {
+        false
+    }
+
+    pub fn forget_asked(&mut self) {}
 
     pub fn answer_waiting(&self) -> bool {
         false
@@ -2119,8 +2164,10 @@ mod tests {
         Some(reading.value)
     }
 
-    /// A panic while the readback was locked leaves later reads working.
+    /// A panic while the readback was locked leaves later reads working. Not on macOS, where
+    /// Vision doesn't make crops.
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn poisoned_readback_still_reads() {
         use crate::face_inputs::tests::{frame_copy, noise};
         use crate::face_inputs::{FaceInputPass, FaceInputReadback};
@@ -2155,8 +2202,10 @@ mod tests {
         assert!(inputs.fill_mesh(&crop, &mut input).is_some(), "no crop");
     }
 
-    /// After a mesh crop's read fails, the detection's later crops don't read.
+    /// After a mesh crop's read fails, the detection's later crops don't read. Not on macOS,
+    /// where Vision doesn't make crops.
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn failed_crop_skips_later_crops() {
         use segcam_face::ModelInputs;
 

@@ -1,7 +1,7 @@
 // Makes a face model's input bytes from an analysed frame's RGBA8 copy, which holds ARGB
-// bytes (face_inputs.rs). The target is 256 texels wide, and each texel holds the next four
-// bytes of the input in the model's own layout. A row is 1024 bytes, which the readback
-// copies without padding.
+// bytes (face_inputs.rs). A model's target is 256 texels wide, and each texel holds the next
+// four bytes of the input in the model's own layout. A row is 1024 bytes, which the readback
+// copies without padding. Vision's target holds one pixel a texel, in BGRA order.
 
 struct Params {
     frame_width: u32,
@@ -9,9 +9,10 @@ struct Params {
     // The input's side in pixels.
     side: u32,
     // 0: YuNet, BGR planes, scaled to fit from the top left. 1: PicoDet, RGB planes,
-    // stretched. 2: Face Mesh, interleaved RGB, a turned crop.
+    // stretched. 2: Face Mesh, interleaved RGB, a turned crop. 3: Vision, a BGRA pixel a
+    // texel, every `crop.x`th pixel of every `crop.x`th row.
     model: u32,
-    // Face Mesh: the crop's centre in frame pixels and its side.
+    // Face Mesh: the crop's centre in frame pixels and its side. Vision: the step.
     crop: vec4<f32>,
     // Face Mesh: the cosine and sine of the crop's angle.
     turn: vec4<f32>,
@@ -88,6 +89,12 @@ fn input_byte(index: u32) -> f32 {
 
 @fragment
 fn input(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    if params.model == 3u {
+        // Vision's pixel, as `vision.rs` scales a frame for Vision.
+        let at = vec2<u32>(u32(position.x), u32(position.y)) * u32(params.crop.x);
+        let argb = textureLoad(frame, vec2<i32>(at), 0);
+        return vec4<f32>(argb.a, argb.b, argb.g, 1.0);
+    }
     let first = (u32(position.y) * 256u + u32(position.x)) * 4u;
     return vec4<f32>(
         input_byte(first),

@@ -1,10 +1,10 @@
 //! Face model inputs made on the GPU from an analysed frame's RGBA8 copy, so a live source
 //! whose frames are textures reads back the models' small inputs and not the frame.
 //!
-//! [`FaceInputReadback::read`] draws YuNet's, PicoDet's or a Face Mesh crop's input bytes with
-//! one render pass each and waits for them through a [`ReadbackRing`]. The face worker calls
-//! it, never a render. YuNet's and PicoDet's bytes equal what their `fill_input` makes from the
-//! frame's pixels; a crop's sample points are computed in single precision.
+//! [`FaceInputReadback::read`] draws YuNet's, PicoDet's, a Face Mesh crop's or Vision's input
+//! bytes with one render pass each and waits for them through a [`ReadbackRing`]. The face
+//! worker calls it, never a render. YuNet's, PicoDet's and Vision's bytes equal what they make
+//! from the frame's pixels; a crop's sample points are computed in single precision.
 
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,21 +36,94 @@ struct Params {
 pub(crate) enum ModelInput<'a> {
     YuNet,
     PicoDet,
+    #[cfg_attr(
+        all(target_os = "macos", not(test)),
+        expect(dead_code, reason = "Vision finds eyes and mouths itself")
+    )]
     Mesh(&'a mesh::Crop),
+    #[cfg(target_os = "macos")]
+    Vision(VisionInput),
+}
+
+/// Vision's input: the frame in BGRA order, every `step`th pixel of every `step`th row, as
+/// Vision scales a frame down to [`segcam_face::vision::MAX_WIDTH`]. Its target holds one
+/// pixel a texel, and each row read back is padded to [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`].
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(crate) struct VisionInput {
+    step: u32,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl VisionInput {
+    /// The input for a frame of `frame_width` by `frame_height`.
+    pub(crate) fn for_frame((frame_width, frame_height): (u32, u32)) -> Self {
+        let max_width = segcam_face::vision::MAX_WIDTH as u32;
+        let step = frame_width.div_ceil(max_width).max(1);
+        Self {
+            step,
+            width: frame_width / step,
+            height: frame_height / step,
+        }
+    }
+
+    /// The bytes from the start of one row read back to the next.
+    fn row_bytes(&self) -> u32 {
+        (4 * self.width).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+    }
+
+    /// The input as an image over `bytes`, as [`FaceInputReadback::read`] returns them.
+    pub(crate) fn image<'a>(&self, bytes: &'a [u8]) -> segcam_face::Image<'a> {
+        segcam_face::Image {
+            pixels: segcam_face::Pixels::Bgra8(bytes),
+            width: self.width as usize,
+            height: self.height as usize,
+            stride: self.row_bytes() as usize / 4,
+        }
+    }
 }
 
 impl ModelInput<'_> {
+    /// The side of a square input, or a Vision input's width.
     fn side(&self) -> u32 {
         match self {
             Self::YuNet => yunet::INPUT as u32,
             Self::PicoDet => picodet::INPUT as u32,
             Self::Mesh(_) => mesh::INPUT as u32,
+            #[cfg(target_os = "macos")]
+            Self::Vision(vision) => vision.width,
         }
     }
 
-    /// The input's size in bytes: three channels of `side` squared.
+    /// The input's size in bytes: three channels of `side` squared, or a Vision input's
+    /// padded rows.
     fn bytes(&self) -> u32 {
-        3 * self.side() * self.side()
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Vision(vision) => vision.row_bytes() * vision.height,
+            _ => 3 * self.side() * self.side(),
+        }
+    }
+
+    /// The width and height of the input's target: rows of [`ROW_BYTES`] for the models,
+    /// a texel a pixel for Vision.
+    fn target_size(&self) -> (u32, u32) {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Vision(vision) => (vision.width, vision.height),
+            _ => (ROW_BYTES / 4, self.bytes() / ROW_BYTES),
+        }
+    }
+
+    /// The bytes a target row is read back into.
+    fn row_bytes(&self) -> u32 {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Vision(vision) => vision.row_bytes(),
+            _ => ROW_BYTES,
+        }
     }
 
     fn params(&self, (frame_width, frame_height): (u32, u32)) -> Params {
@@ -63,6 +136,8 @@ impl ModelInput<'_> {
                 let at = [x as f32, y as f32, crop.size as f32, 0.0];
                 (2, at, [cos as f32, sin as f32, 0.0, 0.0])
             }
+            #[cfg(target_os = "macos")]
+            Self::Vision(vision) => (3, [vision.step as f32, 0.0, 0.0, 0.0], [0.0; 4]),
         };
         Params {
             frame_width,
@@ -200,7 +275,7 @@ impl FaceInputPass {
                 buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset,
-                    bytes_per_row: Some(ROW_BYTES),
+                    bytes_per_row: Some(input.row_bytes()),
                     rows_per_image: None,
                 },
             },
@@ -209,7 +284,7 @@ impl FaceInputPass {
     }
 }
 
-/// One model's input texture, rows of [`ROW_BYTES`], and its parameters.
+/// One model's input texture and its parameters.
 struct InputTarget {
     texture: wgpu::Texture,
     params: wgpu::Buffer,
@@ -220,8 +295,8 @@ impl InputTarget {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("segcam face input"),
             size: wgpu::Extent3d {
-                width: ROW_BYTES / 4,
-                height: input.bytes() / ROW_BYTES,
+                width: input.target_size().0,
+                height: input.target_size().1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -241,12 +316,14 @@ impl InputTarget {
     }
 }
 
-/// The targets a detection's readback keeps: the detectors' inputs, or one crop's.
+/// The targets a detection's readback keeps: the detectors' inputs, one crop's, or Vision's.
 #[derive(Default)]
 struct InputTargets {
     yunet: Option<InputTarget>,
     picodet: Option<InputTarget>,
     mesh: Option<InputTarget>,
+    #[cfg(target_os = "macos")]
+    vision: Option<InputTarget>,
 }
 
 impl InputTargets {
@@ -255,17 +332,29 @@ impl InputTargets {
             ModelInput::YuNet => &mut self.yunet,
             ModelInput::PicoDet => &mut self.picodet,
             ModelInput::Mesh(_) => &mut self.mesh,
+            #[cfg(target_os = "macos")]
+            ModelInput::Vision(_) => &mut self.vision,
         };
+        // A Vision input's size follows the frame's.
+        let (width, height) = input.target_size();
+        if slot
+            .as_ref()
+            .is_some_and(|kept| (kept.texture.width(), kept.texture.height()) != (width, height))
+        {
+            *slot = None;
+        }
         slot.get_or_insert_with(|| InputTarget::new(device, input))
     }
 }
 
-/// Makes one instance's model inputs on one device. The detectors' inputs and the crops each
-/// have a ring, so each ring's buffers keep one size.
+/// Makes one instance's model inputs on one device. The detectors' inputs, the crops and
+/// Vision's inputs each have a ring, so each ring's buffers keep one size.
 pub(crate) struct FaceInputReadback {
     pass: Arc<FaceInputPass>,
     detectors: ReadbackRing<InputTargets>,
     crops: ReadbackRing<InputTargets>,
+    #[cfg(target_os = "macos")]
+    vision: ReadbackRing<InputTargets>,
     /// Makes every read time out, as a stalled GPU does.
     #[cfg(test)]
     pub(crate) times_out: bool,
@@ -280,6 +369,8 @@ impl FaceInputReadback {
         Self {
             pass,
             detectors: ReadbackRing::new(device.clone()),
+            #[cfg(target_os = "macos")]
+            vision: ReadbackRing::new(device.clone()),
             crops: ReadbackRing::new(device),
             #[cfg(test)]
             times_out: false,
@@ -290,7 +381,8 @@ impl FaceInputReadback {
 
     /// Draws `inputs` from `copy`, an analysed frame's RGBA8 copy of `frame_size`, and waits
     /// up to `timeout` for their bytes, one input after the other. YuNet and PicoDet go
-    /// through one ring, a crop through the other; `inputs` must not mix the two.
+    /// through one ring, a crop through another and Vision's input through a third; `inputs`
+    /// must not mix them.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read(
         &mut self,
@@ -309,16 +401,24 @@ impl FaceInputReadback {
         let crops = inputs
             .iter()
             .any(|input| matches!(input, ModelInput::Mesh(_)));
+        #[cfg(target_os = "macos")]
+        let vision = inputs
+            .iter()
+            .any(|input| matches!(input, ModelInput::Vision(_)));
+        #[cfg(not(target_os = "macos"))]
+        let vision = false;
         // A ring keeps a buffer only for the size it was made for, so the detectors' ring
         // always asks for room for both detectors.
-        let size = match crops {
-            true => inputs.iter().map(ModelInput::bytes).sum(),
-            false => ModelInput::YuNet.bytes() + ModelInput::PicoDet.bytes(),
+        let size = match (crops, vision) {
+            (false, false) => ModelInput::YuNet.bytes() + ModelInput::PicoDet.bytes(),
+            _ => inputs.iter().map(ModelInput::bytes).sum(),
         };
         let pass = &self.pass;
-        let ring = match crops {
-            true => &mut self.crops,
-            false => &mut self.detectors,
+        let ring = match (crops, vision) {
+            (true, _) => &mut self.crops,
+            #[cfg(target_os = "macos")]
+            (false, true) => &mut self.vision,
+            _ => &mut self.detectors,
         };
         let record = |kept: Option<InputTargets>, buffer: &wgpu::Buffer| {
             let mut targets = kept.unwrap_or_default();
@@ -550,6 +650,72 @@ pub(crate) mod tests {
         fn portrait_equals_cpu() {
             let (argb, size) = portrait();
             assert_yunet_equal(&argb, size);
+        }
+    }
+
+    /// Vision's input against the frame scaled as `vision.rs` scales it on the CPU.
+    #[cfg(target_os = "macos")]
+    mod vision_input {
+        use super::*;
+
+        /// BGRA bytes of every `step`th pixel of every `step`th row of `argb`, rows unpadded.
+        fn scaled_bgra(argb: &[u8], (width, height): (u32, u32)) -> Vec<u8> {
+            let step = width.div_ceil(segcam_face::vision::MAX_WIDTH as u32).max(1);
+            let mut bgra = Vec::new();
+            for y in 0..height / step {
+                for x in 0..width / step {
+                    let at = (((y * step) * width + x * step) * 4) as usize;
+                    let [_, red, green, blue] =
+                        [argb[at], argb[at + 1], argb[at + 2], argb[at + 3]];
+                    bgra.extend([blue, green, red, 255]);
+                }
+            }
+            bgra
+        }
+
+        fn assert_equal(size: (u32, u32)) {
+            let argb = noise(size);
+            let input = VisionInput::for_frame(size);
+            let bytes = gpu_bytes(&argb, size, ModelInput::Vision(input));
+            let image = input.image(&bytes);
+            let segcam_face::Pixels::Bgra8(padded) = image.pixels else {
+                panic!("not BGRA");
+            };
+            let rows = padded.chunks(image.stride * 4).take(image.height);
+            let unpadded: Vec<u8> = rows
+                .flat_map(|row| &row[..image.width * 4])
+                .copied()
+                .collect();
+            let cpu = scaled_bgra(&argb, size);
+            assert_eq!(unpadded.len(), cpu.len(), "{size:?}: input size");
+            let first = cpu.iter().zip(&unpadded).position(|(a, b)| a != b);
+            assert!(first.is_none(), "{size:?}: first differs at {first:?}");
+        }
+
+        #[test]
+        fn hd_equals_cpu() {
+            assert_equal((1920, 1080));
+        }
+
+        #[test]
+        fn uneven_size_equals_cpu() {
+            assert_equal((1283, 721));
+        }
+
+        #[test]
+        fn narrow_frame_equals_cpu() {
+            assert_equal((640, 360));
+        }
+
+        /// Taller than 8192 rows of 256 texels: a portrait composition.
+        #[test]
+        fn portrait_equals_cpu() {
+            assert_equal((1200, 1920));
+        }
+
+        #[test]
+        fn tall_portrait_equals_cpu() {
+            assert_equal((1080, 2400));
         }
     }
 
