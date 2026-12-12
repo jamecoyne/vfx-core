@@ -13,6 +13,7 @@ use web_time::Instant;
 
 use crate::effects::{FullscreenPass, RenderOutcome};
 use vfx_core::cpu::{Argb, FrameSource, Image, View};
+use vfx_core::hold::{Call, MAX_INCOMPLETE_TIME, RepeatRule};
 use vfx_core::{Context, Frame, FrameIn, FrameOut, Gpu, GpuFrame, ParamValues};
 use vfx_host::{CpuInstance, by_rows};
 
@@ -28,20 +29,6 @@ pub enum Input<'a> {
     Ram(&'a [Argb<u8>]),
 }
 
-/// How long after its first incomplete render a held picture keeps rendering again, since
-/// the work an effect waits for may never come back. It covers the slowest work that ends, a
-/// face model load on an integrated GPU, with room to spare; grids and face detections end
-/// far sooner.
-const MAX_INCOMPLETE_TIME: Duration = Duration::from_secs(40);
-
-/// How many frame intervals a gap between two frames lasts before it counts as a pause, which
-/// leaves the source's frame interval as it was.
-const PAUSE_INTERVALS: u32 = 4;
-
-/// The longest first gap of a source with no stated rate that counts as its frame interval.
-/// A longer one, as between two dropped stills, is a pause.
-const MAX_FRAME_INTERVAL: Duration = Duration::from_secs(1);
-
 pub struct CpuStage {
     effect: CpuInstance,
     size: (u32, u32),
@@ -50,14 +37,8 @@ pub struct CpuStage {
     number: i64,
     /// What the last render was rendered with.
     rendered_with: Option<ParamValues>,
-    /// When the effect first reported the picture of the time and values last rendered
-    /// incomplete, `None` once a render of them reported it complete. Until
-    /// [`MAX_INCOMPLETE_TIME`] after it, a held picture renders again.
-    incomplete_since: Option<Instant>,
-    /// When the source's newest frame, the time last rendered, first came.
-    frame_arrived: Option<Instant>,
-    /// The time between the source's last two frames.
-    frame_interval: Option<Duration>,
+    /// The source's pace and the last report, for [`RepeatRule::call`].
+    repeats: RepeatRule,
     /// The time the stage goes by in place of the system's.
     #[cfg(test)]
     clock: Option<Instant>,
@@ -108,9 +89,7 @@ impl CpuStage {
             last_time: None,
             number: -1,
             rendered_with: None,
-            incomplete_since: None,
-            frame_arrived: None,
-            frame_interval: None,
+            repeats: RepeatRule::default(),
             #[cfg(test)]
             clock: None,
             #[cfg(test)]
@@ -171,9 +150,7 @@ impl CpuStage {
         self.last_time = None;
         self.number = -1;
         self.rendered_with = None;
-        self.incomplete_since = None;
-        self.frame_arrived = None;
-        self.frame_interval = None;
+        self.repeats.restart();
         self.has_picture = false;
         // A read on its way, and the last one, belong to the old source.
         self.reader = None;
@@ -239,35 +216,18 @@ impl CpuStage {
         // An incomplete picture renders again only while the source holds it: a playing
         // source brings its next frame first.
         let now = self.now();
-        let repeat = unchanged
-            && self
-                .incomplete_since
-                .is_some_and(|since| now.saturating_duration_since(since) < self.incomplete_for())
-            && self.source_holds(frame_rate);
-        if unchanged && !repeat {
+        let holds = self.source_holds(frame_rate);
+        let call = (self.repeats).call(now, unchanged, holds, self.incomplete_for());
+        if call == Call::ShowKept {
             return RenderOutcome::default();
         }
-        if !repeat {
-            self.incomplete_since = None;
-        }
+        let repeat = call == Call::RenderAgain;
         // A loop or a backward seek starts over first, so the new first frame keeps its arrival.
         if self.last_time.is_some_and(|last| time < last) {
             self.restart();
         }
         if new_frame {
-            let pace = self.frame_interval.or(stated_interval(frame_rate));
-            let gap = self
-                .frame_arrived
-                .map(|at| now.saturating_duration_since(at));
-            self.frame_interval = match (gap, pace) {
-                // A pause or a seek, not the source's pace.
-                (Some(gap), Some(pace)) if gap > pace.saturating_mul(PAUSE_INTERVALS) => {
-                    self.frame_interval
-                }
-                (Some(gap), None) if gap > MAX_FRAME_INTERVAL => None,
-                _ => gap,
-            };
-            self.frame_arrived = Some(now);
+            self.repeats.frame_came(now, frame_rate);
         }
         if self.last_time != Some(time) {
             self.number += 1;
@@ -343,11 +303,8 @@ impl CpuStage {
             };
         }
         self.rendered_with = Some(values.clone());
-        if !self.effect.report().incomplete {
-            self.incomplete_since = None;
-        } else if !repeat {
-            self.incomplete_since = Some(self.now());
-        }
+        let now = self.now();
+        (self.repeats).rendered(now, self.effect.report().incomplete, call);
         RenderOutcome {
             finished: true,
             new_picture: true,
@@ -365,24 +322,13 @@ impl CpuStage {
         MAX_INCOMPLETE_TIME
     }
 
-    /// Whether the source has brought no new frame for twice its frame interval, so a render
-    /// of the same time is of a picture that holds. The interval is the one measured between
-    /// its last two frames, which also covers a source slower than its stated rate, else the
-    /// stated rate's. Twice, so a frame that comes a little late isn't taken for a pause. With
-    /// neither, as for a still image or a stream's first frame, the picture counts as held.
+    /// Whether a render of the same time is of a picture that holds ([`RepeatRule::source_holds`]).
     fn source_holds(&self, frame_rate: Option<f64>) -> bool {
-        let Some(arrived) = self.frame_arrived else {
-            return true;
-        };
-        let since = self.now().saturating_duration_since(arrived);
         #[cfg(test)]
-        if let Some(after) = self.holds_after {
-            return since >= after;
+        if let (Some(after), Some(age)) = (self.holds_after, self.repeats.frame_age(self.now())) {
+            return age >= after;
         }
-        match self.frame_interval.or(stated_interval(frame_rate)) {
-            Some(interval) => since > interval.saturating_mul(2),
-            None => true,
-        }
+        self.repeats.source_holds(self.now(), frame_rate)
     }
 
     /// The time the stage goes by: a clock the test sets, or the system's.
@@ -396,13 +342,6 @@ impl CpuStage {
 }
 
 /// Draws `input` into `output` with `pass`.
-/// The frame interval of `frame_rate`, or `None` for a rate with no interval a `Duration`
-/// holds.
-fn stated_interval(frame_rate: Option<f64>) -> Option<Duration> {
-    let rate = frame_rate.filter(|rate| *rate > 0.0)?;
-    Duration::try_from_secs_f64(rate.recip()).ok()
-}
-
 fn draw_input(gpu: &Gpu, pass: &FullscreenPass, input: &Frame, output: &Frame) {
     let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("CPU effect input"),

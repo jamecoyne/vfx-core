@@ -374,7 +374,9 @@ pub trait FrameSource {
     /// unless the source sets a [fetch budget](Self::fetch_budget).
     ///
     /// A live source that is also [fixed](Self::fixed) numbers each frame once, and starts
-    /// over only from a lower number.
+    /// over only from a lower number. It repeats a frame number only while its picture stands
+    /// still or its values changed; a host keeps that with
+    /// [`RepeatRule`](crate::hold::RepeatRule).
     fn live(&self) -> bool {
         false
     }

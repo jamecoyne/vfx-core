@@ -6,9 +6,13 @@ use crate::{Frame, FrameIn, FrameOut, Gpu, ParamSpec, ParamValues, RenderError};
 /// What a render knows besides its pixels and parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Context {
-    /// Seconds into the clip.
+    /// Seconds into the clip. A live host may show a CPU effect's last output again for a
+    /// repeat of its frame and values, whatever the time. An effect whose picture changes
+    /// with time alone says so through [`Report::incomplete`].
     pub time: f64,
-    /// The frame's number in the clip, for effects that name frames (0 at its start).
+    /// The frame's number in the clip, for effects that name frames (0 at its start). A live
+    /// fixed source repeats a number only while its picture stands still or its values changed
+    /// ([`FrameSource::live`]).
     pub frame: i64,
     /// Buffer pixels per full-resolution pixel, horizontally and vertically: below 1 when a
     /// host renders a preview at reduced resolution. Effects scale pixel distances by it.

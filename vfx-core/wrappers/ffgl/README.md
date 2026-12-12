@@ -44,9 +44,8 @@ wgpu also finish their work before the other API starts. No pixels pass through 
 CPU effects read the frame back through RAM for their work on the CPU. On macOS an effect
 whose `CpuEffect::frames_held` is 0 gets the frame as a texture on the input IOSurface
 instead (`FrameIn::Texture`), once the IOSurface frames are ready. Until then it reads the
-frame back like any other. For a texture frame the plugin reads a sample of rows (32 at 1080p)
-on every frame to detect a repeated frame. A change that touches none of those rows counts
-as a repeat. The whole frame is read only when the effect asks for its pixels. On Windows the
+frame back like any other. For a texture frame the plugin reads the input surface on every
+frame and compares it with the last, to detect a repeated frame exactly. On Windows the
 plugin shares that same Vulkan device with them when the instance is made, so one that
 draws on the GPU (segcam's swarm) draws its output into a texture there
 (`FrameOut::Texture`). That texture is copied into the output image and drawn into the

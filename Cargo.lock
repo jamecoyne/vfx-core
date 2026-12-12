@@ -3557,6 +3557,7 @@ dependencies = [
  "pollster",
  "tempfile",
  "thiserror 2.0.21",
+ "web-time",
  "wgpu",
  "windows",
  "windows-sys 0.61.2",

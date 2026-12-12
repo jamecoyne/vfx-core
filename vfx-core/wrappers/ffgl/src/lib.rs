@@ -20,6 +20,7 @@ mod live_input;
 mod params;
 #[cfg(target_os = "windows")]
 mod shared;
+mod shown;
 #[cfg(target_os = "macos")]
 mod surface;
 mod timing;
@@ -29,6 +30,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use vfx_core::cpu::{Argb, History, ImageMut, ViewMut};
+use vfx_core::hold::{Call, MAX_INCOMPLETE_TIME, RepeatRule};
 use vfx_core::{Context, FrameOut, ParamValues};
 use vfx_host::{Kind, diag, pipeline};
 
@@ -39,6 +41,7 @@ use vfx_ffgl_common::frame;
 use vfx_ffgl_common::{gl, sys};
 
 use params::Param;
+use shown::Shown;
 use sys::*;
 
 /// For the export macro.
@@ -150,9 +153,23 @@ struct CpuEffectState {
     /// Whether the effect was told the shared device was lost, so it hears once per
     /// loss.
     told_device_lost: bool,
-    /// The last texture input's sampled rows, for detecting a repeat without reading it.
+    /// The source's pace and the last report, for [`RepeatRule::call`].
+    repeats: RepeatRule,
+    /// The newest frame number the source brought, for its pace.
+    newest_frame: Option<i64>,
+    /// What the host's output last showed from a render that worked, `None` after a failure.
+    shown: Option<Shown>,
+    /// How many calls showed the kept output, logged when the instance is deleted.
+    kept_repeats: u64,
+    /// How many calls rendered their frame again, logged when the instance is deleted.
+    repeats_rendered_again: u64,
+    /// Whether the last frame went in as a texture, so the next texture input can be compared
+    /// with it. Frames through RAM, a new size and a restart clear it.
     #[cfg(target_os = "macos")]
-    last_rows: live_input::RowSample,
+    last_was_texture: bool,
+    /// The last texture input's pixels, which the next one is compared with.
+    #[cfg(target_os = "macos")]
+    last_input: Vec<Argb<u8>>,
     /// The current frame's pixels, when read on request.
     #[cfg(target_os = "macos")]
     input_pixels: Vec<Argb<u8>>,
@@ -160,6 +177,20 @@ struct CpuEffectState {
 
 /// Frames between logging an effect's report while its draw path holds.
 const FRAMES_PER_REPORT: u32 = 300;
+
+impl CpuEffectState {
+    /// Forgets the source's pace, its newest frame number and what the output shows, and on
+    /// macOS that the last frame went in as a texture. For a new source or size.
+    fn restart_repeats(&mut self) {
+        self.repeats.restart();
+        self.newest_frame = None;
+        self.shown = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.last_was_texture = false;
+        }
+    }
+}
 
 struct Instance {
     values: Vec<f32>,
@@ -184,6 +215,9 @@ struct Instance {
     gpu_output_frame: Option<shared::OutputFrame>,
     /// RAM path renders until the plugin's own device is destroyed, for tests.
     renders_until_own_device_loss: Option<u32>,
+    /// Texture input reads until one fails, for tests.
+    #[cfg(target_os = "macos")]
+    reads_until_input_failure: Option<u32>,
 }
 
 /// How long FF_DEINITIALISE waits for the thread [`prepare_cpu_effect`] started. Its device
@@ -191,6 +225,10 @@ struct Instance {
 /// on its own.
 #[cfg(target_os = "macos")]
 const PREPARE_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Mach's generic failure code, which `IOSurfaceLock` returns.
+#[cfg(target_os = "macos")]
+const KERN_FAILURE: i32 = 5;
 
 /// The thread [`prepare_cpu_effect`] starts, with the channel it closes when it's done.
 #[cfg(target_os = "macos")]
@@ -275,8 +313,15 @@ impl Instance {
                 last_on_gpu: None,
                 frames_since_report: 0,
                 told_device_lost: false,
+                repeats: RepeatRule::default(),
+                newest_frame: None,
+                shown: None,
+                kept_repeats: 0,
+                repeats_rendered_again: 0,
                 #[cfg(target_os = "macos")]
-                last_rows: live_input::RowSample::default(),
+                last_was_texture: false,
+                #[cfg(target_os = "macos")]
+                last_input: Vec::new(),
                 #[cfg(target_os = "macos")]
                 input_pixels: Vec::new(),
             }
@@ -301,7 +346,26 @@ impl Instance {
             renders_until_own_device_loss: std::env::var("VFX_FFGL_LOSE_OWN_DEVICE_AFTER")
                 .ok()
                 .and_then(|count| count.parse().ok()),
+            #[cfg(target_os = "macos")]
+            reads_until_input_failure: std::env::var("VFX_FFGL_FAIL_INPUT_READ_AFTER")
+                .ok()
+                .and_then(|count| count.parse().ok()),
         }
+    }
+
+    /// Counts down one texture input read and says whether it is the one that fails. The count
+    /// is `VFX_FFGL_FAIL_INPUT_READ_AFTER`, read when the instance is made. For tests.
+    #[cfg(target_os = "macos")]
+    fn input_read_fails(reads_until_input_failure: &mut Option<u32>) -> bool {
+        let Some(reads) = reads_until_input_failure else {
+            return false;
+        };
+        *reads = reads.saturating_sub(1);
+        let fails = *reads == 0;
+        if fails {
+            *reads_until_input_failure = None;
+        }
+        fails
     }
 
     /// Destroys the plugin's own device once `VFX_FFGL_LOSE_OWN_DEVICE_AFTER`, read when the
@@ -497,6 +561,13 @@ unsafe fn dispatch(code: u32, input: FFMixed, instance_ptr: *mut Instance) -> FF
             Some(_) => {
                 // SAFETY: the pointer came from Box::into_raw and is released once.
                 let mut instance = unsafe { Box::from_raw(instance_ptr) };
+                if let Some(cpu) = &instance.cpu_effect {
+                    let kept = cpu.kept_repeats;
+                    let again = cpu.repeats_rendered_again;
+                    LOG.note(&format!(
+                        "repeats shown from the kept output: {kept}, rendered again: {again}"
+                    ));
+                }
                 unsafe {
                     instance.output_texture.delete();
                     if let Some(canvas) = instance
@@ -542,8 +613,7 @@ unsafe fn dispatch(code: u32, input: FFMixed, instance_ptr: *mut Instance) -> FF
                     {
                         cpu.history.clear();
                         cpu.effect.clear_history();
-                        #[cfg(target_os = "macos")]
-                        cpu.last_rows.clear();
+                        cpu.restart_repeats();
                     }
                     instance.time = Some(time);
                 }
@@ -670,8 +740,7 @@ unsafe fn process_cpu(
         }
         cpu.history.resize(w as i32, h as i32);
         cpu.effect.clear_history();
-        #[cfg(target_os = "macos")]
-        cpu.last_rows.clear();
+        cpu.restart_repeats();
         cpu.output_pixels
             .resize(w as usize * h as usize, Argb::default());
     }
@@ -702,15 +771,27 @@ unsafe fn process_cpu(
                 args.HostFBO,
             )
         };
-        let mut sample = Vec::new();
-        if let Err(e) = interop.sample_input(live_input::sampled_rows(h), &mut sample) {
+        // The input is compared whole with the last one, so a repeat is known exactly.
+        let mut pixels = std::mem::take(&mut cpu.input_pixels);
+        pixels.resize(w as usize * h as usize, Argb::default());
+        let read = if Instance::input_read_fails(&mut instance.reads_until_input_failure) {
+            Err(surface::InteropError::Lock(KERN_FAILURE))
+        } else {
+            interop.read_input(&mut pixels)
+        };
+        if let Err(e) = read {
             LOG.note(&format!("warning: passing the frame through: {e}"));
+            cpu.shown = None;
+            cpu.last_was_texture = false;
             // SAFETY: the context is current with the host's framebuffer bound.
             unsafe { draw_input(instance, input_texture) };
             return true;
         }
+        let changed = !cpu.last_was_texture || pixels != cpu.last_input;
+        cpu.input_pixels = std::mem::replace(&mut cpu.last_input, pixels);
+        cpu.last_was_texture = true;
         // An empty history needs the frame, repeat or not.
-        if !cpu.last_rows.repeats(&mut sample) || cpu.history.is_empty() {
+        if changed || cpu.history.is_empty() {
             cpu.history.push_slot(frames_before, frames_held);
         }
     }
@@ -725,6 +806,11 @@ unsafe fn process_cpu(
             )
         };
         cpu.history.drop_repeat();
+        // The next texture input is new, whatever it holds.
+        #[cfg(target_os = "macos")]
+        {
+            cpu.last_was_texture = false;
+        }
     }
     let read_time = started.elapsed();
     let ctx = Context {
@@ -753,12 +839,39 @@ unsafe fn process_cpu(
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let texture: Option<vfx_core::GpuFrame<'_>> = None;
     let on_gpu = texture.is_some();
+    // A repeat of the frame and values last shown renders again only while the picture holds
+    // and the last report was incomplete. Otherwise the output from then is shown again.
+    let this_call = Shown {
+        frame: ctx.frame,
+        values: values.clone(),
+        size: (w, h),
+        output: (texture.as_ref())
+            .map(|texture| (texture.frame.texture.clone(), texture.gpu.faults())),
+    };
+    let now = std::time::Instant::now();
+    if cpu.newest_frame != Some(ctx.frame) {
+        cpu.newest_frame = Some(ctx.frame);
+        cpu.repeats.frame_came(now, None);
+    }
+    let unchanged = (cpu.shown.as_ref()).is_some_and(|shown| shown.matches(&this_call));
+    let holds = cpu.repeats.source_holds(now, None);
+    let call = cpu.repeats.call(now, unchanged, holds, MAX_INCOMPLETE_TIME);
+    let show_kept = call == Call::ShowKept;
+    match call {
+        Call::ShowKept => {
+            LOG.note("repeat: the last render's output shown again");
+            cpu.kept_repeats += 1;
+        }
+        Call::RenderAgain => cpu.repeats_rendered_again += 1,
+        Call::Render => {}
+    }
     let out = match texture {
         Some(texture) => FrameOut::Texture(texture),
         None => FrameOut::Pixels(out),
     };
     #[cfg(target_os = "macos")]
     let rendered = match texture_input {
+        _ if show_kept => Ok(()),
         Some(interop) => {
             let input = vfx_core::FrameIn::Texture(vfx_core::GpuFrame {
                 gpu: interop.gpu(),
@@ -770,6 +883,7 @@ unsafe fn process_cpu(
             let rendered = (cpu.effect).render(&mut frames, frame_count, input, out, &values, &ctx);
             if let Some(e) = frames.failed {
                 LOG.note(&format!("warning: passing the frame through: {e}"));
+                cpu.shown = None;
                 // SAFETY: the context is current with the host's framebuffer bound.
                 unsafe { draw_input(instance, input_texture) };
                 return true;
@@ -782,11 +896,15 @@ unsafe fn process_cpu(
         }
     };
     #[cfg(not(target_os = "macos"))]
-    let rendered = {
-        let input = vfx_core::FrameIn::Pixels;
-        (cpu.effect).render(&mut cpu.history, frame_count, input, out, &values, &ctx)
+    let rendered = match show_kept {
+        true => Ok(()),
+        false => {
+            let input = vfx_core::FrameIn::Pixels;
+            (cpu.effect).render(&mut cpu.history, frame_count, input, out, &values, &ctx)
+        }
     };
     if let Err(e) = rendered {
+        cpu.shown = None;
         // The host's input is shown in place of the frame the effect couldn't draw, so a live
         // show never waits on the GPU. A failure inside the effect leaves the texture path in
         // use. A lost device or a panic ends the texture path, and the next frames go through
@@ -828,6 +946,7 @@ unsafe fn process_cpu(
         // drew into the output surface.
         if let Err(e) = unsafe { interop.present() } {
             LOG.note(&format!("warning: passing the frame through: {e}"));
+            cpu.shown = None;
             // SAFETY: as above.
             unsafe {
                 if vfx_core::Gpu::shared_faults().lost().is_some() {
@@ -854,6 +973,7 @@ unsafe fn process_cpu(
         if let Some(Err(e)) = presented {
             // This frame exists only in the texture, so the input is shown instead. The next
             // frames go through RAM.
+            cpu.shown = None;
             instance.interop.record_render_error(e);
             // SAFETY: the context is current with the host's framebuffer bound.
             unsafe { draw_input(instance, input_texture) };
@@ -861,13 +981,21 @@ unsafe fn process_cpu(
         }
     }
     if !on_gpu {
-        // SAFETY: the output storage holds the full straight, top-down image.
+        // SAFETY: the output storage holds the full straight, top-down image, uploaded now or
+        // by the render shown again.
         unsafe {
-            instance
-                .output_texture
-                .upload_bytes((w, h), argb_transfer::pixel_bytes(&cpu.output_pixels));
+            if !show_kept {
+                instance
+                    .output_texture
+                    .upload_bytes((w, h), argb_transfer::pixel_bytes(&cpu.output_pixels));
+            }
             canvas.draw(instance.output_texture.handle);
         }
+    }
+    if !show_kept {
+        let incomplete = cpu.effect.report().incomplete;
+        cpu.repeats.rendered(now, incomplete, call);
+        cpu.shown = Some(this_call);
     }
     if let Some(stage_times) = cpu.stage_times.as_mut() {
         // SAFETY: the host's context is current.
