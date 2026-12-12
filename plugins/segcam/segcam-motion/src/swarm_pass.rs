@@ -249,6 +249,21 @@ impl AtlasBudget {
     }
 }
 
+/// The bytes a growing atlas took from its budget. Dropping it gives them back, so a growth
+/// that panics doesn't keep them.
+struct Reservation {
+    budget: Option<Arc<AtlasBudget>>,
+    bytes: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.give_back(self.bytes);
+        }
+    }
+}
+
 /// A texture array filled in shelves: rows of one height that rects of that
 /// height share. It grows wider layers or more of them as rects need.
 struct Atlas {
@@ -275,11 +290,7 @@ struct Atlas {
 impl Drop for Atlas {
     fn drop(&mut self) {
         if let Some(budget) = &self.budget {
-            let pending = self
-                .pending_growth
-                .as_ref()
-                .map_or(0, |grown| grown.reserved);
-            budget.give_back(self.bytes(self.size, self.layers) + pending);
+            budget.give_back(self.bytes(self.size, self.layers));
         }
     }
 }
@@ -297,8 +308,8 @@ struct PendingGrowth {
     texture: wgpu::Texture,
     size: (u32, u32),
     layers: u32,
-    /// The bytes it took from the budget over what the atlas held when it was asked.
-    reserved: u64,
+    /// What it needs over what the atlas held when it was asked.
+    reserved: Reservation,
     refusal: Pin<Box<dyn Future<Output = Option<wgpu::Error>> + Send>>,
 }
 
@@ -522,6 +533,10 @@ impl Atlas {
                 {
                     return false;
                 }
+                let reserved = Reservation {
+                    budget: self.budget.clone(),
+                    bytes: reserved,
+                };
                 let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
                 let texture = atlas_texture(device, self.label, self.format, size, layers);
@@ -543,19 +558,11 @@ impl Atlas {
             let Poll::Ready(refusal) = answer else {
                 return false;
             };
-            let grown = self.pending_growth.take().expect("set above");
+            let mut grown = self.pending_growth.take().expect("set above");
             let (held, asked) = (
                 self.bytes(self.size, self.layers),
                 self.bytes(grown.size, grown.layers),
             );
-            if let Some(budget) = &self.budget {
-                // A refused growth holds nothing; a smaller one gives back what it dropped.
-                let returned = match refusal {
-                    Some(_) => grown.reserved,
-                    None => held.saturating_sub(asked),
-                };
-                budget.give_back(returned);
-            }
             if let Some(e) = refusal {
                 grown.texture.destroy();
                 // Half the step next. Under an eighth of the atlas it isn't
@@ -607,6 +614,8 @@ impl Atlas {
             // collector runs.
             std::mem::replace(&mut self.texture, grown.texture).destroy();
             (self.size, self.layers) = (grown.size, grown.layers);
+            // The reserved bytes are the atlas's now. A smaller atlas gives back the rest.
+            grown.reserved.bytes = held.saturating_sub(asked);
             return true;
         }
     }
@@ -1399,8 +1408,11 @@ impl SwarmPass {
         let mut atlases = lock(&self.atlases);
         let tiles = &mut atlases.tiles;
         let (size, layers) = (tiles.size, tiles.layers * 2);
-        let reserved = tiles.bytes(size, layers) - tiles.bytes(size, tiles.layers);
-        self.shared.tile_budget.take_unchecked(reserved);
+        let reserved = Reservation {
+            budget: tiles.budget.clone(),
+            bytes: tiles.bytes(size, layers) - tiles.bytes(size, tiles.layers),
+        };
+        self.shared.tile_budget.take_unchecked(reserved.bytes);
         tiles.rows.fill_with(|| FreeRuns(Vec::new()));
         let device = &self.shared.device;
         tiles.pending_growth = Some(PendingGrowth {
@@ -3685,7 +3697,10 @@ mod tests {
             texture: atlas_texture(&device, "test", atlas.format, size, layers),
             size,
             layers,
-            reserved: 0,
+            reserved: Reservation {
+                budget: None,
+                bytes: 0,
+            },
             refusal: Box::pin(std::future::pending()),
         });
         let placed: Vec<_> = (0..15)
@@ -3780,6 +3795,34 @@ mod tests {
             assert_eq!(budget.held(), 0);
             let mut second = budgeted_atlas(&device, &budget);
             assert!(fill(&device, &queue, &mut second).len() > 6);
+        }
+
+        /// The copy into a texture of another format is a validation error, which panics on a
+        /// device without an error handler.
+        #[test]
+        fn panicked_growth_returns_room() {
+            let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+            let budget = Arc::new(AtlasBudget::new(10 * LAYER));
+            let mut atlas = budgeted_atlas(&device, &budget);
+            let (size, layers) = (atlas.size, 4);
+            let format = wgpu::TextureFormat::R8Unorm;
+            budget.take_unchecked(2 * LAYER);
+            atlas.pending_growth = Some(PendingGrowth {
+                texture: atlas_texture(&device, "test", format, size, layers),
+                size,
+                layers,
+                reserved: Reservation {
+                    budget: Some(budget.clone()),
+                    bytes: 2 * LAYER,
+                },
+                refusal: Box::pin(std::future::ready(None)),
+            });
+            let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fill(&device, &queue, &mut atlas)
+            }));
+            assert!(filled.is_err(), "the copy succeeded");
+            drop(atlas);
+            assert_eq!(budget.held(), 0);
         }
     }
 
