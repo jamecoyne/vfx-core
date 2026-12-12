@@ -140,6 +140,16 @@ static int segcam_stream(int argc, char **argv) {
     CHECK(call(DEINSTANTIATE_GL, u(0), ready).u == 0, "delete warm up instance");
     check_context();
     CHECK(glGetError() == GL_NO_ERROR, "GL error after sequence");
+#ifdef _WIN32
+    /* Every frame this process drew went in as a texture: the log names each path once. */
+    if (getenv("FFGL_MINIHOST_REQUIRE_TEXTURE_INPUT")) {
+        CHECK(logged_entry("render path: CPU effect, frames kept on the GPU", NULL),
+              "no frame went in as a texture");
+        CHECK(!logged_entry("render path: CPU effect through RAM", NULL)
+                  && !logged_entry("render path: CPU effect, output kept on the GPU", NULL),
+              "a frame went in through RAM");
+    }
+#endif
     free_frame(&f); free(raw); free(texels);
     fclose(in);
     CHECK(fclose(out) == 0, "close output failed");

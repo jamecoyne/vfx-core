@@ -25,13 +25,20 @@ def sequence(width, height, count):
     return bytes(frames)
 
 
+#: Where the host's frame reaches segcam as a texture unless VFX_FFGL_PATH=ram is set. On Windows
+#: that needs OpenGL on an NVIDIA GPU.
+TEXTURE_INPUT = sys.platform in ("darwin", "win32")
+#: Where a render without the grid wait always shows the frame before's analysis. On Windows
+#: it shows this frame's, the frame before's or an older one, differently in every run.
+STEADY_LAG = sys.platform == "darwin"
 #: The RAM path, which takes the input's pixels.
 RAM = dict(os.environ, VFX_FFGL_PATH="ram")
 #: The texture path waiting up to a second for each frame's grid, so a slow runner still
-#: draws every frame with its own analysis.
-WAITED = dict(os.environ, SEGCAM_GRID_WAIT="1000")
+#: draws every frame with its own analysis. On Windows the mini host fails unless the
+#: plugin's log says every frame went in as a texture.
+WAITED = dict(os.environ, SEGCAM_GRID_WAIT="1000", FFGL_MINIHOST_REQUIRE_TEXTURE_INPUT="1")
 #: The texture path without the wait, drawing the newest analysis that is back.
-UNWAITED = dict(os.environ, SEGCAM_GRID_WAIT="off")
+UNWAITED = dict(os.environ, SEGCAM_GRID_WAIT="off", FFGL_MINIHOST_REQUIRE_TEXTURE_INPUT="1")
 
 
 def premultiply(argb):
@@ -104,17 +111,13 @@ def main():
                 # The RAM path takes pixels and matches the CLI frame for frame. So does
                 # the texture path while each render waits for its own frame's grid.
                 paths = [("ram", expected, RAM)]
-                if sys.platform == "darwin":
+                if TEXTURE_INPUT:
                     paths.append(("texture", expected, WAITED))
-                    # Unwaited renders are incomplete, so a repeat after a hitch renders again
-                    # with newer analysis. Ram and texture check the twice variants' repeats.
-                    if name == "swarm" and variant != "source" and not variant.startswith("twice"):
-                        lagged = premultiply(lagged_swarm(command, segments, size))
-                        paths.append(("no-wait", lagged, UNWAITED))
-                # Windows' default path shares the output on Vulkan and still takes the input's
-                # pixels, so it matches the CLI too.
-                if sys.platform == "win32":
-                    paths.append(("default", expected, dict(os.environ)))
+                # Unwaited renders are incomplete, so a repeat after a hitch renders again with
+                # newer analysis. Ram and texture check the twice variants' repeats.
+                if STEADY_LAG and name == "swarm" and variant != "source" and not variant.startswith("twice"):
+                    lagged = premultiply(lagged_swarm(command, segments, size))
+                    paths.append(("no-wait", lagged, UNWAITED))
                 # Both padded and exact allocations exercise the default settings.
                 for padding in ((0, 1) if variant == "default" else (1,)):
                     for path, want, env in paths:
@@ -144,7 +147,7 @@ def unwaited_marks(args, directory, source, raw, width, height, size):
     - it differs from the RAM path's, so the texture path was taken.
 
     Returns the number of sequences checked."""
-    if sys.platform != "darwin":
+    if not STEADY_LAG:
         return 0
     checked = 0
     for mode, name in enumerate(("overlay", "matte", "boxmatte")):
@@ -183,8 +186,10 @@ def held_swarm(args, directory, raw, width, height, size):
     # Without the wait, frame 23 draws with frame 22's analysis and is incomplete. From it on, the
     # picture changes once at most, and the last frame is the waited run's still.
     paths = [("ram", RAM)]
-    if sys.platform == "darwin":
-        paths += [("texture", WAITED), ("no-wait", UNWAITED)]
+    if TEXTURE_INPUT:
+        paths.append(("texture", WAITED))
+    if STEADY_LAG:
+        paths.append(("no-wait", UNWAITED))
     stills = {}
     for path, env in paths:
         output = directory / "plugin.argb"
@@ -206,7 +211,7 @@ def held_swarm(args, directory, raw, width, height, size):
             assert frame == still, f"held/{path}: frame {n} changed while held"
         stills[path] = still
         print(f"IDENTICAL swarm    held    padded=1 {path:7}: frames 23 to 47 stay", flush=True)
-    if sys.platform != "darwin":
+    if not TEXTURE_INPUT:
         return len(paths)
     # Time runs back at frame 24 onto the held picture: the history starts over with it, so the
     # texture path draws what the RAM path draws. Overlay shows the frame itself, which a

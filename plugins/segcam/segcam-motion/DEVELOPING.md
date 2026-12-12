@@ -118,17 +118,26 @@ Faces still need the pixels on macOS, in the web build and on a software adapter
 once the face models are loaded, segcam reads the frame's pixels from the texture and analyses
 them as pixel input. Until then a live render draws without faces, on the texture input above.
 
-Resolume on macOS hands the frame over as a texture so that a live show doesn't copy every frame
-through the CPU. It does so whenever segcam asks the host to hold none of the earlier frames, with
-faces on or off. The frame comes in through an IOSurface, and its pixels are read only when segcam
-asks for them. Each frame is compared whole with the one before, so a repeat is known exactly.
-A repeat with unchanged values isn't rendered again: the plugin shows the output it kept. It
-renders again only while segcam reports the picture incomplete and the host has stopped
-bringing new frames. The swarm draws frame n with the
-windows of its own analysis when the wait is met. When the wait runs out, it draws them from frame
-n - 1's analysis, and the trail (the windows of the last **Trail frames** analyses) then holds one
-analysed frame fewer. A source backdrop shows frame n. So do live windows (the **Live windows**
-option, windows showing the current frame).
+Resolume on macOS and Windows hands the frame over as a texture so that a live show doesn't copy
+every frame through the CPU. It does so whenever segcam asks the host to hold none of the earlier
+frames, with faces on or off. The frame's pixels are read only when segcam asks for them. Each
+frame is compared whole with the one before, so a repeat is known exactly. A repeat with unchanged
+values isn't rendered again: the plugin shows the output it kept. It renders again only while
+segcam reports the picture incomplete and the host has stopped bringing new frames.
+
+The swarm draws frame n with the windows of its own analysis when the wait is met. When the wait
+runs out, it draws them from an earlier analysis, and the trail (the windows of the last **Trail
+frames** analyses) then holds fewer analysed frames. A source backdrop shows frame n. So do live
+windows (the **Live windows** option, windows showing the current frame).
+
+On macOS the frame comes in through an IOSurface. A wait that runs out draws frame n - 1's
+analysis.
+
+On Windows this needs Resolume's OpenGL on an NVIDIA GPU. With any other GPU every frame comes in
+through RAM. The frame is drawn into an 8 bit Vulkan image shared with OpenGL. A wait that runs out
+draws frame n - 1's or frame n - 2's analysis, which of the two differing from frame to frame. A
+frame that goes through RAM shows its own analysis. Frames go through RAM for a minute after a
+present that timed out. While a lost device is replaced, the source frame is shown.
 
 ### Device loss
 
@@ -320,6 +329,14 @@ They cover exact and padded allocations, partial and zero alpha, non default set
 time and resize. Three of them hand each picture over twice, one of those across a rewind and one
 after a resize. The outputs must match byte for byte after converting the CLI's straight ARGB to
 FFGL's premultiplied ARGB.
+
+That holds for frames through RAM (`VFX_FFGL_PATH=ram`). It holds for a texture input too, with
+the grid wait at a second (`SEGCAM_GRID_WAIT=1000`), so each render draws its own analysis. On
+Windows the mini host also checks that the plugin's log says every frame went in as a texture, so
+run it with OpenGL on an NVIDIA GPU.
+Without the wait a texture input shows an earlier analysis. On macOS that is always the frame
+before's, so the swarm is also compared with the CLI's frame before. On Windows it differs from
+run to run, so that comparison runs on macOS only.
 
 A picture handed over twice must show the same pixels the second time, on every path. The plugin
 counts the repeats it showed from the kept output and the ones it rendered again. Their sum must

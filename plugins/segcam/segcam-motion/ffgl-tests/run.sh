@@ -17,10 +17,11 @@ case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) plugin="$target/release/segcam_motion.dll" host="$target/ffgl-minihost/minihost.exe" cli="$target/release/segcam-motion.exe" ;;
   *) plugin="$target/release/libsegcam_motion.dylib" host="$target/ffgl-minihost/minihost" cli="$target/release/segcam-motion" ;;
 esac
-# On the GPU, in a process of its own, since a process has one device slot. Windows only, like the
-# shared frames it needs.
+# On the GPU, each in a process of its own, since a process has one device slot. Windows only,
+# like the shared frames they need.
 if [ "$case_name" = all ] && [ "${host%.exe}" != "$host" ]; then
   "$host" "$plugin" segcam-device-reopen
+  "$host" "$plugin" segcam-ram-fallback
 fi
 # A change between the rows a sample would read, in a process of its own for the same reason.
 if [ "$case_name" = all ]; then

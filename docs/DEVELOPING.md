@@ -441,14 +441,14 @@ conversions. Each host also has a harness that runs the effects:
 - A CPU effect that draws on the GPU can leave its output there. On Windows, the FFGL target shares
   the device of its Vulkan images (`Gpu::share`) before the effect's first render. It hands each
   render a texture on that device as its output (`FrameOut::Texture`), which is shown with no trip
-  through RAM. An effect that draws in RAM uploads into it. On Windows FFGL passes `FrameIn::Pixels`. On macOS
-  it passes `FrameIn::Texture`, the frame on an IOSurface, to an effect whose `frames_held` is 0,
-  once the IOSurface frames are ready. Before that, and to any other effect, it passes
-  `FrameIn::Pixels`. For a texture frame it compares the whole frame with the last on every
-  frame to detect a repeat exactly. A repeat with unchanged values shows the kept output
-  (`vfx_core::hold`). The
-  preview also hands over the input as a texture (`FrameIn::Texture`). It reads the frame back
-  only when the effect asks the source for pixels.
+  through RAM. An effect that draws in RAM uploads into it. FFGL passes `FrameIn::Texture` to an
+  effect whose `frames_held` is 0, once its shared frames are ready. On macOS the frame is on an
+  IOSurface. On Windows it is in a Vulkan image shared with OpenGL, on NVIDIA GPUs only. Before
+  that, and to any other effect, it passes `FrameIn::Pixels`. For a texture frame it compares the
+  whole frame with the last on every frame to detect a repeat exactly. A repeat with unchanged
+  values shows the kept output (`vfx_core::hold`). The effect gets the pixels only when it asks
+  for them. The preview also hands over the input as a texture (`FrameIn::Texture`). It reads the
+  frame back only when the effect asks the source for pixels.
 - The OpenFX and FFGL bindings are bindgen's output, committed so a build needs neither
   bindgen nor libclang: `vfx-core/wrappers/ofx/src/sys.rs` from the OpenFX 1.5.1 headers, and
   `vfx-core/wrappers/ffgl-common/src/sys.rs` from `FFGL.h` in Resolume's SDK, with its licence.
