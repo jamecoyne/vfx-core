@@ -440,8 +440,7 @@ impl IncrementalRenderer {
     /// [`Self::render_frame`], with the current frame also as `texture` on the host's device.
     /// A live render into an 8-bit texture on the drawer's device draws from it and doesn't
     /// ask `source` for pixels. Overlay and the mattes then show the newest finished analysis
-    /// over this frame. Faces still need the pixels on macOS, in the web build and on a
-    /// software adapter.
+    /// over this frame. Faces still need the pixels in the web build and on a software adapter.
     pub(crate) fn render<C: Depth>(
         &mut self,
         s: &RenderSettings,
@@ -509,8 +508,8 @@ impl IncrementalRenderer {
         if !plan.live || !s.faces.any() {
             self.analyser.live_faces.forget();
         }
-        // Faces read pixels on macOS, in the web build and on a software adapter.
-        let faces_on_gpu = cfg!(not(any(target_os = "macos", target_arch = "wasm32")))
+        // Faces read pixels in the web build and on a software adapter.
+        let faces_on_gpu = cfg!(not(target_arch = "wasm32"))
             && self.drawer.as_deref().is_some_and(|drawer| {
                 drawer.adapter().device_type != vfx_core::wgpu::DeviceType::Cpu
             });
@@ -531,6 +530,9 @@ impl IncrementalRenderer {
                 plan.to_analyse.insert(number);
             }
             plan.takes_faces_on_held_picture = self.finds_held_faces(&plan);
+            if self.held_faces_need_answer(&plan) {
+                self.analyser.live_faces.forget_asked();
+            }
             let drawn = self.render_from_texture::<C>(&plan, frame.frame, count);
             self.last_texture_frame = Some(number);
             #[cfg(not(target_arch = "wasm32"))]
@@ -1400,6 +1402,24 @@ impl IncrementalRenderer {
                 || faces.request_out()
                 || faces.answer_waiting()
                 || !faces.holds_faces())
+    }
+
+    /// Whether a held frame should ask for its faces again. It should when the faces' windows
+    /// wait for the next answer and the frame has nothing kept for the current settings, as
+    /// after a Mirror or key change. The new answer makes the windows.
+    ///
+    /// No request may be out and no answer waiting, so a change sends one request: its answer
+    /// is on the held frame, so its windows don't wait.
+    fn held_faces_need_answer(&self, plan: &RenderPlan<'_>) -> bool {
+        let source = face_source_frame(plan.s, plan.number, plan.window_start);
+        let faces = &self.analyser.live_faces;
+        self.repeats_held_picture(plan)
+            && plan.s.faces.any()
+            && source == plan.number
+            && faces.windows_wait()
+            && !faces.request_out()
+            && !faces.answer_waiting()
+            && !self.shows_settings(plan, plan.number)
     }
 
     /// Whether a live render from textures of a held frame between analyses analyses that
@@ -2978,7 +2998,7 @@ mod tests {
             use super::*;
 
             /// The portrait fixture, in which the models find a face.
-            fn portrait() -> (Vec<Argb<u8>>, (i32, i32)) {
+            pub(super) fn portrait() -> (Vec<Argb<u8>>, (i32, i32)) {
                 let (argb, (w, h)) = crate::face_inputs::tests::portrait();
                 let pixels = argb
                     .as_chunks::<4>()
@@ -2994,7 +3014,11 @@ mod tests {
             }
 
             /// Whether `frame` has windows cut under `s`'s detection settings and mirror.
-            fn has_windows(state: &IncrementalRenderer, frame: i64, s: &RenderSettings) -> bool {
+            pub(super) fn has_windows(
+                state: &IncrementalRenderer,
+                frame: i64,
+                s: &RenderSettings,
+            ) -> bool {
                 let tiles = state
                     .kept
                     .get(&frame)
@@ -3058,7 +3082,7 @@ mod tests {
                 );
             }
 
-            fn faces_only() -> RenderSettings {
+            pub(super) fn faces_only() -> RenderSettings {
                 RenderSettings {
                     detection_mode: DetectionMode::FacesOnly,
                     ..with_faces(FaceParts {
@@ -3069,8 +3093,10 @@ mod tests {
             }
 
             /// A playing source sends no more face requests than every second frame finds: a held
-            /// frame's own detection costs nothing while frames move.
+            /// frame's own detection costs nothing while frames move. Not on macOS, where every
+            /// analysis finds faces.
             #[test]
+            #[cfg(not(target_os = "macos"))]
             #[ignore = "needs a hardware GPU adapter and SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
             fn playing_keeps_pace() {
                 let _lock = gpu_test_lock();
@@ -3095,31 +3121,72 @@ mod tests {
                 );
             }
 
-            /// Frame 1 reuses frame 0's faces and is held while frame 0's detection is out:
-            /// the report stays incomplete until a render takes the answer, and the frame
-            /// settles with windows.
+            /// Renders frame 0, waits until its detection is out, and renders frame 1 while it
+            /// still is, with the models locked so it stays out.
+            fn frame_after_source_start(
+                renders: &mut TextureRenders,
+                state: &mut IncrementalRenderer,
+                s: &RenderSettings,
+                deadline: Instant,
+            ) {
+                let (picture, _) = portrait();
+                renders.render(state, s, Some(&picture));
+                while !state.analyser.live_faces.request_out() {
+                    assert!(Instant::now() < deadline, "frame 0 was never asked about");
+                    std::thread::sleep(Duration::from_millis(5));
+                    renders.render(state, s, None);
+                }
+                renders.render(state, s, Some(&picture));
+            }
+
+            /// Frame 1 reuses frame 0's faces, so it doesn't wait for frame 0's detection. A
+            /// grid back too late leaves the render incomplete whatever the faces do.
+            #[test]
+            #[cfg(not(target_os = "macos"))]
+            #[ignore = "needs a hardware GPU adapter and SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
+            fn moving_frame_reuses_faces() {
+                let _lock = gpu_test_lock();
+                let _models = crate::faces::lock_models();
+                let mut renders = TextureRenders::new(portrait().1);
+                let mut state = IncrementalRenderer::default();
+                let (s, deadline) = (faces_only(), Instant::now() + Duration::from_secs(20));
+                frame_after_source_start(&mut renders, &mut state, &s, deadline);
+                assert!(
+                    !state.report().incomplete || !state.atlas.cut.contains(&1),
+                    "a moving frame waits for the frame before's detection"
+                );
+            }
+
+            /// On macOS frame 1 finds its own faces, so it waits while frame 0's detection is
+            /// out.
+            #[test]
+            #[cfg(target_os = "macos")]
+            #[ignore = "needs a hardware GPU adapter and SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
+            fn moving_frame_waits_for_own_faces() {
+                let _lock = gpu_test_lock();
+                let _models = crate::faces::lock_models();
+                let mut renders = TextureRenders::new(portrait().1);
+                let mut state = IncrementalRenderer::default();
+                let (s, deadline) = (faces_only(), Instant::now() + Duration::from_secs(20));
+                frame_after_source_start(&mut renders, &mut state, &s, deadline);
+                assert!(state.report().incomplete, "frame 1 settled without faces");
+                assert!(
+                    state.analyser.live_faces.unasked(1),
+                    "frame 1 was asked about with frame 0's detection out"
+                );
+            }
+
+            /// Frame 1 is held while frame 0's detection is out: the report stays incomplete
+            /// until a render takes an answer, and the frame settles with windows.
             #[test]
             #[ignore = "needs a hardware GPU adapter and SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
             fn after_source_start() {
                 let _lock = gpu_test_lock();
                 let models = crate::faces::lock_models();
-                let (picture, size) = portrait();
-                let mut renders = TextureRenders::new(size);
+                let mut renders = TextureRenders::new(portrait().1);
                 let mut state = IncrementalRenderer::default();
-                let s = faces_only();
-                let deadline = Instant::now() + Duration::from_secs(20);
-                renders.render(&mut state, &s, Some(&picture));
-                while !state.analyser.live_faces.request_out() {
-                    assert!(Instant::now() < deadline, "frame 0 was never asked about");
-                    std::thread::sleep(Duration::from_millis(5));
-                    renders.render(&mut state, &s, None);
-                }
-                renders.render(&mut state, &s, Some(&picture));
-                // A grid back too late leaves the render incomplete whatever the faces do.
-                assert!(
-                    !state.report().incomplete || !state.atlas.cut.contains(&1),
-                    "a moving frame waits for the frame before's detection"
-                );
+                let (s, deadline) = (faces_only(), Instant::now() + Duration::from_secs(20));
+                frame_after_source_start(&mut renders, &mut state, &s, deadline);
                 hold_until_analysed(&mut state, &mut renders, &s, 1, deadline);
                 for _ in 0..3 {
                     renders.render(&mut state, &s, None);
@@ -3302,6 +3369,111 @@ mod tests {
                         ..before
                     },
                 );
+            }
+        }
+
+        /// Faces on the texture path on macOS, where Vision reads the frame's pixels.
+        #[cfg(target_os = "macos")]
+        mod vision {
+            use super::held_faces::{faces_only, has_windows, portrait};
+            use super::*;
+
+            /// Renders the portrait from the texture until Vision's faces have windows cut
+            /// from the frame's copy. Every render must stay on the texture path.
+            fn render_until_windows(
+                renders: &mut TextureRenders,
+                state: &mut IncrementalRenderer,
+                s: &RenderSettings,
+            ) {
+                let (pixels, _) = portrait();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    renders.render(state, s, Some(&pixels));
+                    let number = renders.history.frame_number();
+                    assert_eq!(
+                        state.last_texture_frame,
+                        Some(number),
+                        "left the texture path"
+                    );
+                    let in_copy = state.analyser.live_faces.found_in_copy().is_some();
+                    if in_copy && has_windows(state, number, s) {
+                        return;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "no face windows cut from the copy"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            #[test]
+            #[ignore = "needs a hardware GPU adapter and SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
+            fn windows_cut_from_copy() {
+                let _lock = gpu_test_lock();
+                crate::faces::wait();
+                assert!(crate::faces::runs_on().is_some(), "no face models");
+                let mut renders = TextureRenders::new(portrait().1);
+                let mut state = IncrementalRenderer::default();
+                render_until_windows(&mut renders, &mut state, &faces_only());
+            }
+
+            /// A key change on a held frame whose faces' windows wait sends one request.
+            #[test]
+            #[ignore = "needs a hardware GPU adapter and SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
+            fn key_change_sends_one_request() {
+                let _lock = gpu_test_lock();
+                crate::faces::wait();
+                assert!(crate::faces::runs_on().is_some(), "no face models");
+                let (picture, size) = portrait();
+                let before = faces_only();
+                let mut after = before;
+                after.motion.sensitivity += 10.0;
+                let mut renders = TextureRenders::new(size);
+                let mut state = IncrementalRenderer::default();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                // Each new frame settles before the next, until the held answer is one whose
+                // windows wait.
+                loop {
+                    renders.render(&mut state, &before, Some(&picture));
+                    while state.report().incomplete {
+                        assert!(Instant::now() < deadline, "a frame never settled");
+                        std::thread::sleep(Duration::from_millis(5));
+                        renders.render(&mut state, &before, None);
+                    }
+                    if state.analyser.live_faces.windows_wait() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "the held windows never waited");
+                }
+                let number = renders.history.frame_number();
+                let sent = state.analyser.live_faces.requests_sent;
+                while !has_windows(&state, number, &after) || state.report().incomplete {
+                    assert!(Instant::now() < deadline, "the held frame got no windows");
+                    std::thread::sleep(Duration::from_millis(5));
+                    renders.render(&mut state, &after, None);
+                }
+                let asked = state.analyser.live_faces.requests_sent - sent;
+                assert_eq!(asked, 1, "requests after the key change");
+            }
+
+            /// After a loss drops the faces held in the lost device's copies, the next shared
+            /// device finds faces and cuts their windows from its own copies.
+            #[test]
+            #[ignore = "needs a hardware GPU adapter and SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
+            fn loss_recovers_on_next_device() {
+                let _lock = gpu_test_lock();
+                crate::faces::wait();
+                assert!(crate::faces::runs_on().is_some(), "no face models");
+                let s = faces_only();
+                let mut state = IncrementalRenderer::default();
+                let mut renders = TextureRenders::new(portrait().1);
+                render_until_windows(&mut renders, &mut state, &s);
+                state.device_lost();
+                assert!(state.analyser.live_faces.found_in_copy().is_none());
+                drop(renders);
+                let mut renders = TextureRenders::new(portrait().1);
+                render_until_windows(&mut renders, &mut state, &s);
             }
         }
     }
