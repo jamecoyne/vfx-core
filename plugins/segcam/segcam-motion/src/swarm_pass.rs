@@ -1392,6 +1392,34 @@ impl SwarmPass {
         );
     }
 
+    /// Fills the tile atlas and starts growing it. The growth waits for
+    /// [`Self::finish_growth`], as a browser's waits for the GPU process.
+    #[cfg(test)]
+    pub(crate) fn start_growth(&mut self) {
+        let mut atlases = lock(&self.atlases);
+        let tiles = &mut atlases.tiles;
+        let (size, layers) = (tiles.size, tiles.layers * 2);
+        let reserved = tiles.bytes(size, layers) - tiles.bytes(size, tiles.layers);
+        self.shared.tile_budget.take_unchecked(reserved);
+        tiles.rows.fill_with(|| FreeRuns(Vec::new()));
+        let device = &self.shared.device;
+        tiles.pending_growth = Some(PendingGrowth {
+            texture: atlas_texture(device, tiles.label, tiles.format, size, layers),
+            size,
+            layers,
+            reserved,
+            refusal: Box::pin(std::future::pending()),
+        });
+    }
+
+    /// Lets the growth of [`Self::start_growth`] succeed.
+    #[cfg(test)]
+    pub(crate) fn finish_growth(&mut self) {
+        let mut atlases = lock(&self.atlases);
+        let pending = atlases.tiles.pending_growth.as_mut();
+        pending.expect("a growth was started").refusal = Box::pin(std::future::ready(None));
+    }
+
     /// Blends in `composite`, or with `None` in what the canvas depth takes
     /// by itself on this device.
     pub fn set_composite(&mut self, composite: Option<Composite>) {
