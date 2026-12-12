@@ -832,6 +832,7 @@ unsafe fn process_cpu(
         // An empty history needs the frame, repeat or not.
         if changed || !cpu.last_was_texture || cpu.history.is_empty() {
             cpu.history.push_slot(frames_before, frames_held);
+            cpu.newest_slot_unfilled = true;
         }
         cpu.last_was_texture = true;
     }
