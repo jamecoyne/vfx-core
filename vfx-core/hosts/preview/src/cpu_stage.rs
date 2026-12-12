@@ -295,6 +295,11 @@ impl CpuStage {
                 }
                 (None, None) => {}
             }
+            // The next call renders this frame again. A failed repeat of an incomplete picture
+            // keeps its record, so its retries still end at the bound.
+            if call == Call::Render {
+                self.rendered_with = None;
+            }
             return RenderOutcome {
                 finished: false,
                 new_picture: true,
@@ -1160,6 +1165,30 @@ mod tests {
         assert!(!rendered.finished);
         assert!(rendered.new_picture);
         assert_eq!(stage.read_output(&gpu), pixels);
+    }
+
+    #[test]
+    fn held_frame_retries_failed_render() {
+        let (_turn, gpu) = crate::test_gpu();
+        let make = || {
+            Processor::Cpu(Box::new(Unfinished {
+                renders: 0,
+                incomplete: |_| false,
+                fails_from: 2,
+            }))
+        };
+        let effect = CpuInstance::new(make, true).expect("a kept CPU effect");
+        let mut stage = CpuStage::new(&gpu, effect, (16, 16));
+        let pixels = varied_pixels(16, 16);
+        let values = ParamValues::new(&[]);
+        let mut render_at =
+            |time: f64| stage.render(&gpu, Input::Ram(&pixels), &values, time, Some(60.0));
+        assert!(render_at(0.0).finished);
+        assert!(!render_at(1.0).finished, "the second render succeeded");
+        assert!(
+            render_at(1.0).new_picture,
+            "the held frame kept the failed render's input"
+        );
     }
 
     /// Runs segcam's swarm on WARP through a device removed by `RemoveDevice`, with the host's
