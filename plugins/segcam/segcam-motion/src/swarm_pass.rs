@@ -2089,7 +2089,7 @@ impl SwarmPass {
             filled_trail: 0,
             fitting_trail: 0,
             last_layers: 0,
-            readback_timeout: Duration::from_secs(1),
+            readback_timeout: Duration::from_secs(10),
             #[cfg(test)]
             time_out_next_readback: false,
             #[cfg(test)]
