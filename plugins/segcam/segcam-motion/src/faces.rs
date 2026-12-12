@@ -1667,6 +1667,8 @@ mod tests {
                 face_inputs: Some(&inputs),
             };
             let mut live = LiveFaces::default();
+            // Waits out a job of an earlier test, so this one starts during the sleep.
+            drop(hold_worker());
             // The job waits for the readback inside its read, past the check that its answer is
             // still wanted.
             let reading = lock_readback(&inputs);

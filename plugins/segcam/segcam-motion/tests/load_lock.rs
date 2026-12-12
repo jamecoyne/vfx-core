@@ -19,9 +19,12 @@ fn device_lock_frees_during_load() {
         );
         std::thread::yield_now();
     }
-    let _device_lock = vfx_core::d3d12_device_lock();
+    let device_lock = vfx_core::d3d12_device_lock();
     assert!(
         !faces::ready(),
         "the lock came free only once the load ended"
     );
+    drop(device_lock);
+    // ONNX Runtime can crash when the process exits during a load.
+    faces::wait();
 }

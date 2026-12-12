@@ -2506,7 +2506,7 @@ mod tests {
     /// A frame whose faces would come from the one before looks for itself if that was dropped.
     #[test]
     fn dropped_face_source_leaves_frame_to_detect() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let frames = crossing();
         let s = with_faces(ALL_PARTS);
         let needed = crate::previous_frames_needed(&s) as usize;
@@ -2527,7 +2527,7 @@ mod tests {
     /// face source's (SPEC F7).
     #[test]
     fn stream_holding_one_frame_reuses_faces() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let frames = crossing();
         let s = with_faces(ALL_PARTS);
         let needed = crate::previous_frames_needed(&s) as usize;
@@ -2578,10 +2578,13 @@ mod tests {
         }
     }
 
-    /// Loads the models under the GPU tests' turn, since that opens devices too.
-    fn wait_for_models() {
-        let _lock = gpu_test_lock();
+    /// Takes the GPU tests' lock and loads the models. A test that looks for faces holds the
+    /// guard to its end: on a software adapter, a render waiting for the models keeps every
+    /// other render waiting.
+    fn lock_with_models() -> std::sync::MutexGuard<'static, ()> {
+        let lock = gpu_test_lock();
         crate::faces::wait();
+        lock
     }
 
     /// How often a render of frame `n` looked for faces.
@@ -2607,7 +2610,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         #[test]
         fn vision_asks_every_frame() {
-            wait_for_models();
+            let _lock = lock_with_models();
             let frames = crossing();
             let s = with_faces(ALL_PARTS);
             let mut state = renderer();
@@ -2633,7 +2636,7 @@ mod tests {
         /// platform; the analysis between reuses the faces of the one before.
         #[test]
         fn export_reuses_faces_between() {
-            wait_for_models();
+            let _lock = lock_with_models();
             let frames = crossing();
             let mut state = renderer();
             for n in 0..frames.len() {
@@ -2655,7 +2658,7 @@ mod tests {
     /// While the models load a live render doesn't look for faces, and looks once they are up.
     #[test]
     fn live_render_skips_faces_until_models_load() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let frames = crossing();
         let mut state = IncrementalRenderer {
             simulate_models_loading: true,
@@ -2683,7 +2686,7 @@ mod tests {
     /// export would wait for them.
     #[test]
     fn live_render_does_not_wait_for_detection() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let models = crate::faces::lock_models();
         let (done, finished) = std::sync::mpsc::channel();
         let renders = std::thread::spawn(move || {
@@ -2712,7 +2715,7 @@ mod tests {
     /// On macOS the second answer's faces are held with their window waiting for the next answer.
     #[test]
     fn held_picture_keeps_found_faces() {
-        wait_for_models();
+        let _lock = lock_with_models();
         // The worker waits behind this, so the only answers are the ones left here.
         let models = crate::faces::lock_models();
         let frames = crossing();
@@ -2810,7 +2813,7 @@ mod tests {
     /// A live render of a held picture whose detection is still out reports itself incomplete.
     #[test]
     fn detection_out_reports_incomplete() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let models = crate::faces::lock_models();
         let mut held = HeldPicture::new();
         assert!(
@@ -3482,7 +3485,7 @@ mod tests {
     /// request back reports itself incomplete, and a render once the pace passed asks about it.
     #[test]
     fn paced_request_reports_incomplete() {
-        wait_for_models();
+        let _lock = lock_with_models();
         // No real answer arrives, so the request this picture sends stays out.
         let models = crate::faces::lock_models();
         let mut held = HeldPicture::new();
@@ -3512,7 +3515,7 @@ mod tests {
     /// The render of a held picture that takes its detection's answer reports itself complete.
     #[test]
     fn taken_answer_reports_complete() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let models = crate::faces::lock_models();
         let mut held = HeldPicture::new();
         held.render_incomplete();
@@ -3535,7 +3538,7 @@ mod tests {
     /// that frame's own request, which replaces the answer it stopped on.
     #[test]
     fn stopped_picture_keeps_face_windows() {
-        wait_for_models();
+        let _lock = lock_with_models();
         // The worker waits behind this, so the only answers are the ones left here.
         let models = crate::faces::lock_models();
         let frames = crossing();
@@ -3583,7 +3586,7 @@ mod tests {
     /// A picture that holds still is asked about once, however long it holds.
     #[test]
     fn held_picture_stops_asking_for_faces() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let frames = crossing();
         let s = with_faces(ALL_PARTS);
         let before = crate::previous_frames_needed(&s) as usize;
@@ -3610,7 +3613,7 @@ mod tests {
     /// A live source whose numbering restarts drops what detection found in the frames before.
     #[test]
     fn live_restart_drops_found_faces() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let frames = crossing();
         let mut state = renderer();
         let before = crate::previous_frames_needed(&with_faces(ALL_PARTS)) as usize;
@@ -3652,7 +3655,7 @@ mod tests {
     /// frame cache keeps, in windows showing the frame they were found in.
     #[test]
     fn held_faces_survive_frame_cache_eviction() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let models = crate::faces::lock_models();
         let frames = crossing();
         let mut state = renderer();
@@ -3703,7 +3706,7 @@ mod tests {
     /// until they arrive.
     #[test]
     fn held_faces_stay_on_frames_whose_source_was_left_out() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let models = crate::faces::lock_models();
         let frames = crossing();
         let mut state = renderer();
@@ -3792,7 +3795,7 @@ mod tests {
     /// renders.
     #[test]
     fn faces_read_fixed_frames_once() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let s = RenderSettings {
             analysis_step: AnalysisStep {
                 every: 2,
@@ -3821,7 +3824,7 @@ mod tests {
     /// reaches it, neither faces held nor frames analysed.
     #[test]
     fn non_live_render_after_held_faces_matches_fresh() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let frames = crossing();
         let s = with_faces(ALL_PARTS);
         let needed = crate::previous_frames_needed(&s) as usize;
@@ -3900,7 +3903,7 @@ mod tests {
         let size = Some((W, H));
         let tiles = frame_tiles(&motion, size, size, 0, (W, H), false, false);
         let _lock = gpu_test_lock();
-        let (_, dev) = own_device();
+        let (_, dev) = test_device();
         let mut pass = crate::swarm_pass::SwarmPass::new(dev.swarm.clone());
         let (current, found_in) = (
             View::from_pixels(&current, W, H),
@@ -3983,7 +3986,7 @@ mod tests {
     /// A render that may be exported doesn't draw without faces: it waits for the models.
     #[test]
     fn non_live_render_waits_for_face_models() {
-        wait_for_models();
+        let _lock = lock_with_models();
         let frames = crossing();
         let mut state = IncrementalRenderer {
             simulate_models_loading: true,
@@ -3992,9 +3995,9 @@ mod tests {
         assert!(face_detection_calls_in(&mut state, &mut Frames(&frames[..1]), 1, 0) > 0);
     }
 
-    /// A device created for this test, and the slot context built on it, which a renderer
-    /// drawing there opens its drawers from ([`renderer_in`]).
-    fn own_device() -> (&'static gpu::SlotContext, Arc<gpu::GpuContext>) {
+    /// A slot context on the device the tests share, which a renderer drawing there opens its
+    /// drawers from ([`renderer_in`]), and its context.
+    fn test_device() -> (&'static gpu::SlotContext, Arc<gpu::GpuContext>) {
         let slot_context = gpu::test_slot_context();
         (slot_context, gpu::wait_for_context(slot_context))
     }
@@ -4131,7 +4134,7 @@ mod tests {
         }
 
         fn render_across_loss() -> Loss {
-            let slot_context = gpu::test_slot_context();
+            let slot_context = gpu::unshared_slot_context();
             let first = gpu::wait_for_context(slot_context);
             let frames = crossing();
             let mut cpu = renderer();
@@ -4267,7 +4270,7 @@ mod tests {
 
         /// Makes two instances that draw on a slot's device, each kept as the effect keeps it.
         fn two_instances() -> [gpu::ContextUser; 2] {
-            let slot_context = gpu::test_slot_context();
+            let slot_context = gpu::unshared_slot_context();
             gpu::wait_for_context(slot_context);
             let frames = crossing();
             let instance = || {
@@ -4402,7 +4405,7 @@ mod tests {
         #[test]
         fn editor_render_waits_for_device() {
             let _lock = gpu_test_lock();
-            let slot_context = gpu::test_slot_context();
+            let slot_context = gpu::unshared_slot_context();
             let first = gpu::wait_for_context(slot_context);
             let frames = crossing();
             let mut state = IncrementalRenderer {
@@ -4748,7 +4751,7 @@ mod tests {
     #[test]
     fn device_survives_error() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = own_device();
+        let (slot_context, dev) = test_device();
         let frames = crossing();
         dev.misuse();
         let _ = dev.device.poll(wgpu::PollType::Poll);
@@ -4803,7 +4806,7 @@ mod tests {
     #[test]
     fn faulted_cut_fails_render() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = own_device();
+        let (slot_context, dev) = test_device();
         let frames = crossing();
         let mut state = on_device(slot_context, &dev);
         assert!(render_faulting(&mut state, &dev, &frames, 0).is_err());
@@ -4814,7 +4817,7 @@ mod tests {
     #[test]
     fn new_drawer_cuts_evicted_frame() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = own_device();
+        let (slot_context, dev) = test_device();
         let frames = crossing();
         let mut state = on_device(slot_context, &dev);
         for n in 0..7 {
@@ -4831,7 +4834,7 @@ mod tests {
     #[test]
     fn faulted_cut_recuts_frame() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = own_device();
+        let (slot_context, dev) = test_device();
         let frames = crossing();
         let mut state = on_device(slot_context, &dev);
         for n in 0..7 {
@@ -4846,7 +4849,7 @@ mod tests {
     /// Renders `crossing()` on the GPU while frame 7's readback times out. Returns frame 7's
     /// result and the GPU draws of the frames after it.
     fn render_across_timeout() -> (Result<Vec<Argb<u8>>, RenderError>, Vec<bool>, bool) {
-        let (slot_context, dev) = own_device();
+        let (slot_context, dev) = test_device();
         let frames = crossing();
         let mut on_gpu = on_device(slot_context, &dev);
         for n in 0..7 {
@@ -4932,7 +4935,7 @@ mod tests {
     #[test]
     fn clear_history_keeps_drawer_and_frees_atlas() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = own_device();
+        let (slot_context, dev) = test_device();
         let frames = crossing();
         let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
         drawer.limit_tile_atlas(64, 64);
@@ -4972,7 +4975,7 @@ mod tests {
     #[test]
     fn live_full_atlas_drops_oldest_windows_on_gpu() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = own_device();
+        let (slot_context, dev) = test_device();
         let frames = crossing();
         let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
         // Room for a few frames' tiles, and no more.
@@ -5015,7 +5018,7 @@ mod tests {
     #[test]
     fn full_atlas_export_draws_every_frame() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = own_device();
+        let (slot_context, dev) = test_device();
         let frames = crossing();
         let mut drawer = gpu::Drawer::new(dev.clone()).expect("a drawer on a working device");
         drawer.limit_tile_atlas(64, 2);
@@ -5073,7 +5076,7 @@ mod tests {
         /// roomy one, and asserts the pictures match and no visible frame lost its room.
         fn assert_draws_like_roomy_atlas(order: impl Iterator<Item = usize>) {
             let _lock = gpu_test_lock();
-            let (slot_context, dev) = own_device();
+            let (slot_context, dev) = test_device();
             let frames = crossing();
             let s = two_tiles();
             let mut small = small_atlas(slot_context, &dev, 2);
@@ -5100,7 +5103,7 @@ mod tests {
         #[test]
         fn cold_render_matches_roomy_or_reports_full() {
             let _lock = gpu_test_lock();
-            let (slot_context, dev) = own_device();
+            let (slot_context, dev) = test_device();
             let frames = crossing();
             let s = swarm_settings();
             let n = frames.len() - 1;
@@ -5153,7 +5156,7 @@ mod tests {
         #[test]
         fn live_render_frees_hidden_frames() {
             let _lock = gpu_test_lock();
-            let (slot_context, dev) = own_device();
+            let (slot_context, dev) = test_device();
             let mut state = small_atlas(slot_context, &dev, 2);
             let mut freed_any = false;
             render_live(&mut state, |state, _, _, _| {
@@ -5166,7 +5169,7 @@ mod tests {
         #[test]
         fn live_render_matches_roomy_atlas() {
             let _lock = gpu_test_lock();
-            let (slot_context, dev) = own_device();
+            let (slot_context, dev) = test_device();
             let mut state = small_atlas(slot_context, &dev, 2);
             render_live(&mut state, |_, n, drawn, expected| {
                 assert!(
@@ -5181,7 +5184,7 @@ mod tests {
         #[test]
         fn instances_share_budget() {
             let _lock = gpu_test_lock();
-            let (slot_context, dev) = own_device();
+            let (slot_context, dev) = test_device();
             let frames = crossing();
             let s = two_tiles();
             let mut first = small_atlas(slot_context, &dev, 64);
@@ -5486,7 +5489,7 @@ mod tests {
         /// redone with the source's faces once the source is.
         #[test]
         fn redoes_frame_with_waiting_face_source() {
-            wait_for_models();
+            let _lock = lock_with_models();
             let frames = crossing();
             let n = frames.len() - 1;
             let s = with_faces(ALL_PARTS);
@@ -5643,7 +5646,7 @@ mod tests {
     /// Renders `crossing()` with frame 7's canvas over the drawer's readback limit. Returns
     /// frame 7's result and the GPU draws of the frames after it.
     fn render_oversized_frame() -> (Result<Vec<Argb<u8>>, RenderError>, Vec<bool>) {
-        let (slot_context, dev) = own_device();
+        let (slot_context, dev) = test_device();
         let frames = crossing();
         let mut on_gpu = on_device(slot_context, &dev);
         for n in 0..7 {
@@ -5838,7 +5841,7 @@ mod tests {
         }
 
         fn render_across_device_loss() -> DeviceLoss {
-            let slot_context = gpu::test_slot_context();
+            let slot_context = gpu::unshared_slot_context();
             let first_device = gpu::wait_for_context(slot_context);
             let frames = crossing();
             let n = frames.len() - 1;
