@@ -331,16 +331,25 @@ pub(crate) fn gpu_test_lock() -> MutexGuard<'static, ()> {
     GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Makes a device slot for one test.
+/// The device slot the tests share, because software adapters run out of memory with a
+/// device per test.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn test_slot() -> &'static DeviceSlot {
-    Box::leak(Box::new(DeviceSlot::new(vfx_core::device::open)))
+    static SLOT: std::sync::OnceLock<DeviceSlot> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| DeviceSlot::new(vfx_core::device::open))
 }
 
 /// Makes a [`SlotContext`] on the devices of [`test_slot`].
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn test_slot_context() -> &'static SlotContext {
     test_slot_context_on(test_slot())
+}
+
+/// Makes a [`SlotContext`] on a slot of its own, for a test that loses the device.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn unshared_slot_context() -> &'static SlotContext {
+    let slot = Box::leak(Box::new(DeviceSlot::new(vfx_core::device::open)));
+    test_slot_context_on(slot)
 }
 
 /// Makes a [`SlotContext`] on `slot`'s devices.

@@ -9,7 +9,7 @@ use segcam_motion::{
     View, ViewMut, previous_frames_needed, render,
 };
 use vfx_core::cpu::{FrameSource, History, Image, ImageMut};
-use vfx_core::{Context, CpuEffect, FrameIn, FrameOut, ParamValue, ParamValues};
+use vfx_core::{Context, CpuEffect, FrameIn, FrameOut, ParamValue, ParamValues, RenderError};
 
 const W: i32 = 320;
 const H: i32 = 180;
@@ -242,13 +242,29 @@ fn seek_back_restarts_analysis_cadence() {
 }
 
 /// Renders `frames` through a kept effect from a history holding `held` of the frames before
-/// each, or as many as it asks for.
+/// each, or as many as it asks for. Starts over after a timeout, up to twice: a live render waits
+/// 1 s for the GPU, and a shared CI machine can stall for longer.
 fn live(
     values: &ParamValues,
     frames: &[Frame],
     rate: Option<f64>,
     held: Option<usize>,
 ) -> Vec<Frame> {
+    let mut retries = 2;
+    loop {
+        match try_live(values, frames, rate, held) {
+            Err(RenderError::Timeout) if retries > 0 => retries -= 1,
+            rendered => return rendered.expect("the live renders draw"),
+        }
+    }
+}
+
+fn try_live(
+    values: &ParamValues,
+    frames: &[Frame],
+    rate: Option<f64>,
+    held: Option<usize>,
+) -> Result<Vec<Frame>, RenderError> {
     let mut effect = gpu_effect();
     let mut history = History::default();
     history.resize(W, H);
@@ -275,8 +291,7 @@ fn live(
                     values,
                     &ctx,
                 )
-                .unwrap();
-            out
+                .map(|()| out)
         })
         .collect()
 }
