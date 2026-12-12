@@ -484,6 +484,18 @@ impl Drawer {
         self.pass.limit_tile_atlas(side, layers);
     }
 
+    /// Fills the tile atlas and starts growing it, as in a browser, where the growth ends
+    /// in a later render.
+    #[cfg(test)]
+    pub(crate) fn start_atlas_growth(&mut self) {
+        self.pass.start_growth();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_atlas_growth(&mut self) {
+        self.pass.finish_growth();
+    }
+
     /// The tile atlas's size and its free space, in texels.
     #[cfg(test)]
     pub(crate) fn atlas_texels(&self) -> (u64, u64) {
