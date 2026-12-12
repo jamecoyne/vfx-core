@@ -95,7 +95,7 @@ A live host can also hand the frame over as a texture (`FrameIn::Texture`; the p
 segcam draws without copying the frame back to the CPU. This works when the host's output is an
 8-bit texture on the device the plugin shares with the host. Motion detection reads a small grid
 of the frame's brightness, which the GPU makes and sends back. A render waits for its own frame's
-grid up to the bound (default 4 ms), then analyses and draws that frame. In every build but the
+grid up to the bound (default 16 ms), then analyses and draws that frame. In every build but the
 web build:
 
 - Overlay's boxes and the mattes' masks belong to the frame they are drawn over.
