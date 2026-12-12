@@ -1064,9 +1064,11 @@ static void segcam_device_reopen(void) {
     static double returned[3000];
     int back_frames = 0, back_render = -1;
     double waited_at = 0, worst_render = 0;
+    /* Each picture comes twice, as from a 30 fps clip in a 60 fps composition, so the 30th
+     * present, which finds the loss, is of a repeat shown from the kept output. */
     for (int n = 0; n < 3000 && back_frames < 60; n++) {
-        f.input = textures[n & 1];
-        double time = n / 30.0;
+        f.input = textures[(n / 2) & 1];
+        double time = (n / 2) / 30.0 + (n & 1) * 0.5 / 30.0;
         CHECK(call(SET_TIME, ptr(&time), inst).u == 0, "set time failed");
         double started = now();
         CHECK(render(inst, &f), "render %d failed", n);
@@ -1117,6 +1119,13 @@ static void segcam_device_reopen(void) {
           "the effect didn't draw on the new device");
     CHECK(!logged_message("CPU render panicked"), "a render panicked after the new device");
     CHECK(call(DEINSTANTIATE_GL, u(0), inst).u == 0, "delete after the new device");
+    /* Repeats on the GPU were shown from the kept output, and the repeats after the failed
+     * present and through the reopen were rendered: the output they would have shown was gone. */
+    double kept = -1;
+    int repeats = back_render / 2 + back_frames / 2;
+    CHECK(logged_entry("repeats shown from the kept output: ", &kept), "no count of kept repeats");
+    CHECK(kept > 0 && kept < repeats, "%.0f of about %d repeats showed the kept output", kept,
+          repeats);
     glDeleteTextures(2, textures);
     f.input = original;
     free_frame(&f);
@@ -1188,6 +1197,20 @@ int main(int argc, char **argv) {
         call(DEINITIALISE, u(0), NULL);
         return result;
     }
+    if (segcam && !strcmp(only, "segcam-small-change")) {
+        int result = segcam_small_change();
+        printf("segcam-small-change: %d failure(s)\n", failures);
+        call(DEINITIALISE, u(0), NULL);
+        return result;
+    }
+#ifdef __APPLE__
+    if (segcam && !strcmp(only, "segcam-input-read-failure")) {
+        int result = segcam_input_read_failure();
+        printf("segcam-input-read-failure: %d failure(s)\n", failures);
+        call(DEINITIALISE, u(0), NULL);
+        return result;
+    }
+#endif
 #ifdef _WIN32
     if (segcam && !strcmp(only, "segcam-device-reopen")) {
         segcam_device_reopen();

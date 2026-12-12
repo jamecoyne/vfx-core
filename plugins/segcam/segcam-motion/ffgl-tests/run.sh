@@ -22,6 +22,14 @@ esac
 if [ "$case_name" = all ] && [ "${host%.exe}" != "$host" ]; then
   "$host" "$plugin" segcam-device-reopen
 fi
+# A change between the rows a sample would read, in a process of its own for the same reason.
+if [ "$case_name" = all ]; then
+  "$host" "$plugin" segcam-small-change
+fi
+# A failed texture input read, macOS only, like the IOSurface it reads.
+if [ "$case_name" = all ] && [ "$(uname -s)" = Darwin ]; then
+  "$host" "$plugin" segcam-input-read-failure
+fi
 if [ "$case_name" = all ] || [ "$case_name" = segcam ]; then
   "$(command -v python3 || command -v python)" "$here/compare.py" "$host" "$plugin" "$cli" ${quick[@]+"${quick[@]}"} "${@:2}"
 fi

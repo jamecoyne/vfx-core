@@ -82,7 +82,10 @@ def main():
         source.write_bytes(raw)
         for mode, name in enumerate(("overlay", "matte", "boxmatte", "swarm")):
             base = [str(args.cli.resolve()), str(width), str(height), "--mode", name, "--straight-alpha"]
-            variants = ["default"] if args.quick else ["default", "custom", "rewind", "resize"]
+            # The "twice" variants hand each picture over twice; the mini host checks the
+            # repeats and writes the first calls.
+            variants = ["default"] if args.quick else ["default", "custom", "rewind", "resize", "twice",
+                                                       "twice-rewind", "twice-resize"]
             if name == "swarm":
                 variants.append("source")
             for variant in variants:
@@ -93,7 +96,7 @@ def main():
                     command += ["--sensitivity", "90", "--adaptation", "12.5", "--background", "4",
                                 "--min-size", "0.125", "--max-segments", "8", "--grid", "96",
                                 "--mirror", "--no-labels", "--trail", "5", "--max-tiles", "12"]
-                segments = (raw[:24 * size], raw[24 * size:]) if variant == "rewind" else (raw,)
+                segments = (raw[:24 * size], raw[24 * size:]) if "rewind" in variant else (raw,)
                 reference = b"".join(subprocess.run(command, input=segment, capture_output=True, check=True).stdout
                                      for segment in segments)
                 assert len(reference) == len(raw), "CLI returned the wrong number of frames"
@@ -103,7 +106,9 @@ def main():
                 paths = [("ram", expected, RAM)]
                 if sys.platform == "darwin":
                     paths.append(("texture", expected, WAITED))
-                    if name == "swarm" and variant != "source":
+                    # Unwaited renders are incomplete, so a repeat after a hitch renders again
+                    # with newer analysis. Ram and texture check the twice variants' repeats.
+                    if name == "swarm" and variant != "source" and not variant.startswith("twice"):
                         lagged = premultiply(lagged_swarm(command, segments, size))
                         paths.append(("no-wait", lagged, UNWAITED))
                 # Windows' default path shares the output on Vulkan and still takes the input's
@@ -169,28 +174,38 @@ def unwaited_marks(args, directory, source, raw, width, height, size):
 
 def held_swarm(args, directory, raw, width, height, size):
     """A clip paused halfway: its last frame comes again and again. A repeat isn't a new frame,
-    so the swarm's windows stay, on the texture path (told by sampled rows) as on the RAM path
-    (told by the whole frame). Returns the number of sequences checked."""
+    so the swarm's windows stay, on the texture path as on the RAM path. Returns the number of
+    sequences checked."""
     assert len(raw) >= 24 * size, "the held sequence needs 24 frames"
     held = raw[:24 * size] + raw[23 * size:24 * size] * 24
     source = directory / "held.argb"
     source.write_bytes(held)
-    # Without the wait, the texture path draws frame 23 with frame 22's analysis, and the
-    # windows stay from frame 24 on.
-    paths = [("ram", 23, RAM)]
+    # Without the wait, frame 23 draws with frame 22's analysis and is incomplete. From it on, the
+    # picture changes once at most, and the last frame is the waited run's still.
+    paths = [("ram", RAM)]
     if sys.platform == "darwin":
-        paths += [("texture", 23, WAITED), ("no-wait", 24, UNWAITED)]
-    for path, first_held, env in paths:
+        paths += [("texture", WAITED), ("no-wait", UNWAITED)]
+    stills = {}
+    for path, env in paths:
         output = directory / "plugin.argb"
         subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
                         str(width), str(height), "3", str(source), str(output), "1", "default"],
                        check=True, env=env)
         frames = output.read_bytes()
-        still = frames[first_held * size:(first_held + 1) * size]
+        held_frames = [frames[n * size:(n + 1) * size] for n in range(23, 48)]
+        if path == "no-wait":
+            changes = sum(a != b for a, b in zip(held_frames, held_frames[1:]))
+            assert changes <= 1, f"held/{path}: the picture changed {changes} times while held"
+            assert held_frames[-1] == stills["texture"], f"held/{path}: the last frame differs from the waited still"
+            print(f"IDENTICAL swarm    held    padded=1 {path:7}: frames 23 to 47 settle on the waited still",
+                  flush=True)
+            continue
+        still = held_frames[0]
         assert any(still[i] for i in range(0, size, 4)), f"held/{path}: no windows on the held frame"
-        for n in range(first_held + 1, 48):
-            assert frames[n * size:(n + 1) * size] == still, f"held/{path}: frame {n} changed while held"
-        print(f"IDENTICAL swarm    held    padded=1 {path:7}: frames {first_held} to 47 stay", flush=True)
+        for n, frame in enumerate(held_frames[1:], start=24):
+            assert frame == still, f"held/{path}: frame {n} changed while held"
+        stills[path] = still
+        print(f"IDENTICAL swarm    held    padded=1 {path:7}: frames 23 to 47 stay", flush=True)
     if sys.platform != "darwin":
         return len(paths)
     # Time runs back at frame 24 onto the held picture: the history starts over with it, so the

@@ -13,6 +13,7 @@ mod effect;
 pub mod effects;
 mod frame;
 mod gpu;
+pub mod hold;
 mod param;
 pub mod readback;
 mod shader;

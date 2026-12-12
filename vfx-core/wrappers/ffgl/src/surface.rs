@@ -483,21 +483,6 @@ impl Interop {
         })
     }
 
-    /// Appends the bytes of the input surface's `rows`, which ascend, to `sample`, after
-    /// [`Self::fill_input`].
-    pub fn sample_input(
-        &self,
-        rows: impl Iterator<Item = u32>,
-        sample: &mut Vec<u8>,
-    ) -> Result<(), InteropError> {
-        let mut rows = rows.map(|y| y as usize).peekable();
-        self.input.with_rows(|y, row| {
-            if rows.next_if_eq(&y).is_some() {
-                sample.extend_from_slice(row);
-            }
-        })
-    }
-
     /// Waits for the device, at most [`PRESENT_TIMEOUT`], then draws the output surface
     /// into the bound framebuffer, premultiplied and bottom up. If the device doesn't
     /// finish in time or is lost, nothing is drawn and the frame fails.

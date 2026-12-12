@@ -117,13 +117,14 @@ the wait runs out.
 Faces still need the pixels on macOS, in the web build and on a software adapter. With faces on,
 once the face models are loaded, segcam reads the frame's pixels from the texture and analyses
 them as pixel input. Until then a live render draws without faces, on the texture input above.
-Repeats still come from the sampled rows below.
 
 Resolume on macOS hands the frame over as a texture so that a live show doesn't copy every frame
 through the CPU. It does so whenever segcam asks the host to hold none of the earlier frames, with
 faces on or off. The frame comes in through an IOSurface, and its pixels are read only when segcam
-asks for them. A repeated frame is detected from 32 evenly spaced rows at 1080p (scaled by height),
-so a change that touches none of those rows counts as a repeat. The swarm draws frame n with the
+asks for them. Each frame is compared whole with the one before, so a repeat is known exactly.
+A repeat with unchanged values isn't rendered again: the plugin shows the output it kept. It
+renders again only while segcam reports the picture incomplete and the host has stopped
+bringing new frames. The swarm draws frame n with the
 windows of its own analysis when the wait is met. When the wait runs out, it draws them from frame
 n - 1's analysis, and the trail (the windows of the last **Trail frames** analyses) then holds one
 analysed frame fewer. A source backdrop shows frame n. So do live windows (the **Live windows**
@@ -313,14 +314,25 @@ bit (white 65535) and float render in float. The host's alpha convention is kept
 ```
 
 runs the shared FFGL mini host's checks (metadata, padded textures, GL state, the current Windows
-context) with segcam's own cases, times all four modes at 720p and 1080p after filling the history,
-then sends twenty 48 frame moving object sequences through the plugin and the CLI: exact and padded
-allocations, partial and zero alpha, non default settings, backwards time and resize. The outputs
-must match byte for byte after converting the CLI's straight ARGB to FFGL's premultiplied ARGB.
+context) with segcam's own cases. It times all four modes at 720p and 1080p after filling the
+history. Then it sends thirty two 48 frame moving object sequences through the plugin and the CLI.
+They cover exact and padded allocations, partial and zero alpha, non default settings, backwards
+time and resize. Three of them hand each picture over twice, one of those across a rewind and one
+after a resize. The outputs must match byte for byte after converting the CLI's straight ARGB to
+FFGL's premultiplied ARGB.
+
+A picture handed over twice must show the same pixels the second time, on every path. The plugin
+counts the repeats it showed from the kept output and the ones it rendered again. Their sum must
+equal the repeats handed over, and at least one must be kept. A repeat renders again when its
+picture was incomplete and the source has stopped bringing frames. A
+value changed in between makes it render. `segcam-small-change` moves a 16 pixel block across a
+still 1080p picture, and no call may show the kept output. On macOS, `segcam-input-read-failure`
+makes one texture input read fail (`VFX_FFGL_FAIL_INPUT_READ_AFTER`). That call passes the frame
+through, and every other repeat must still be kept or rendered again.
 `segcam` skips the frame time benchmark; `segcam-timing` runs only that benchmark; `--work-dir PATH`
 after the case selects where the temporary raw files go. `FFGL_MINIHOST_SOFTWARE=1` selects Apple's
 software GL renderer, as on macOS CI. On Windows, run from Git Bash with `CC` set. `--quick` before
-the case sends only the default settings through each mode (8 of the 20 sequences), for iterating.
+the case sends only the default settings through each mode (8 of the 32 sequences), for iterating.
 
 FFGL expresses Box color as consecutive Box red, Box green and Box blue parameters. Host time running
 backwards, or a size change, starts the history over. More Background or Trail frames take time to
