@@ -4002,6 +4002,12 @@ mod tests {
         (slot_context, gpu::wait_for_context(slot_context))
     }
 
+    /// [`test_device`] on a device of its own, for a test that makes the device report errors.
+    fn unshared_device() -> (&'static gpu::SlotContext, Arc<gpu::GpuContext>) {
+        let slot_context = gpu::unshared_slot_context();
+        (slot_context, gpu::wait_for_context(slot_context))
+    }
+
     /// A renderer that opens its drawers from `slot_context`.
     fn renderer_in(slot_context: &'static gpu::SlotContext) -> IncrementalRenderer {
         IncrementalRenderer {
@@ -4751,7 +4757,7 @@ mod tests {
     #[test]
     fn device_survives_error() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = test_device();
+        let (slot_context, dev) = unshared_device();
         let frames = crossing();
         dev.misuse();
         let _ = dev.device.poll(wgpu::PollType::Poll);
@@ -4806,7 +4812,7 @@ mod tests {
     #[test]
     fn faulted_cut_fails_render() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = test_device();
+        let (slot_context, dev) = unshared_device();
         let frames = crossing();
         let mut state = on_device(slot_context, &dev);
         assert!(render_faulting(&mut state, &dev, &frames, 0).is_err());
@@ -4834,7 +4840,7 @@ mod tests {
     #[test]
     fn faulted_cut_recuts_frame() {
         let _lock = gpu_test_lock();
-        let (slot_context, dev) = test_device();
+        let (slot_context, dev) = unshared_device();
         let frames = crossing();
         let mut state = on_device(slot_context, &dev);
         for n in 0..7 {
