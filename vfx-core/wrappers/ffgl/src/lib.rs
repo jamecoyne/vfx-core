@@ -167,6 +167,9 @@ struct CpuEffectState {
     /// with it. Frames through RAM, a new size and a restart clear it.
     #[cfg(target_os = "macos")]
     last_was_texture: bool,
+    /// Whether the history's newest slot was left unfilled, for a frame that went in as a
+    /// texture. The next frame through RAM can't be compared with it.
+    newest_slot_unfilled: bool,
     /// The last texture input's pixels, which the next one is compared with.
     #[cfg(target_os = "macos")]
     last_input: Vec<Argb<u8>>,
@@ -320,6 +323,7 @@ impl Instance {
                 repeats_rendered_again: 0,
                 #[cfg(target_os = "macos")]
                 last_was_texture: false,
+                newest_slot_unfilled: false,
                 #[cfg(target_os = "macos")]
                 last_input: Vec::new(),
                 #[cfg(target_os = "macos")]
@@ -793,6 +797,7 @@ unsafe fn process_cpu(
         // An empty history needs the frame, repeat or not.
         if changed || cpu.history.is_empty() {
             cpu.history.push_slot(frames_before, frames_held);
+            cpu.newest_slot_unfilled = true;
         }
     }
     if texture_input.is_none() {
@@ -805,7 +810,9 @@ unsafe fn process_cpu(
                 cpu.history.push_slot(frames_before, frames_held),
             )
         };
-        cpu.history.drop_repeat();
+        if !std::mem::take(&mut cpu.newest_slot_unfilled) {
+            cpu.history.drop_repeat();
+        }
         // The next texture input is new, whatever it holds.
         #[cfg(target_os = "macos")]
         {
@@ -1379,6 +1386,15 @@ mod tests {
             true
         }
 
+        fn frames_before(&self, _: &ParamValues, _: Option<f64>) -> usize {
+            1
+        }
+
+        /// None, so frames go in as textures.
+        fn frames_held(&self, _: &ParamValues, _: Option<f64>) -> usize {
+            0
+        }
+
         fn render(
             &mut self,
             _: &mut dyn vfx_core::cpu::FrameSource,
@@ -1588,6 +1604,54 @@ mod tests {
                 !prepare_gpu_frames(&mut instance, (16, 16)),
                 "the next frame took the texture path again"
             );
+        }
+    }
+
+    /// A texture frame's history slot isn't filled, so the first frame through RAM after
+    /// a device loss is a new frame even if it equals what the slot holds.
+    #[test]
+    #[ignore = "needs an accelerated OpenGL context"]
+    fn ram_frame_after_texture_is_new() {
+        const SIZE: (u32, u32) = (16, 16);
+        let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
+        let _context = current_context();
+        initialise_twice();
+        let shared = vfx_core::Gpu::shared().expect("an adapter: CI has Metal on macOS");
+        let mut instance = Instance::new();
+        let mut host_input = gl::Texture::new();
+        let mut host_output = gl::Texture::new();
+        // SAFETY: the context is current for the rest of the test.
+        unsafe {
+            host_output.allocate(SIZE);
+            let framebuffer = gl::TextureFramebuffer::new(host_output.handle, gl::TEXTURE_2D, SIZE)
+                .expect("a framebuffer");
+            let mut show = |instance: &mut Instance, level: u8| {
+                host_input.upload_bytes(SIZE, &[level; 16 * 16 * 4]);
+                let mut input = FFGLTextureStruct {
+                    Width: SIZE.0,
+                    Height: SIZE.1,
+                    HardwareWidth: SIZE.0,
+                    HardwareHeight: SIZE.1,
+                    Handle: host_input.handle,
+                };
+                let mut inputs = [&raw mut input];
+                let args = ProcessOpenGLStruct {
+                    numInputTextures: 1,
+                    inputTextures: inputs.as_mut_ptr(),
+                    HostFBO: 0,
+                };
+                framebuffer.draw_into(0, || assert!(process_frame(instance, &args)));
+                let cpu = instance.cpu_effect.as_ref().expect("a CPU effect");
+                (cpu.last_was_texture, cpu.history.frame_number())
+            };
+            assert_eq!(show(&mut instance, 255), (true, 0));
+            assert_eq!(show(&mut instance, 128), (true, 1));
+            shared.device.destroy();
+            // The slots were never written, so they hold zeros.
+            assert_eq!(show(&mut instance, 0), (false, 2));
+            // The same frame again is a repeat.
+            assert_eq!(show(&mut instance, 0), (false, 2));
+            framebuffer.delete();
         }
     }
 
