@@ -1520,6 +1520,7 @@ mod tests {
     /// An effect that only uploads pixels into the output it's offered, as
     /// [`FrameOut::with_pixels`] does, shows them once the frame is presented.
     #[test]
+    #[ignore = "needs an accelerated OpenGL context"]
     fn uploaded_output_is_presented() {
         const SIZE: (u32, u32) = (16, 16);
         let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1569,6 +1570,7 @@ mod tests {
     /// A render that panics on the texture input deletes the instance's surfaces, and its next
     /// frame goes through RAM.
     #[test]
+    #[ignore = "needs an accelerated OpenGL context"]
     fn panic_ends_texture_path() {
         let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
         let _context = current_context();
