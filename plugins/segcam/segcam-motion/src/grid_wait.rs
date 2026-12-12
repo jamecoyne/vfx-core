@@ -3,8 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-/// The longest a render waits for its frame's grid.
-const BOUND: Duration = Duration::from_millis(4);
+/// The longest a render waits for its frame's grid: one frame at 60 Hz. A render whose grid
+/// isn't back by then draws the newest analysis that is, and renders stop waiting for [`PAUSE`].
+const BOUND: Duration = Duration::from_millis(16);
 
 /// How long renders don't wait after a wait timed out or overran the bound.
 const PAUSE: Duration = Duration::from_secs(1);
