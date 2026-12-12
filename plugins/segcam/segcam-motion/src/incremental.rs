@@ -450,6 +450,25 @@ impl IncrementalRenderer {
         number: i64,
         out: &mut ViewMut<C>,
     ) -> Result<(), RenderError> {
+        self.render_once(s, texture, source, count, number, out)?;
+        // A frame that changed since the last render may uncover windows whose room went, after
+        // this render chose the frames to read. The second render cuts them again.
+        if s.mode == OutputMode::Swarm && !source.live() && self.atlas.shows_freed() {
+            self.render_once(s, texture, source, count, number, out)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::render`] without the second render for uncovered windows.
+    fn render_once<C: Depth>(
+        &mut self,
+        s: &RenderSettings,
+        texture: Option<vfx_core::GpuFrame<'_>>,
+        source: &mut dyn FrameSource,
+        count: usize,
+        number: i64,
+        out: &mut ViewMut<C>,
+    ) -> Result<(), RenderError> {
         self.drew_on_gpu = Some(false);
         self.incomplete = false;
         self.source_is_live = source.live();
@@ -752,6 +771,10 @@ impl IncrementalRenderer {
         let faces = &self.analyser.live_faces;
         let unasked = finds_own_faces(&plan) && faces.unasked(number);
         self.incomplete |= plan.live && (faces.request_out() || faces.answer_waiting() || unasked);
+        // A later render also cuts the frames that wait for the atlas to grow, if the source
+        // still holds them.
+        let mut readable = plan.to_analyse.range(oldest_held_frame..);
+        self.incomplete |= plan.live && swarm && readable.any(|f| !self.atlas.cut.contains(f));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(software) = software {
             drawn = drawn.and(software.finish());
@@ -1911,7 +1934,8 @@ impl Analyser {
 #[derive(Default)]
 struct AtlasPlacements {
     frames: BTreeMap<i64, AtlasAllocation>,
-    /// The frames whose tiles were cut on the current drawer, placed or not.
+    /// The frames whose tiles were cut on the current drawer, with room or without it in a
+    /// full atlas. A frame that waits for the atlas to grow isn't one of them.
     cut: BTreeSet<i64>,
     /// Frames before this lost their room when the atlas was full, and aren't drawn.
     evicted_before: Option<i64>,
@@ -1973,6 +1997,11 @@ impl AtlasPlacements {
         visible
     }
 
+    /// Whether the last draw's pile shows a freed frame, whose windows that draw left out.
+    fn shows_freed(&self) -> bool {
+        (self.shown.as_ref()).is_some_and(|shown| !shown.visible.is_disjoint(&self.freed))
+    }
+
     /// Forgets the cut of every freed frame with a tile in `visible`, so the render reads
     /// and cuts it again before it draws.
     fn forget_returning(&mut self, visible: &[PileEntry]) {
@@ -2006,8 +2035,8 @@ impl AtlasPlacements {
     /// Cuts frame `frame`'s tiles into `drawer`'s atlas with `cut_tiles`, a call of
     /// [`Drawer::cut_tiles`] or [`Drawer::cut_tiles_from_texture`]. When the atlas can't
     /// grow, hidden frames give up their room first ([`Self::hidden_to_free`]). With none
-    /// left it evicts the oldest frames, or this one if it is the oldest; a browser's growing
-    /// atlas leaves this frame out. A render that isn't `live` logs the first eviction of the
+    /// left it evicts the oldest frames, or this one if it is the oldest. While a browser's
+    /// atlas grows, the frame stays uncut for a later render. A render that isn't `live` logs the first eviction of the
     /// process.
     fn cut(
         &mut self,
@@ -2032,6 +2061,7 @@ impl AtlasPlacements {
                 return;
             }
             if drawer.atlas_growing() {
+                self.cut.remove(&frame);
                 return;
             }
             if let Some(hidden) = self.hidden_to_free() {
@@ -2370,6 +2400,32 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// A grey frame with bright `rects` of x, y, width and height.
+    fn bright(rects: &[[i32; 4]]) -> Vec<Argb<u8>> {
+        let inside = |i: i32| {
+            rects
+                .iter()
+                .any(|&[x, y, w, h]| (x..x + w).contains(&(i % W)) && (y..y + h).contains(&(i / W)))
+        };
+        let level = |i| if inside(i) { 240 } else { 70 };
+        (0..W * H)
+            .map(|i| Argb {
+                alpha: 255,
+                red: level(i),
+                green: level(i),
+                blue: level(i),
+            })
+            .collect()
+    }
+
+    /// Settings under which each rect of a [`bright`] frame becomes one window.
+    fn bright_windows() -> RenderSettings {
+        RenderSettings {
+            detection_mode: DetectionMode::Threshold,
+            ..swarm_settings()
+        }
     }
 
     /// An instance that draws on the process's device, once it has opened.
@@ -2912,7 +2968,7 @@ mod tests {
 
         /// Live renders from a texture on a hardware adapter's device the test shares, as the
         /// preview gives them, of frames of `size`.
-        struct TextureRenders {
+        pub(super) struct TextureRenders {
             gpu: vfx_core::Gpu,
             input: vfx_core::Frame,
             output: vfx_core::Frame,
@@ -2923,7 +2979,7 @@ mod tests {
         }
 
         impl TextureRenders {
-            fn new(size: (i32, i32)) -> Self {
+            pub(super) fn new(size: (i32, i32)) -> Self {
                 let request = vfx_core::device::DeviceRequest::from_env();
                 let gpu = vfx_core::device::open(&request).expect("a GPU device");
                 assert_ne!(gpu.device.adapter_info().device_type, wgpu::DeviceType::Cpu);
@@ -2952,7 +3008,7 @@ mod tests {
             }
 
             /// Renders `frame` as the next one under `s`, or the last one again when `None`.
-            fn render(
+            pub(super) fn render(
                 &mut self,
                 state: &mut IncrementalRenderer,
                 s: &RenderSettings,
@@ -5040,6 +5096,66 @@ mod tests {
         assert!(dev.lost().is_none(), "the device was lost");
     }
 
+    /// A held picture whose tiles wait for an atlas that grows between renders, as a browser's
+    /// does.
+    mod growing_atlas {
+        use super::*;
+
+        const WINDOW: [i32; 4] = [40, 30, 40, 30];
+
+        #[test]
+        fn held_pixels_stay_incomplete() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let mut state = on_device(slot_context, &dev);
+            let frames = [bright(&[WINDOW])];
+            let render = |state: &mut IncrementalRenderer| {
+                let mut source = OnlyNewestFrame {
+                    frames: &frames,
+                    reads: 0,
+                };
+                let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+                let view = &mut ViewMut::from_pixels(&mut out, W, H);
+                (state.render_frame(&bright_windows(), &mut source, 1, 0, view)).unwrap();
+            };
+            state.drawer.as_mut().unwrap().start_atlas_growth();
+            render(&mut state);
+            assert!(state.atlas.frames.is_empty(), "the full atlas took a tile");
+            assert!(state.report().incomplete, "the picture settled");
+            state.drawer.as_mut().unwrap().finish_atlas_growth();
+            render(&mut state);
+            assert!(state.atlas.frames.contains_key(&0), "the window is missing");
+            assert!(!state.report().incomplete, "the picture never settles");
+        }
+
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn held_texture_stays_incomplete() {
+            let _lock = gpu_test_lock();
+            let mut renders = texture_faces::TextureRenders::new((W, H));
+            let mut state = IncrementalRenderer::default();
+            let s = bright_windows();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            renders.render(&mut state, &s, Some(&bright(&[])));
+            state.drawer.as_mut().unwrap().start_atlas_growth();
+            renders.render(&mut state, &s, Some(&bright(&[WINDOW])));
+            let analysed = |state: &IncrementalRenderer| {
+                (state.kept.get(&1)).is_some_and(|kept| kept.record.tiles.is_some())
+            };
+            while !analysed(&state) {
+                assert!(Instant::now() < deadline, "frame 1 was never analysed");
+                renders.render(&mut state, &s, None);
+            }
+            assert!(state.report().incomplete, "the picture settled");
+            state.drawer.as_mut().unwrap().finish_atlas_growth();
+            while state.report().incomplete {
+                assert!(Instant::now() < deadline, "the picture never settles");
+                renders.render(&mut state, &s, None);
+            }
+            assert!(state.atlas.frames.contains_key(&1), "the window is missing");
+        }
+    }
+
     /// Frames whose tiles are all buried give up their atlas room first.
     mod hidden_frames {
         use super::*;
@@ -5216,6 +5332,60 @@ mod tests {
                 !first.atlas.freed.is_empty() || !second.atlas.freed.is_empty(),
                 "the budget never made a hidden frame give its room up"
             );
+        }
+
+        /// An edit to the frame whose window covers frame 0's.
+        mod edited_cover {
+            use super::*;
+
+            /// Frame 0's window, which [`COVER`]'s hides.
+            const COVERED: [i32; 4] = [4, 30, 20, 40];
+            const COVER: [i32; 4] = [0, 22, 44, 54];
+            /// Windows beside [`COVERED`]'s, each the height of an atlas layer.
+            const BESIDE: [[i32; 4]; 2] = [[34, 20, 50, 58], [100, 20, 50, 58]];
+
+            /// Renders the last of `frames` on `state` and on a new instance with a roomy
+            /// atlas, and returns whether the pictures match.
+            fn matches_roomy(state: &mut IncrementalRenderer, frames: &[Vec<Argb<u8>>]) -> bool {
+                let (s, n) = (bright_windows(), frames.len() - 1);
+                let drawn = render_budgeted(state, &s, frames, n, n).pixels;
+                let expected = render_budgeted(&mut renderer(), &s, frames, n, n).pixels;
+                within_gpu_bound(&drawn, &expected)
+            }
+
+            /// The edited frame needs frame 0's room in the render that uncovers frame 0.
+            #[test]
+            fn larger_windows_match_or_report_full() {
+                let _lock = gpu_test_lock();
+                let (slot_context, dev) = test_device();
+                let mut state = small_atlas(slot_context, &dev, 2);
+                let mut frames = [bright(&[COVERED]), bright(&[COVER]), bright(&[])];
+                for n in 1..=frames.len() {
+                    assert!(matches_roomy(&mut state, &frames[..n]), "before the edit");
+                }
+                assert!(state.atlas.frames.contains_key(&0), "frame 0 has no room");
+                frames[1] = bright(&BESIDE);
+                let matches = matches_roomy(&mut state, &frames);
+                assert!(
+                    matches || state.report().atlas_full,
+                    "a window is missing, unreported"
+                );
+            }
+
+            /// Frame 0 gave its room up before the edit that uncovers it.
+            #[test]
+            fn removed_windows_show_freed_frame() {
+                let _lock = gpu_test_lock();
+                let (slot_context, dev) = test_device();
+                let mut state = small_atlas(slot_context, &dev, 2);
+                let mut frames = [bright(&[COVERED]), bright(&[COVER]), bright(&BESIDE[1..])];
+                for n in 1..=frames.len() {
+                    assert!(matches_roomy(&mut state, &frames[..n]), "before the edit");
+                }
+                assert!(state.atlas.freed.contains(&0), "frame 0 kept its room");
+                frames[1] = bright(&[]);
+                assert!(matches_roomy(&mut state, &frames), "frame 0 is missing");
+            }
         }
     }
 
