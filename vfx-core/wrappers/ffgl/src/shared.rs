@@ -112,9 +112,18 @@ struct SharedDevice {
     instance: ash::Instance,
     physical_device: vk::PhysicalDevice,
     queue_family: u32,
+    /// See [`supports_texture_input`].
+    texture_input: bool,
     /// Held from adding a semaphore to the queue until the submission that carries it, because
     /// instances share this queue and its semaphore lists.
     queue_lock: Mutex<()>,
+}
+
+/// Whether a CPU effect may take its frames as textures on a GPU of this PCI vendor. Only NVIDIA's
+/// may. On any other the effect's input goes through RAM, and its output can still stay on the
+/// GPU.
+fn supports_texture_input(vendor: u32) -> bool {
+    vendor == hal::auxil::db::nvidia::VENDOR
 }
 
 /// Where the device of a GL device LUID stands.
@@ -252,6 +261,7 @@ impl SharedDevice {
             instance,
             physical_device,
             queue_family,
+            texture_input: supports_texture_input(adapter.get_info().vendor),
             queue_lock: Mutex::new(()),
         }))
     }
@@ -947,6 +957,11 @@ impl Interop {
     /// The device both images are on.
     pub fn gpu(&self) -> &Gpu {
         &self.device.gpu
+    }
+
+    /// See [`supports_texture_input`]. Without it, only [`Self::output`] is used.
+    pub fn supports_texture_input(&self) -> bool {
+        self.device.texture_input
     }
 
     fn lock_queue(&self) -> MutexGuard<'_, ()> {
@@ -1949,6 +1964,14 @@ mod tests {
             on_b.no_setup_before.is_none(),
             "a healthy device's slot left it"
         );
+    }
+
+    #[test]
+    fn texture_input_requires_nvidia() {
+        use hal::auxil::db::{amd, intel, nvidia};
+        assert!(supports_texture_input(nvidia::VENDOR));
+        assert!(!supports_texture_input(amd::VENDOR));
+        assert!(!supports_texture_input(intel::VENDOR));
     }
 
     #[test]

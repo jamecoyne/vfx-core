@@ -443,12 +443,12 @@ conversions. Each host also has a harness that runs the effects:
   render a texture on that device as its output (`FrameOut::Texture`), which is shown with no trip
   through RAM. An effect that draws in RAM uploads into it. FFGL passes `FrameIn::Texture` to an
   effect whose `frames_held` is 0, once its shared frames are ready. On macOS the frame is on an
-  IOSurface. On Windows it is in a Vulkan image shared with OpenGL. Before that, and to any other
-  effect, it passes `FrameIn::Pixels`. For a texture frame it compares the whole frame with the
-  last on every frame to detect a repeat exactly. A repeat with unchanged values shows the kept
-  output (`vfx_core::hold`). The effect gets the pixels only when it asks for them. The
-  preview also hands over the input as a texture (`FrameIn::Texture`). It reads the frame back
-  only when the effect asks the source for pixels.
+  IOSurface. On Windows it is in a Vulkan image shared with OpenGL, on NVIDIA GPUs only. Before
+  that, and to any other effect, it passes `FrameIn::Pixels`. For a texture frame it compares the
+  whole frame with the last on every frame to detect a repeat exactly. A repeat with unchanged
+  values shows the kept output (`vfx_core::hold`). The effect gets the pixels only when it asks
+  for them. The preview also hands over the input as a texture (`FrameIn::Texture`). It reads the
+  frame back only when the effect asks the source for pixels.
 - The OpenFX and FFGL bindings are bindgen's output, committed so a build needs neither
   bindgen nor libclang: `vfx-core/wrappers/ofx/src/sys.rs` from the OpenFX 1.5.1 headers, and
   `vfx-core/wrappers/ffgl-common/src/sys.rs` from `FFGL.h` in Resolume's SDK, with its licence.
