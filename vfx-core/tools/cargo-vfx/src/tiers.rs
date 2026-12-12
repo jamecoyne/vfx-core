@@ -18,7 +18,7 @@ pub enum Tier {
 }
 
 /// CI's core crates: plain Rust and wgpu, built and tested on every OS.
-const CORE: [&str; 11] = [
+const CORE: [&str; 12] = [
     "vfx-core",
     "vfx-host",
     "vfx-build",
@@ -27,6 +27,7 @@ const CORE: [&str; 11] = [
     "gaussian-blur",
     "vignette",
     "blend",
+    "content-aware-scale",
     "segcam-motion",
     "segcam-face",
     "cargo-vfx",
@@ -41,7 +42,7 @@ const HARDWARE_GPU_TESTS: [&str; 6] = [
     "texture_on_other_device",
     "texture_output",
 ];
-const HOST_FEATURES: &str = "vfx-chain/ae,vfx-chain/ofx,vfx-chain/ffgl,colour-adjust/ae,colour-adjust/ofx,colour-adjust/ffgl,gaussian-blur/ae,gaussian-blur/ofx,gaussian-blur/ffgl,vignette/ae,vignette/ofx,vignette/ffgl,blend/ae,blend/ofx,blend/ffgl,segcam-motion/ae,segcam-motion/ofx,segcam-motion/ffgl";
+const HOST_FEATURES: &str = "vfx-chain/ae,vfx-chain/ofx,vfx-chain/ffgl,colour-adjust/ae,colour-adjust/ofx,colour-adjust/ffgl,gaussian-blur/ae,gaussian-blur/ofx,gaussian-blur/ffgl,vignette/ae,vignette/ofx,vignette/ffgl,blend/ae,blend/ofx,blend/ffgl,content-aware-scale/ae,content-aware-scale/ofx,content-aware-scale/ffgl,segcam-motion/ae,segcam-motion/ofx,segcam-motion/ffgl";
 const WASM: &str = "wasm32-unknown-unknown";
 
 /// Runs the tier's steps one after another, each logged to `target/checks/NAME.log`.
@@ -143,6 +144,7 @@ fn full(root: &Path, logs: &Path) -> Vec<(String, Command)> {
             "gaussian-blur",
             "vignette",
             "blend",
+            "content-aware-scale",
             "segcam-motion",
         ]);
         steps.push(("tests-wrappers".into(), test(&WRAPPERS, &[])));
