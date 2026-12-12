@@ -57,6 +57,10 @@ F3 holds a kept render in an editing host to what a fresh render gives.
   tolerance (`GRID_MEAN_TOLERANCE`, `GRID_OUTLIER_SHARE` and `COLOUR_TOLERANCE` in
   `incremental.rs`) that frame vouches for everything kept, and nothing kept is read again to
   check it.
+- A frame that a stream read vouches alone only for what that stream read. If the render also
+  depends on frames read before the stream began, it reads the oldest of them and compares it
+  too. When that one is unchanged, later renders don't read it again. When it has changed, the
+  render checks everything. A pause soon after a play or a seek costs this one read.
 - A render of the frame after the last render's, with no record of its own, takes the records
   as holding when that render did. This covers the first new frame of a play from a pause. A
   jump checks. An edit upstream that the host renders no frame for before this render is then

@@ -30,7 +30,8 @@ one, plus **Trail frames** minus one in Swarm, plus what the analysis rate adds 
 `src/incremental.rs` keeps each frame's grid, motion and tiles until they age out, with the mean
 colour of 16 by 9 blocks of the pixels it read. A render that isn't a stream first compares the
 current frame with what it kept of it. Unchanged within the tolerance, that frame vouches for
-everything kept, and nothing else is read to check it. Changed, the render checks every frame it
+everything kept, and nothing else is read to check it. If a stream read that frame, the render also
+compares one frame from before the stream, once. Changed, the render checks every frame it
 depends on the same way, and only frames that changed are analysed again, with the motion and tiles
 that depend on them. An edit of earlier frames alone isn't seen while the current frame vouches.
 

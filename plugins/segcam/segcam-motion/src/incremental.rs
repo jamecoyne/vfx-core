@@ -202,6 +202,9 @@ struct KeptFrame {
     /// The frame's pixels were read and its grid is theirs. A live source that numbers each
     /// frame once sets it without [`Self::colour`], so a later check finds the frame changed.
     read: bool,
+    /// The stream that read the pixels ([`IncrementalRenderer::current_stream`]). `None` when
+    /// another render read them, or compared the records from before that stream since.
+    read_by_stream: Option<u64>,
     /// The colour of the pixels read, which [`unchanged`] compares beside the grid.
     colour: ColourBlocks,
     /// Under a fetch budget, an earlier frame its analysis used has changed
@@ -240,6 +243,10 @@ pub struct IncrementalRenderer {
     /// The frame of the last render, when that render took every kept record as unchanged: a
     /// stream, or a render its frame vouched for. The render of the frame after it does the same.
     records_held_at: Option<i64>,
+    /// How many streams the source has begun, which numbers them.
+    streams_begun: u64,
+    /// The stream the last render was part of, by the source's word ([`FrameSource::fixed`]).
+    current_stream: Option<u64>,
     /// The budgeted render where the current run of changes was found.
     /// Frames checked before it are read oldest first with those to rebuild,
     /// so no frame is redone from an unchecked background frame.
@@ -592,7 +599,7 @@ impl IncrementalRenderer {
         }
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));
-        self.compare_current_frame::<C>(&mut plan, source);
+        let older_record_changed = self.compare_current_frame::<C>(&mut plan, source);
         if !plan.live || !s.faces.any() {
             self.analyser.live_faces.forget();
         }
@@ -656,7 +663,7 @@ impl IncrementalRenderer {
             self.atlas.forget_returning(&visible);
         }
         let (mut checks, mut deferred) = (BTreeSet::new(), Vec::new());
-        let (mut all_verified, mut changed) = (false, false);
+        let (mut all_verified, mut changed) = (false, older_record_changed);
         let frames_to_read = match plan.fetch_budget {
             None if plan.fixed => {
                 self.frames_to_read(s, plan.window_start, number, oldest_held_frame)
@@ -1166,37 +1173,47 @@ impl IncrementalRenderer {
     /// - a current frame with no record vouches when it is the frame after the last render's and
     ///   that render took the records as holding ([`Self::records_held_at`]), as the first new
     ///   frame of a play from a pause is. After a jump it doesn't.
+    ///
+    /// A frame that a stream read can't vouch alone for records from before that stream, because
+    /// an edit may have come between them. The oldest of those frames is read and compared too.
+    /// Returns whether that one changed.
     fn compare_current_frame<C: Depth>(
         &mut self,
         plan: &mut RenderPlan<'_>,
         source: &mut dyn FrameSource,
-    ) {
+    ) -> bool {
+        self.current_stream = plan.fixed.then(|| {
+            self.current_stream.unwrap_or_else(|| {
+                self.streams_begun += 1;
+                self.streams_begun
+            })
+        });
         if plan.numbers_identify_frames {
             let newest_read = self.kept.iter().rev().find(|(_, k)| k.read);
             if newest_read.is_some_and(|(&newest, _)| plan.number < newest) {
                 self.clear_history();
             }
-            return;
+            return false;
         }
-        let matches = self
-            .kept
-            .get(&plan.number)
-            .filter(|kept| kept.read)
-            .map(|kept| {
-                let mut matches = false;
-                source.with_frame((plan.number - plan.window_start) as usize, &mut |image| {
-                    if let Some(view) = image.and_then(C::view) {
-                        let grid = downsample(&view, plan.s.grid_width);
-                        let colour = ColourBlocks::of(&view, plan.s.grid_width);
-                        matches = unchanged(kept, &grid, &colour);
-                    }
-                });
-                matches
-            });
+        let matches = self.matches_record::<C>(plan, source, plan.number);
         let stream = plan.fixed;
+        let mut older_record_changed = false;
+        if !stream
+            && matches == Some(true)
+            && let Some(older) = self.record_before_stream(plan)
+        {
+            // This fetch counts against the render's budget.
+            plan.fetch_budget = plan.fetch_budget.map(|b| b.saturating_sub(1).max(1));
+            older_record_changed = self.matches_record::<C>(plan, source, older) != Some(true);
+            if !older_record_changed {
+                for (_, kept) in self.kept.range_mut(plan.window_start..=plan.number) {
+                    kept.read_by_stream = None;
+                }
+            }
+        }
         match (plan.fixed, matches) {
             (true, Some(false)) => self.clear_history(),
-            (false, Some(true)) => plan.fixed = true,
+            (false, Some(true)) => plan.fixed = !older_record_changed,
             (false, None) => plan.fixed = self.records_held_at == Some(plan.number - 1),
             _ => {}
         }
@@ -1205,6 +1222,37 @@ impl IncrementalRenderer {
             self.last_unfixed_render = 0;
         }
         self.records_held_at = plan.fixed.then_some(plan.number);
+        older_record_changed
+    }
+
+    /// Reads `frame` and returns whether it is [`unchanged`] from its record, or `None` without
+    /// reading it when its pixels were never read.
+    fn matches_record<C: Depth>(
+        &self,
+        plan: &RenderPlan<'_>,
+        source: &mut dyn FrameSource,
+        frame: i64,
+    ) -> Option<bool> {
+        let kept = self.kept.get(&frame).filter(|kept| kept.read)?;
+        let mut matches = false;
+        source.with_frame((frame - plan.window_start) as usize, &mut |image| {
+            if let Some(view) = image.and_then(C::view) {
+                let grid = downsample(&view, plan.s.grid_width);
+                let colour = ColourBlocks::of(&view, plan.s.grid_width);
+                matches = unchanged(kept, &grid, &colour);
+            }
+        });
+        Some(matches)
+    }
+
+    /// The oldest frame in `plan`'s window that was read outside the stream that read the
+    /// current frame, or `None` when no stream read the current frame.
+    fn record_before_stream(&self, plan: &RenderPlan<'_>) -> Option<i64> {
+        let stream = self.kept.get(&plan.number)?.read_by_stream?;
+        self.kept
+            .range(plan.window_start..plan.number)
+            .find(|(_, kept)| kept.read && kept.read_by_stream != Some(stream))
+            .map(|(&frame, _)| frame)
     }
 
     /// Whether a finished detection waits while the current frame's analysis is already kept, in
@@ -1278,6 +1326,7 @@ impl IncrementalRenderer {
         }
         let kept = self.kept.entry(frame).or_default();
         (kept.record.grid, kept.colour, kept.read) = (Some(grid), colour, true);
+        kept.read_by_stream = self.current_stream;
         verify && read_before
     }
 
@@ -4698,6 +4747,71 @@ mod tests {
         }
     }
 
+    /// Streams up to frame 13, edits every frame, then renders 14 in the same stream and
+    /// repeats it, as the OpenFX replay `late_step_back` does. Returns the frames whose last
+    /// render differs from a fresh render. The stream's own render of 14 may differ, because
+    /// a stream doesn't check earlier frames.
+    fn differing_after_edit_in_stream(budget: Option<usize>) -> Vec<usize> {
+        let s = swarm_settings();
+        let mut frames: Vec<_> = (0..32).map(|f| crossing()[f % 14].clone()).collect();
+        let needed = crate::previous_frames_needed(&s) as usize;
+        let render =
+            |state: &mut IncrementalRenderer, frames: &[Vec<Argb<u8>>], n: usize, fixed: bool| {
+                let clip = &frames[n.saturating_sub(needed)..=n];
+                let mut source = Steps {
+                    frames: clip,
+                    fixed,
+                    budget,
+                };
+                let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+                let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+                state
+                    .render_frame(&s, &mut source, clip.len(), n as i64, out)
+                    .unwrap();
+                pixels
+            };
+        let mut state = renderer();
+        for n in 6..=23 {
+            render(&mut state, &frames, n, n > 7);
+        }
+        for n in 10..=13 {
+            render(&mut state, &frames, n, n > 11);
+        }
+        assert!(
+            !state.kept.contains_key(&14),
+            "the step back to 10 left 14 a record"
+        );
+        invert_red(&mut frames);
+        let order = [
+            (14, true),
+            (14, false),
+            (14, false),
+            (16, false),
+            (15, false),
+        ];
+        let mut last_renders = BTreeMap::new();
+        for (n, fixed) in order {
+            last_renders.insert(n, render(&mut state, &frames, n, fixed));
+            assert!(state.kept.contains_key(&12), "{n} cleared the history");
+        }
+        last_renders
+            .into_iter()
+            .filter(|(n, got)| *got != render(&mut renderer(), &frames, *n, false))
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    #[test]
+    fn repeat_after_edit_in_stream_matches_cold_render() {
+        assert_eq!(differing_after_edit_in_stream(None), [0usize; 0]);
+    }
+
+    #[test]
+    fn budgeted_repeat_after_edit_in_stream_matches_cold_render() {
+        // More than the frames a render reads, as OpenFX's budget is at 320 x 180.
+        assert_eq!(differing_after_edit_in_stream(Some(64)), [0usize; 0]);
+    }
+
     /// Of single steps through a clip, one of them not taken as a stream, then
     /// a step over a frame, the renders that differ from a fresh render.
     fn differing_renders_after_step_over(budget: Option<usize>) -> Vec<usize> {
@@ -5685,6 +5799,20 @@ mod tests {
             let mut state = played(&frames, n);
             let (_, earlier) = render_held(&mut state, &frames, n, false);
             assert!(earlier.is_empty(), "read {earlier:?}");
+        }
+
+        /// A pause in a stream that began after some of the trail was read compares one frame
+        /// from before the stream, once.
+        #[test]
+        fn pause_after_short_play_reads_one_kept() {
+            let frames = crossing();
+            let n = frames.len() - 1;
+            let mut state = played(&frames, n - 2);
+            render_held(&mut state, &frames, n - 2, false);
+            render_held(&mut state, &frames, n - 1, false);
+            render_held(&mut state, &frames, n, true);
+            let reads = [(); 2].map(|()| render_held(&mut state, &frames, n, false).1.len());
+            assert_eq!(reads, [1, 0]);
         }
 
         /// A stop onto a frame with no record checks; the pause on it after reads nothing kept.
