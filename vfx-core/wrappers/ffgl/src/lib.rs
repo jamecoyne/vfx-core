@@ -12,9 +12,9 @@
 //!
 //! CPU effects: the texture is read back as ARGB bytes into a history of recent frames
 //! (FFGL hands over one frame at a time), rendered on the CPU and uploaded again. Host
-//! time running backwards starts the history over. On macOS and Windows an effect whose
-//! `frames_held` is 0 gets the frame as a texture on the device it draws on, and its pixels
-//! are read only when it asks for them (see `live_input`).
+//! time running backwards starts the history over. On macOS, and on Windows with an NVIDIA GPU,
+//! an effect whose `frames_held` is 0 gets the frame as a texture on the device it draws on,
+//! and its pixels are read only when it asks for them (see `live_input`).
 
 mod argb_transfer;
 #[cfg(target_os = "windows")]
@@ -710,8 +710,8 @@ unsafe fn process_frame(instance: &mut Instance, args: *const ProcessOpenGLStruc
 /// frame was drawn. If the effect can't draw, the host's input is drawn in its place.
 ///
 /// The effect gets the frame as a texture when its `frames_held` is 0 and the shared frames
-/// are set up (macOS and Windows). Its pixels are then read only if it asks for them. In every
-/// other case the frame is read back and goes into the history as ARGB bytes.
+/// are set up (macOS, and Windows on an NVIDIA GPU). Its pixels are then read only if it asks
+/// for them. In every other case the frame is read back and goes into the history as ARGB bytes.
 unsafe fn process_cpu(
     instance: &mut Instance,
     args: &ProcessOpenGLStruct,
@@ -774,7 +774,8 @@ unsafe fn process_cpu(
     #[cfg(target_os = "macos")]
     let texture_input = interop.filter(|_| frames_held == 0);
     #[cfg(target_os = "windows")]
-    let texture_input = interop.filter(|_| frames_held == 0);
+    let texture_input =
+        interop.filter(|interop| frames_held == 0 && interop.supports_texture_input());
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let texture_input: Option<()> = None;
     // A texture input is compared whole with the last one, so a repeat is known exactly.

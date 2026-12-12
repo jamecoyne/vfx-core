@@ -53,7 +53,9 @@ host's framebuffer like a GPU effect's, with no readback. A render the effect dr
 CPU is uploaded into the texture.
 
 A CPU effect whose `frames_held` is 0 also gets the frame as a texture
-(`FrameIn::Texture`), on macOS and Windows. On Windows the host's texture is drawn into
+(`FrameIn::Texture`), on macOS and on Windows when the host's OpenGL runs on an NVIDIA GPU.
+With any other GPU on Windows the input goes through RAM and the output stays on the GPU.
+For the texture input on Windows, the host's texture is drawn into
 an 8 bit shared image and copied into a frame the effect samples. The frame's pixels are
 read back only when the effect asks for them. A compute pass compares the shared image with
 the last frame's copy texel by texel before the copy, and one flag is read back. So a frame

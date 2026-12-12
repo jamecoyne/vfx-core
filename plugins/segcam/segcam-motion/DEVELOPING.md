@@ -133,7 +133,8 @@ windows (the **Live windows** option, windows showing the current frame).
 On macOS the frame comes in through an IOSurface. A wait that runs out draws frame n - 1's
 analysis.
 
-On Windows the frame is drawn into an 8 bit Vulkan image shared with OpenGL. A wait that runs out
+On Windows this needs Resolume's OpenGL on an NVIDIA GPU. With any other GPU every frame comes in
+through RAM. The frame is drawn into an 8 bit Vulkan image shared with OpenGL. A wait that runs out
 draws frame n - 1's or frame n - 2's analysis, which of the two differing from frame to frame. A
 frame that goes through RAM shows its own analysis. Frames go through RAM for a minute after a
 present that timed out. While a lost device is replaced, the source frame is shown.
@@ -331,7 +332,8 @@ FFGL's premultiplied ARGB.
 
 That holds for frames through RAM (`VFX_FFGL_PATH=ram`). It holds for a texture input too, with
 the grid wait at a second (`SEGCAM_GRID_WAIT=1000`), so each render draws its own analysis. On
-Windows the mini host also checks that the plugin's log says every frame went in as a texture.
+Windows the mini host also checks that the plugin's log says every frame went in as a texture, so
+run it with OpenGL on an NVIDIA GPU.
 Without the wait a texture input shows an earlier analysis. On macOS that is always the frame
 before's, so the swarm is also compared with the CLI's frame before. On Windows it differs from
 run to run, so that comparison runs on macOS only.

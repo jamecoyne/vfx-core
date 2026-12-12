@@ -25,7 +25,8 @@ def sequence(width, height, count):
     return bytes(frames)
 
 
-#: Where the host's frame reaches segcam as a texture unless VFX_FFGL_PATH=ram is set.
+#: Where the host's frame reaches segcam as a texture unless VFX_FFGL_PATH=ram is set. On Windows
+#: that needs OpenGL on an NVIDIA GPU.
 TEXTURE_INPUT = sys.platform in ("darwin", "win32")
 #: Where a render without the grid wait always shows the frame before's analysis. On Windows
 #: it shows this frame's, the frame before's or an older one, differently in every run.
