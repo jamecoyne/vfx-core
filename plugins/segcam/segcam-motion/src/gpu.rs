@@ -457,6 +457,11 @@ impl Drawer {
         }
     }
 
+    /// Widens the tile atlas so a tile `canvas_width` wide fits.
+    pub(crate) fn fit_tile_atlas(&mut self, canvas_width: u32) {
+        self.pass.fit_tile_atlas(canvas_width);
+    }
+
     /// Whether the atlas is waiting for the GPU to answer a request to grow (browsers).
     pub(crate) fn atlas_growing(&self) -> bool {
         self.pass.atlas_growing()

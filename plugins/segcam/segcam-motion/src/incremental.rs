@@ -498,6 +498,11 @@ impl IncrementalRenderer {
             self.clear_history();
             self.history_format = Some(history_format);
         }
+        if s.mode == OutputMode::Swarm
+            && let Some(drawer) = self.drawer.as_mut()
+        {
+            drawer.fit_tile_atlas(w.unsigned_abs());
+        }
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));
         let current_hash = self.check_for_restart(&plan, source);
@@ -552,6 +557,13 @@ impl IncrementalRenderer {
         let swarm = s.mode == OutputMode::Swarm;
         if swarm {
             self.pin_unreadable_frames(s, plan.window_start, number, oldest_held_frame);
+            // A frame whose room went while hidden and that shows again, as on a step back,
+            // is read and cut again before this render draws it.
+            let (w, h) = plan.canvas;
+            let pile = build_pile(&self.kept, s, count, number, w, h);
+            let visible: Vec<PileEntry> = pile.visible_entries().collect();
+            self.atlas.note_shown(number, &visible);
+            self.atlas.forget_returning(&visible);
         }
         let (mut checks, mut deferred) = (BTreeSet::new(), Vec::new());
         let (mut all_verified, mut changed) = (false, false);
@@ -934,8 +946,7 @@ impl IncrementalRenderer {
                     });
                 }
             }
-            visible.extend(pile.visible_entries());
-            self.atlas.remove_evicted(&mut visible);
+            visible = self.atlas.drawn_windows(number, &pile);
             self.atlas.retain_analysed(&plan.to_analyse);
         }
         let windows = visible.iter().filter_map(|p| {
@@ -1562,8 +1573,7 @@ impl IncrementalRenderer {
         let mut visible: Vec<PileEntry> = Vec::new();
         if marks.is_none() {
             let pile = build_pile(&self.kept, s, count, number, w, h);
-            visible.extend(pile.visible_entries());
-            self.atlas.remove_evicted(&mut visible);
+            visible = self.atlas.drawn_windows(number, &pile);
             self.atlas
                 .retain_analysed(&frames_to_analyse(s, number, window_start));
         }
@@ -1885,9 +1895,74 @@ struct AtlasPlacements {
     cut: BTreeSet<i64>,
     /// Frames before this lost their room when the atlas was full, and aren't drawn.
     evicted_before: Option<i64>,
+    /// The last render's visible frames.
+    shown: Option<ShownFrames>,
+    /// Cut frames whose room went while none of their tiles was visible.
+    freed: BTreeSet<i64>,
+}
+
+/// The frames of one render's pile, as [`AtlasPlacements::note_shown`] noted them.
+struct ShownFrames {
+    number: i64,
+    /// Frames with a visible tile.
+    visible: BTreeSet<i64>,
+    /// Frames after `number` that had room, which a pile up to `number` never holds.
+    later: BTreeSet<i64>,
+    /// Frames cut since the note. The pile was noted before they had tiles, so it can't
+    /// tell whether they show.
+    cut_since: BTreeSet<i64>,
 }
 
 impl AtlasPlacements {
+    /// Notes the frames with a visible tile in render `number`'s pile, `visible`. A frame
+    /// with room and no tile in `visible` is hidden. When a cut needs room, hidden frames
+    /// after `number` go first (left from a seek back), then those before it.
+    fn note_shown(&mut self, number: i64, visible: &[PileEntry]) {
+        self.shown = Some(ShownFrames {
+            number,
+            visible: visible.iter().map(|p| p.frame).collect(),
+            later: self.frames.range(number + 1..).map(|(&f, _)| f).collect(),
+            cut_since: BTreeSet::new(),
+        });
+    }
+
+    /// The next hidden frame to give up its room: the oldest of those after the noted
+    /// render, then the oldest before it. A frame cut since the note is never hidden.
+    fn hidden_to_free(&self) -> Option<i64> {
+        let shown = self.shown.as_ref()?;
+        let hidden = |f: &i64| {
+            self.frames.contains_key(f)
+                && !shown.visible.contains(f)
+                && !shown.cut_since.contains(f)
+        };
+        let later = shown.later.iter().copied().find(hidden);
+        later.or_else(|| {
+            self.frames
+                .range(..shown.number)
+                .map(|(&f, _)| f)
+                .find(hidden)
+        })
+    }
+
+    /// The windows of `pile` that render `number` draws: its visible tiles less those of
+    /// evicted frames. Notes them for [`Self::hidden_to_free`].
+    fn drawn_windows<'a>(&mut self, number: i64, pile: &Pile<'a>) -> Vec<PileEntry<'a>> {
+        let mut visible = pile.visible_entries().collect();
+        self.remove_evicted(&mut visible);
+        self.note_shown(number, &visible);
+        visible
+    }
+
+    /// Forgets the cut of every freed frame with a tile in `visible`, so the render reads
+    /// and cuts it again before it draws.
+    fn forget_returning(&mut self, visible: &[PileEntry]) {
+        for p in visible {
+            if self.freed.remove(&p.frame) {
+                self.cut.remove(&p.frame);
+            }
+        }
+    }
+
     /// Removes from `visible` the windows of evicted frames. Once none are visible, the
     /// eviction ends.
     fn remove_evicted(&mut self, visible: &mut Vec<PileEntry>) {
@@ -1905,12 +1980,14 @@ impl AtlasPlacements {
     fn retain_analysed(&mut self, analysed: &BTreeSet<i64>) {
         self.frames.retain(|f, _| analysed.contains(f));
         self.cut.retain(|f| analysed.contains(f));
+        self.freed.retain(|f| analysed.contains(f));
     }
 
     /// Cuts frame `frame`'s tiles into `drawer`'s atlas with `cut_tiles`, a call of
-    /// [`Drawer::cut_tiles`] or [`Drawer::cut_tiles_from_texture`]. With the atlas full it
-    /// evicts the oldest frames, or this one if it is the oldest; a browser's growing atlas
-    /// leaves this frame out. A render that isn't `live` logs the first eviction of the
+    /// [`Drawer::cut_tiles`] or [`Drawer::cut_tiles_from_texture`]. When the atlas can't
+    /// grow, hidden frames give up their room first ([`Self::hidden_to_free`]). With none
+    /// left it evicts the oldest frames, or this one if it is the oldest; a browser's growing
+    /// atlas leaves this frame out. A render that isn't `live` logs the first eviction of the
     /// process.
     fn cut(
         &mut self,
@@ -1922,6 +1999,10 @@ impl AtlasPlacements {
         static REPORTED_FULL: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         self.cut.insert(frame);
+        self.freed.remove(&frame);
+        if let Some(shown) = &mut self.shown {
+            shown.cut_since.insert(frame);
+        }
         if self.evicted_before.is_some_and(|kept| frame < kept) {
             return;
         }
@@ -1932,6 +2013,11 @@ impl AtlasPlacements {
             }
             if drawer.atlas_growing() {
                 return;
+            }
+            if let Some(hidden) = self.hidden_to_free() {
+                self.frames.remove(&hidden);
+                self.freed.insert(hidden);
+                continue;
             }
             if !live && !REPORTED_FULL.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 eprintln!(
@@ -4771,6 +4857,185 @@ mod tests {
         assert!(filled, "the atlas never filled");
         assert_eq!(drawn(&state), frames.len() as u64, "a render left the GPU");
         assert!(dev.lost().is_none(), "the device was lost");
+    }
+
+    /// Frames whose tiles are all buried give up their atlas room first.
+    mod hidden_frames {
+        use super::*;
+
+        /// Two tiles at most, so older frames go hidden while they are still in the trail.
+        fn two_tiles() -> RenderSettings {
+            RenderSettings {
+                max_tiles: 2,
+                ..swarm_settings()
+            }
+        }
+
+        /// An instance on `dev` whose tile atlas stops at `layers` layers of 64 x 64.
+        fn small_atlas(
+            slot_context: &'static gpu::SlotContext,
+            dev: &Arc<gpu::GpuContext>,
+            layers: u32,
+        ) -> IncrementalRenderer {
+            let mut drawer = gpu::Drawer::new(dev.clone()).unwrap();
+            drawer.limit_tile_atlas(64, layers);
+            let mut state = renderer_in(slot_context);
+            state.use_drawer(drawer);
+            state
+        }
+
+        /// Steps back inside the trail after hidden frames gave their room up, far enough that
+        /// frames buried by the later ones show again.
+        #[test]
+        fn step_back_redraws_freed_frames() {
+            assert_draws_like_roomy_atlas((0..=13).chain([12, 11, 10]));
+        }
+
+        /// Seeks back inside the trail, where the frames after the seek hold the room.
+        #[test]
+        fn seek_back_frees_later_frames() {
+            assert_draws_like_roomy_atlas((0..=13).chain([6, 7]));
+        }
+
+        /// Renders the frames of `order` with an atlas that must free hidden frames and with a
+        /// roomy one, and asserts the pictures match and no visible frame lost its room.
+        fn assert_draws_like_roomy_atlas(order: impl Iterator<Item = usize>) {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = own_device();
+            let frames = crossing();
+            let s = two_tiles();
+            let mut small = small_atlas(slot_context, &dev, 2);
+            let mut roomy = renderer();
+            let mut freed_any = false;
+            for f in order {
+                let a = render_budgeted(&mut small, &s, &frames, f, 2).pixels;
+                let b = render_budgeted(&mut roomy, &s, &frames, f, 2).pixels;
+                assert!(
+                    within_gpu_bound(&a, &b),
+                    "frame {f} is off the roomy atlas's"
+                );
+                freed_any |= !small.atlas.freed.is_empty();
+            }
+            assert!(freed_any, "no hidden frame gave its room up");
+            assert_eq!(
+                small.atlas.evicted_before, None,
+                "a visible frame lost its room"
+            );
+        }
+
+        /// A cold render cuts the whole trail before it draws. With a small atlas it matches a
+        /// roomy atlas's render or reports the atlas full.
+        #[test]
+        fn cold_render_matches_roomy_or_reports_full() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = own_device();
+            let frames = crossing();
+            let s = swarm_settings();
+            let n = frames.len() - 1;
+            let expected = render_budgeted(&mut renderer(), &s, &frames, n, frames.len()).pixels;
+            let mut matched = Vec::new();
+            for layers in 1..=8 {
+                let mut small = small_atlas(slot_context, &dev, layers);
+                let drawn = render_budgeted(&mut small, &s, &frames, n, frames.len()).pixels;
+                let matches = within_gpu_bound(&drawn, &expected);
+                let full = small.report().atlas_full;
+                assert!(
+                    matches || full,
+                    "{layers} layers differ from the roomy atlas render, unreported"
+                );
+                if matches && !full {
+                    matched.push(layers);
+                }
+            }
+            assert!(!matched.is_empty(), "every atlas size reported full");
+        }
+
+        /// Renders every frame of the clip as a live source hands it over, once on `state`
+        /// and once on a roomy atlas, and calls `check` with each frame's two pictures.
+        fn render_live(
+            state: &mut IncrementalRenderer,
+            mut check: impl FnMut(&IncrementalRenderer, usize, &[Argb<u8>], &[Argb<u8>]),
+        ) {
+            let frames = crossing();
+            let s = two_tiles();
+            let mut roomy = renderer();
+            let needed = crate::previous_frames_needed(&s) as usize;
+            let mut history = vfx_core::cpu::History::<u8>::default();
+            history.resize(W, H);
+            let mut drawn = vec![Argb::<u8>::default(); (W * H) as usize];
+            let mut expected = drawn.clone();
+            for (n, frame) in frames.iter().enumerate() {
+                history.push_slot(needed, 1).copy_from_slice(frame);
+                let count = history.len();
+                for (renderer, out) in [(&mut *state, &mut drawn), (&mut roomy, &mut expected)] {
+                    let view = &mut ViewMut::from_pixels(out, W, H);
+                    renderer
+                        .render_frame(&s, &mut history, count, n as i64, view)
+                        .unwrap();
+                }
+                check(state, n, &drawn, &expected);
+            }
+        }
+
+        /// A live render at the atlas's limit gives up hidden frames' room.
+        #[test]
+        fn live_render_frees_hidden_frames() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = own_device();
+            let mut state = small_atlas(slot_context, &dev, 2);
+            let mut freed_any = false;
+            render_live(&mut state, |state, _, _, _| {
+                freed_any |= !state.atlas.freed.is_empty();
+            });
+            assert!(freed_any, "no hidden frame gave its room up");
+        }
+
+        /// A live render at the atlas's limit draws what a roomy atlas draws.
+        #[test]
+        fn live_render_matches_roomy_atlas() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = own_device();
+            let mut state = small_atlas(slot_context, &dev, 2);
+            render_live(&mut state, |_, n, drawn, expected| {
+                assert!(
+                    within_gpu_bound(drawn, expected),
+                    "frame {n} differs from the roomy atlas render"
+                );
+            });
+        }
+
+        /// Two instances on one device share its budget: hidden frames give room up, and the
+        /// visible windows of both stay.
+        #[test]
+        fn instances_share_budget() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = own_device();
+            let frames = crossing();
+            let s = two_tiles();
+            let mut first = small_atlas(slot_context, &dev, 64);
+            let mut second = small_atlas(slot_context, &dev, 64);
+            let budget = dev.swarm.tile_budget();
+            let limit = budget.held() + 4 * 64 * 64 * 4;
+            budget.set_limit(limit);
+            let mut roomy = renderer();
+            for f in 0..frames.len() {
+                let expected = render_budgeted(&mut roomy, &s, &frames, f, 2).pixels;
+                for state in [&mut first, &mut second] {
+                    let drawn = render_budgeted(state, &s, &frames, f, 2).pixels;
+                    assert!(
+                        within_gpu_bound(&drawn, &expected),
+                        "frame {f} lost windows"
+                    );
+                }
+                assert!(budget.held() <= limit, "{} of {limit} held", budget.held());
+            }
+            assert_eq!(first.atlas.evicted_before, None);
+            assert_eq!(second.atlas.evicted_before, None);
+            assert!(
+                !first.atlas.freed.is_empty() || !second.atlas.freed.is_empty(),
+                "the budget never made a hidden frame give its room up"
+            );
+        }
     }
 
     mod budget {
