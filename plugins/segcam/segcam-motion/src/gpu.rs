@@ -345,7 +345,8 @@ pub(crate) fn test_slot_context() -> &'static SlotContext {
     test_slot_context_on(test_slot())
 }
 
-/// Makes a [`SlotContext`] on a slot of its own, for a test that loses the device.
+/// Makes a [`SlotContext`] on a slot of its own, for a test that loses the device or makes it
+/// report errors.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn unshared_slot_context() -> &'static SlotContext {
     let slot = Box::leak(Box::new(DeviceSlot::new(vfx_core::device::open)));
