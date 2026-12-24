@@ -857,7 +857,9 @@ mod tests {
         assert_eq!(receiver.source_name(), "Syphon: Test: upright");
         let target = Frame::new(&gpu, SIZE.0, SIZE.1, crate::effects::FRAME_FORMAT);
         receiver.draw(&gpu, &target);
-        let shown = vfx_core::Readback::new(&gpu, &target).read_f32(&gpu, &target);
+        let shown = vfx_core::Readback::new(&gpu, &target)
+            .read_f32(&gpu, &target)
+            .unwrap();
         for row in 0..SIZE.1 {
             for x in 0..SIZE.0 {
                 let at = ((row * SIZE.0 + x) * 4) as usize;

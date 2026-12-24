@@ -6,10 +6,14 @@
 //! Multi-Frame Rendering several renders run at once, and each one gets its own. The CPU
 //! path fills the lease's frames from RAM; the GPU-native paths fill them on the GPU.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 
 use vfx_core::wgpu;
-use vfx_core::{Context, DeviceFaults, Effect, Frame, Gpu, ParamValues, Processor, Readback};
+use vfx_core::{
+    Context, DeviceFaults, Effect, Frame, Gpu, ParamValues, PollFailure, Processor, Readback,
+    ReadbackError, RenderError,
+};
 
 /// Render format. Float keeps HDR values intact; hosts convert 8- and 16-bit pixels.
 pub const FRAME_FORMAT: vfx_core::wgpu::TextureFormat = vfx_core::wgpu::TextureFormat::Rgba32Float;
@@ -119,38 +123,98 @@ pub struct Job<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 const SOFTWARE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Why [`run`] failed.
+/// The effect's render panicked.
 #[derive(Debug, thiserror::Error)]
-pub enum RunError {
-    /// One of the render's calls caused a validation error.
-    #[error(transparent)]
-    Validation(#[from] wgpu::Error),
-    /// On a software adapter, other draws held the process's software draw lock.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[error(transparent)]
-    SoftwareLock(#[from] vfx_core::device::LockTimeout),
-}
+#[error("the render panicked")]
+struct RenderPanicked;
 
 /// Renders `job` on `gpu`, with what was prepared under the pool key `device`. On a
 /// software adapter it holds the process's software draw lock until the readback is done.
-pub fn run(gpu: &Gpu, device: usize, job: &Job) -> Result<Vec<f32>, RunError> {
+pub fn run(gpu: &Gpu, device: usize, job: &Job) -> Result<Vec<f32>, RenderError> {
     #[cfg(not(target_arch = "wasm32"))]
-    let _software = vfx_core::device::software_draw_lock(&gpu.device, SOFTWARE_LOCK_TIMEOUT)?;
-    Ok(checked(gpu, || render_pixels(gpu, device, job))?)
+    let _software = vfx_core::device::software_draw_lock(&gpu.device, SOFTWARE_LOCK_TIMEOUT)
+        .map_err(|e| RenderError::Internal(Box::new(e)))?;
+    let rendered = catch_unwind(AssertUnwindSafe(|| {
+        checked(gpu, || render_pixels(gpu, device, job))
+    }));
+    let error = match rendered {
+        Ok(Ok(Ok(pixels))) => return Ok(pixels),
+        Ok(Ok(Err(error))) => error.into(),
+        Ok(Err(error)) => error.into(),
+        Err(_) => RenderError::Internal(Box::new(RenderPanicked)),
+    };
+    // Work on a lost device can panic before wgpu reports the loss.
+    let polled = vfx_core::poll_device(&gpu.device, wgpu::PollType::Poll);
+    if matches!(polled, Err(PollFailure::DeviceLost)) || gpu.faults().lost().is_some() {
+        return Err(RenderError::DeviceLost);
+    }
+    Err(error)
 }
 
-/// Runs `render` in a validation error scope and fails with the first error its calls made.
-/// The scope belongs to this thread, so another render's error doesn't fail this one.
+/// Why [`render_for_editor`] has no pixels.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, thiserror::Error)]
+pub enum EditorError {
+    #[error(transparent)]
+    Render(RenderError),
+    /// There is no device, and an earlier render in this outage already waited and timed out.
+    /// The host reports an outage once.
+    #[error(transparent)]
+    StillNoDevice(RenderError),
+}
+
+/// Renders `job` on the core slot's device. If that fails because there is no device, it waits for
+/// the slot's next one ([`crate::wait_for_next_device`]) and renders once more. On an error the
+/// host has to fail its render, because the frame may be part of an export.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_for_editor(log: &crate::diag::Log, job: &Job) -> Result<Vec<f32>, EditorError> {
+    let error = match run_on_slot(log, job) {
+        Err(error) if error.needs_device() => error,
+        rendered => return rendered.map_err(EditorError::Render),
+    };
+    match crate::wait_for_next_device() {
+        crate::NextDevice::Ready => {
+            log.note(&format!("{error}: rendering the frame again"));
+            run_on_slot(log, job).map_err(EditorError::Render)
+        }
+        crate::NextDevice::RanOut => Err(EditorError::Render(error)),
+        crate::NextDevice::StillOut => Err(EditorError::StillNoDevice(error)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_on_slot(log: &crate::diag::Log, job: &Job) -> Result<Vec<f32>, RenderError> {
+    use vfx_core::device::{NoDevice, slot};
+    evict_lost();
+    let device = slot().try_wait().map_err(|why| match why {
+        NoDevice::Lost(_) => RenderError::DeviceLost,
+        NoDevice::Opening => RenderError::DeviceOpening,
+        why => {
+            log.note(&format!("warning: no GPU available: {why}"));
+            RenderError::DeviceOpening
+        }
+    })?;
+    run(device.gpu(), crate::pool_key(&device), job)
+}
+
+/// Runs `render` in error scopes and fails if one of its calls caused an error. The scopes belong
+/// to this thread, so another render's error doesn't fail this one.
 pub fn checked<T>(gpu: &Gpu, render: impl FnOnce() -> T) -> Result<T, wgpu::Error> {
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    use wgpu::ErrorFilter::{Internal, OutOfMemory, Validation};
+    let scopes =
+        [Validation, OutOfMemory, Internal].map(|filter| gpu.device.push_error_scope(filter));
     let rendered = render();
-    match pollster::block_on(scope.pop()) {
+    let [validation, out_of_memory, internal] = scopes;
+    // Scopes pop in reverse order. Running out of memory causes validation errors too, so it is
+    // the one to report.
+    let errors = [internal, out_of_memory, validation].map(|s| pollster::block_on(s.pop()));
+    match errors.into_iter().flatten().next() {
         Some(error) => Err(error),
         None => Ok(rendered),
     }
 }
 
-fn render_pixels(gpu: &Gpu, device: usize, job: &Job) -> Vec<f32> {
+fn render_pixels(gpu: &Gpu, device: usize, job: &Job) -> Result<Vec<f32>, ReadbackError> {
     let mut lease = Lease::new(gpu, device, &job.spec);
     lease.input().write(gpu, bytemuck::cast_slice(job.input));
     if let Some(layer) = job.layer {

@@ -89,7 +89,7 @@ fn rgba32f_texture_matches_fill() {
     let unit = |c: u8| f32::from(c) / 255.0;
     let pixel = [COLOUR.red, COLOUR.green, COLOUR.blue, COLOUR.alpha].map(unit);
     assert_eq!(
-        Readback::new(&gpu, &frame).read_f32(&gpu, &frame),
+        Readback::new(&gpu, &frame).read_f32(&gpu, &frame).unwrap(),
         pixel.repeat(4)
     );
 }

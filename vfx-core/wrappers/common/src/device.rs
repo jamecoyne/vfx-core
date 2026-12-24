@@ -2,9 +2,9 @@
 //! [`vfx_core::device::slot`] and adds the pool key their prepared instances are kept under and
 //! the lines the target's log gets.
 //!
-//! A live host asks with [`try_device`], which never waits. An export host asks with
-//! [`device`], which waits for the first open and for a lost device's replacement. Until there
-//! is a device, frames pass through.
+//! A live host asks with [`try_device`], which never waits, and shows its input until there is a
+//! device. An editor renders with [`pipeline::render_for_editor`], which waits for the first open
+//! and for a lost device's replacement, and fails if none comes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

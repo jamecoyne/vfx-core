@@ -81,7 +81,7 @@ fn render_clip() -> Vec<Rendered> {
             rendered.expect("a render into pixels");
             Rendered {
                 drew_into_texture: into_texture.drew_into_texture(),
-                texture: (readback.read_f32(&host, &texture).iter())
+                texture: (readback.read_f32(&host, &texture).unwrap().iter())
                     .map(|&c| (c * 255.0).round() as u8)
                     .collect(),
                 pixels: (pixels.iter())

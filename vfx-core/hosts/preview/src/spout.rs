@@ -1553,7 +1553,9 @@ mod tests {
                 assert_eq!(at, size);
                 let frame = Frame::new(gpu, size.0, size.1, crate::effects::FRAME_FORMAT);
                 receiver.draw(gpu, &frame);
-                let pixels = vfx_core::Readback::new(gpu, &frame).read_f32(gpu, &frame);
+                let pixels = vfx_core::Readback::new(gpu, &frame)
+                    .read_f32(gpu, &frame)
+                    .unwrap();
                 return pixels.iter().map(|&v| (v * 255.0).round() as u8).collect();
             }
             assert!(

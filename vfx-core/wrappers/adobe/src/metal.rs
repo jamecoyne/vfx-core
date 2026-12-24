@@ -12,8 +12,8 @@ use objc2_metal::{MTLBuffer, MTLDevice};
 use vfx_core::Gpu;
 use vfx_core::wgpu::{self, hal};
 
-use vfx_core::{Context, ParamValues};
-use vfx_host::pipeline::{FRAME_FORMAT, Lease, Spec};
+use vfx_core::{Context, ParamValues, ReadbackError, RenderError};
+use vfx_host::pipeline::{self, FRAME_FORMAT, Lease, Spec};
 
 /// Bytes per pixel in After Effects' GPU worlds (`PF_PixelFormat_GPU_BGRA128`).
 pub const BYTES_PER_PIXEL: usize = 16;
@@ -286,9 +286,26 @@ pub struct World {
     pub origin: [i32; 2],
 }
 
-/// Renders one frame on After Effects' GPU. Point values in `values` must
-/// already be in the output canvas's normalised coordinates.
+/// Renders one frame on After Effects' GPU and waits for it. Point values in
+/// `values` must already be in the output canvas's normalised coordinates.
 pub fn render(
+    device: &AeDevice,
+    values: &ParamValues,
+    ctx: Context,
+    input: &World,
+    layer: Option<&World>,
+    output: &World,
+) -> Result<(), RenderError> {
+    pipeline::checked(&device.gpu, || {
+        submit(device, values, ctx, input, layer, output);
+    })?;
+    // After Effects reads the output as soon as the render returns.
+    vfx_core::poll_device(&device.gpu.device, wgpu::PollType::wait_indefinitely())
+        .map_err(ReadbackError::from)?;
+    Ok(())
+}
+
+fn submit(
     device: &AeDevice,
     values: &ParamValues,
     ctx: Context,
@@ -395,8 +412,6 @@ pub fn render(
         pass.dispatch_workgroups(output.width.div_ceil(8), output.height.div_ceil(8), 1);
     }
     gpu.queue.submit(Some(encoder.finish()));
-    // After Effects reads the output as soon as the render returns, so wait for the GPU.
-    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
 }
 
 fn new_uniform_buffer(gpu: &Gpu, bytes: &[u8]) -> wgpu::Buffer {
@@ -466,11 +481,35 @@ mod tests {
         };
         crate::tests::register_test_plugin();
         let values = vfx_host::plugin().defaults();
-        render(&device, &values, Context::at(0.0), &input, None, &output);
+        render(&device, &values, Context::at(0.0), &input, None, &output).expect("a render");
 
         let out = read_back(&device, &output.buffer);
         // x = 0 is uncovered canvas: transparent. x = 1 is the input, back in BGRA order.
         assert_eq!(out, vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn render_reports_gpu_error() {
+        let gpu =
+            vfx_core::device::open(&vfx_core::device::DeviceRequest::from_env()).expect("GPU");
+        let device = AeDevice::with_pipelines(gpu, 1001);
+        // The shaders can't bind a buffer without the storage usage.
+        let world = || World {
+            buffer: device.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            width: 1,
+            height: 1,
+            pitch: 1,
+            origin: [0, 0],
+        };
+        crate::tests::register_test_plugin();
+        let values = vfx_host::plugin().defaults();
+        let rendered = render(&device, &values, Context::at(0.0), &world(), None, &world());
+        assert!(matches!(rendered, Err(RenderError::Gpu(_))), "{rendered:?}");
     }
 
     fn read_back(device: &AeDevice, buffer: &wgpu::Buffer) -> Vec<f32> {

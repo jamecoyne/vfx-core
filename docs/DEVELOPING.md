@@ -158,7 +158,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `RenderError`, what `render` returns when it fails: `DeviceLost`, `DeviceOpening`, `OutOfMemory`, `Timeout` (the GPU didn't answer in time; the device is kept), `Gpu` with wgpu's error, and `Internal` for the effect's own errors | vfx-core |
 | `CpuEffect::keeps_state` | vfx-core |
 | `DeviceFaults::error_count` and `DeviceFaults::last_error` replace `errors`. They give how many errors a device has reported and the most recent one, which `RenderError::Gpu` carries | vfx-core |
-| `DeviceFaults`, `Gpu::faults`, `Gpu::shared_faults`, `Gpu::watch_faults` (the error and loss callbacks of a device, which `Gpu::share` takes over; each device has its own record), `poll_device` (a poll that returns device loss as an error) | vfx-core |
+| `DeviceFaults`, `Gpu::faults`, `Gpu::shared_faults`, `Gpu::watch_faults` (the error and loss callbacks of a device, which `Gpu::share` takes over; each device has its own record), `poll_device` (a poll that returns device loss as an error, also one wgpu hasn't noticed) | vfx-core |
 | `CpuEffect::clear_history` (forget earlier frames, keeping GPU resources; default `false`, and the host rebuilds the effect) | vfx-core |
 | `CpuEffect::frames_held` (how many of the frames before a render a live host holds in full) | vfx-core |
 | `CpuEffect::values_known` (the values a host holds, ahead of a render) | vfx-core |
@@ -170,7 +170,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `CpuEffect::device_lost`, `CpuInstance::device_lost` (the host's shared device was lost: the effect lets go of everything on it, so the host can open a new one; default does nothing) | vfx-core |
 | `Context`: `time`, `frame`, `scale`, `premultiplied` | vfx-core |
 | `Context::frame_rate` | vfx-core |
-| `Region`, `Processor`, `EffectChain`, `Frame`, `Readback` | vfx-core |
+| `Region`, `Processor`, `EffectChain`, `Frame`, `Readback` (`read_f32` returns a `ReadbackError` when the GPU doesn't answer or is lost) | vfx-core |
 | `ReadbackRing` reads small GPU results back through three mapped buffers. `newest_finished` is for live callers and never blocks. `wait` is for exports, native only. A result is at most two submissions old, and never older than one already returned. `ReadbackError`, `readback::Finished` | vfx-core |
 | `ReadbackRing<T, P>`: `submit_with` gives one submission a payload `P`, any value the caller picks. It comes back with the result, in the `payload` field of `readback::Finished` (and of segcam's `FinishedGrid`). A result that is never returned hands its payload to `take_expired`, and `forget_submitted` does that for every pending submission. `oldest_returnable` is gone | vfx-core |
 | `ReadbackRing::pending`: whether a submitted result may still be returned | vfx-core |
@@ -445,14 +445,17 @@ conversions. Each host also has a harness that runs the effects:
 - Frames stay on the GPU where a host allows it. With Metal acceleration, After Effects hands over
   `MTLBuffer`s. The plugin opens wgpu on After Effects' own device and wraps them. Resolume's GL
   textures are drawn into IOSurfaces that wgpu's Metal device shares. On Windows they go into Vulkan
-  images shared with OpenGL. Everything else, and any setup failure, goes through RAM. If the GPU
-  fails, a GPU effect's frame passes through unchanged instead of failing the host's render.
-- When a CPU effect's render returns a `RenderError`, what happens depends on the host:
+  images shared with OpenGL. Everything else, and any setup failure, goes through RAM.
+- When an effect can't render a frame, what happens depends on the host. The frame can be part of an
+  export, so an editor never gets the input in place of the effect's picture.
   - Live hosts (the preview, FFGL) show the input for that frame.
   - Editors (OpenFX, After Effects) check `RenderError::needs_device`. If the render failed
     because there was no device, they wait for the slot's next one, for as long as
-    `DeviceSlot::wait` does, and render the frame again. The second render runs as an export
-    render, so the effect also waits for its own pipelines.
+    `DeviceSlot::wait` does, and render the frame again. For a CPU effect the second render runs
+    as an export render, so the effect also waits for its own pipelines. A GPU effect's render goes
+    through `vfx_host::pipeline::render_for_editor`, which does all of this.
+  - On After Effects' own Metal device the render fails without a second try, because the plugin
+    can't open that device again.
   - If the frame fails again, the render fails. OpenFX returns `kOfxStatFailed` and shows one
     error through the message suite. After Effects returns an error code.
   - Once a wait has timed out, later renders that find no device fail right away, and OpenFX

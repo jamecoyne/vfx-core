@@ -458,9 +458,14 @@ fn gpu_render_native(
                 &output,
             )
         }))
-        .map_err(|_| {
-            warn_once("GPU-native render failed");
-            ae::Error::BadCallbackParameter
+        .unwrap_or_else(|_| {
+            Err(vfx_core::RenderError::Internal(
+                "the render panicked".into(),
+            ))
+        })
+        .map_err(|e| {
+            warn_once(&format!("GPU-native render failed: {e}"));
+            render_failure(&e)
         })
     })();
 
@@ -616,29 +621,15 @@ fn render_frame(
         input: &canvas,
         layer: layer_canvas.as_deref(),
     };
-    // A GPU failure shouldn't take After Effects down or block the render. Pass the
-    // image through, and say why once in the log.
-    let result = match vfx_host::device(&LOG) {
-        Some(device) => match catch_unwind(AssertUnwindSafe(|| {
-            pipeline::run(device.gpu(), vfx_host::pool_key(&device), &job)
-        })) {
-            Ok(Ok(pixels)) => pixels,
-            Ok(Err(error)) => {
-                warn_once(&format!(
-                    "GPU render failed, passing frames through: {error}"
-                ));
-                canvas.clone()
-            }
-            Err(_) => {
-                warn_once("GPU render failed, passing frames through: it panicked");
-                canvas.clone()
-            }
-        },
-        None => canvas.clone(),
-    };
+    let pixels = pipeline::render_for_editor(&LOG, &job).map_err(|error| {
+        warn_once(&format!("GPU render failed: {error}"));
+        let (pipeline::EditorError::Render(error) | pipeline::EditorError::StillNoDevice(error)) =
+            error;
+        render_failure(&error)
+    })?;
     let out_stride = stride(output)?;
     pixel::encode(
-        &result,
+        &pixels,
         output.buffer_mut(),
         out_stride,
         width,
@@ -1108,7 +1099,7 @@ fn render_at_depth<C: CpuDepth>(
     rendered.map_err(|e| render_failure(&e))
 }
 
-/// The error After Effects gets for a frame a CPU effect couldn't render. A failed allocation
+/// The error After Effects gets for a frame an effect couldn't render. A failed allocation
 /// gives out of memory, and any other failure gives the generic error.
 fn render_failure(error: &vfx_core::RenderError) -> ae::Error {
     match error {
@@ -1245,11 +1236,12 @@ pub fn render_legacy(
     }
 }
 
-// For the Metal tests (src/metal.rs), which run on macOS only.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) mod tests {
     use vfx_core::effects::PixelConvert;
     use vfx_host::{Info, Plugin};
+
+    use super::*;
 
     /// A pass-through plugin for tests that need one registered: premultiplying leaves
     /// opaque pixels exactly as they are.
@@ -1271,5 +1263,38 @@ pub(crate) mod tests {
 
     pub fn register_test_plugin() {
         vfx_host::register(&TEST_PLUGIN);
+    }
+
+    /// A one row float world over `pixels`.
+    fn float_world(pixels: &mut [f32]) -> ae::sys::PF_LayerDef {
+        // SAFETY: a world is plain data, and zero is a value of all its fields.
+        let mut world: ae::sys::PF_LayerDef = unsafe { std::mem::zeroed() };
+        world.world_flags = ae::WorldFlags::RESERVED1.bits() as _;
+        world.data = pixels.as_mut_ptr().cast();
+        world.rowbytes = size_of_val(pixels) as _;
+        world.width = (pixels.len() / 4) as _;
+        world.height = 1;
+        world
+    }
+
+    #[test]
+    fn failed_gpu_render_returns_error() {
+        register_test_plugin();
+        // Wider than any GPU's textures.
+        let mut input = vec![0.5f32; 4 << 17];
+        let mut output = vec![0.0f32; 4 << 17];
+        let (mut input, mut output_world) = (float_world(&mut input), float_world(&mut output));
+        // SAFETY: as for the world, and a float world's depth doesn't come from it.
+        let in_data: ae::sys::PF_InData = unsafe { std::mem::zeroed() };
+        let layer = |world| ae::Layer::from_raw(world, ae::InData::from_raw(&in_data), None);
+        let rendered = render_frame(
+            vfx_host::plugin().defaults(),
+            &layer(&mut input),
+            None,
+            &mut layer(&mut output_world),
+            Context::at(0.0),
+        );
+        assert_eq!(rendered, Err(ae::Error::Generic));
+        assert!(output.iter().all(|v| *v == 0.0), "wrote to the output");
     }
 }

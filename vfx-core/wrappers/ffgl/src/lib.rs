@@ -1356,18 +1356,12 @@ unsafe fn process_gpu(
     };
     LOG.note("render path: GPU through RAM (texture readback)");
     Instance::inject_own_device_loss(&mut instance.renders_until_own_device_loss, &device);
-    let result = match catch_unwind(AssertUnwindSafe(|| {
-        pipeline::run(device.gpu(), vfx_host::pool_key(&device), &job)
-    })) {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => {
+    let result = match pipeline::run(device.gpu(), vfx_host::pool_key(&device), &job) {
+        Ok(result) => result,
+        Err(error) => {
             LOG.note(&format!(
                 "warning: GPU render failed, passing frames through: {error}"
             ));
-            return pass_through(blit);
-        }
-        Err(_) => {
-            LOG.note("warning: GPU render failed, passing frames through: it panicked");
             return pass_through(blit);
         }
     };

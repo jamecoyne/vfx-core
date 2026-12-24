@@ -8,6 +8,7 @@
  *
  *   minihost <plugin.ofx> [case]      cases: all (default), passthrough, brightness,
  *                                     blur, scale, premult, vignette, blend, grow, depths
+ *   run.sh runs two more by name, each in an environment of its own: device-loss, no-device
  * Exit status 0 when every check passes.
  */
 #include <math.h>
@@ -25,6 +26,7 @@
 
 #include "ofxCore.h"
 #include "ofxImageEffect.h"
+#include "ofxMessage.h"
 #include "ofxParam.h"
 #include "ofxProperty.h"
 
@@ -291,12 +293,21 @@ static OfxImageEffectSuiteV1 effect_suite = {
     (void *)unsupported, (void *)unsupported, (void *)unsupported, (void *)unsupported,
 };
 
+static int messages_shown = 0;
+static OfxStatus count_message(void *handle, const char *type, const char *id, const char *format, ...) {
+    (void)handle; (void)id; (void)format;
+    if (!strcmp(type, kOfxMessageError)) messages_shown++;
+    return kOfxStatOK;
+}
+static OfxMessageSuiteV1 counting_message_suite = { count_message };
+
 static const void *fetchSuite(OfxPropertySetHandle host, const char *name, int version) {
     (void)host;
     if (version != 1) return NULL;
     if (!strcmp(name, kOfxPropertySuite)) return &property_suite;
     if (!strcmp(name, kOfxImageEffectSuite)) return &effect_suite;
     if (!strcmp(name, kOfxParameterSuite)) return &parameter_suite;
+    if (!strcmp(name, kOfxMessageSuite)) return &counting_message_suite;
     return NULL;
 }
 
@@ -653,11 +664,38 @@ static void case_depths(void) {
     }
 }
 
-typedef struct { const char *name; void (*run)(void); } Case;
+/* VFX_OFX_REMOVE_DEVICE_AFTER=1 loses the device as the second render starts. */
+static void case_device_loss(void) {
+    OfxImageEffectHandle e = make_instance(kOfxImageEffectContextFilter);
+    set_param(e, "brightness", 0.25, 0);
+    for (int i = 0; i < 3; i++) {
+        Frame f = frame(64, 48, kOfxBitDepthFloat);
+        OfxStatus s = render(e, &f, full);
+        float want = at(&f.source, 10, 5)[0] + 0.25f, got = at(&f.output, 10, 5)[0];
+        CHECK(s == kOfxStatOK, "render %d returned %d", i, s);
+        CHECK(fabsf(got - want) < 1e-5, "render %d: red at (10,5) is %g, expected %g", i, got, want);
+    }
+    CHECK(messages_shown == 0, "%d errors shown", messages_shown);
+}
+
+/* WGPU_ADAPTER_NAME names no adapter, so there is never a device. */
+static void case_no_device(void) {
+    OfxImageEffectHandle e = make_instance(kOfxImageEffectContextFilter);
+    for (int i = 0; i < 2; i++) {
+        Frame f = frame(64, 48, kOfxBitDepthFloat), untouched = frame(64, 48, kOfxBitDepthFloat);
+        OfxStatus s = render(e, &f, full);
+        CHECK(s == kOfxStatFailed, "render %d returned %d, expected a failure", i, s);
+        CHECK(max_diff(&f.output, &untouched.output) == 0, "render %d wrote to the output", i);
+    }
+    CHECK(messages_shown == 1, "%d errors shown, expected one for the outage", messages_shown);
+}
+
+typedef struct { const char *name; void (*run)(void); int by_name_only; } Case;
 static Case cases[] = {
-    {"passthrough", case_passthrough}, {"brightness", case_brightness}, {"blur", case_blur},
-    {"scale", case_scale}, {"premult", case_premult}, {"vignette", case_vignette},
-    {"blend", case_blend}, {"grow", case_grow}, {"depths", case_depths},
+    {"passthrough", case_passthrough, 0}, {"brightness", case_brightness, 0}, {"blur", case_blur, 0},
+    {"scale", case_scale, 0}, {"premult", case_premult, 0}, {"vignette", case_vignette, 0},
+    {"blend", case_blend, 0}, {"grow", case_grow, 0}, {"depths", case_depths, 0},
+    {"device-loss", case_device_loss, 1}, {"no-device", case_no_device, 1},
 };
 
 int main(int argc, char **argv) {
@@ -680,7 +718,7 @@ int main(int argc, char **argv) {
     const char *only = argc > 2 ? argv[2] : "all";
     int ran = 0;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        if (strcmp(only, "all") && strcmp(only, cases[i].name)) continue;
+        if (strcmp(only, cases[i].name) && (cases[i].by_name_only || strcmp(only, "all"))) continue;
         int before = failures;
         cases[i].run();
         printf("%-12s %s\n", cases[i].name, failures == before ? "ok" : "FAILED");

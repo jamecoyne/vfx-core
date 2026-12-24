@@ -1137,7 +1137,8 @@ impl Effects {
                 let pixels = self
                     .readback
                     .get_or_insert_with(|| Readback::new(gpu, result))
-                    .read_f32(gpu, result);
+                    .read_f32(gpu, result)
+                    .expect("GPU readback");
                 Output::Gpu(pixels)
             }
             EffectRun::Cpu(stage) => Output::Cpu(stage.read_output(gpu)),

@@ -509,6 +509,10 @@ fn map_points(values: &mut ParamValues, specs: &[ParamSpec], scale: [f64; 2], ca
 }
 
 fn render_gpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxStatus> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    /// Whether the last failure of a GPU effect showed a message. GPU effects keep nothing per
+    /// instance, so their instances share it.
+    static ERROR_SHOWN: AtomicBool = AtomicBool::new(false);
     let plugin = vfx_host::plugin();
     let time = in_args.get_double(kOfxPropTime, 0)?;
     let window = in_args.get_rect_i(kOfxImageEffectPropRenderWindow)?;
@@ -575,26 +579,21 @@ fn render_gpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
     LOG.note(&format!(
         "render path: GPU effect, frames through RAM, {depth:?}"
     ));
-    let result = match vfx_host::device(&LOG) {
-        Some(device) => match catch_unwind(AssertUnwindSafe(|| {
-            pipeline::run(device.gpu(), vfx_host::pool_key(&device), &job)
-        })) {
-            Ok(Ok(pixels)) => pixels,
-            Ok(Err(error)) => {
-                LOG.note(&format!(
-                    "warning: GPU render failed, passing frames through: {error}"
-                ));
-                input.clone()
-            }
-            Err(_) => {
-                LOG.note("warning: GPU render failed, passing frames through: it panicked");
-                input.clone()
-            }
-        },
-        None => input.clone(),
-    };
+    remove_device_when_due();
+    let pixels = pipeline::render_for_editor(&LOG, &job).map_err(|error| {
+        let failure = match error {
+            pipeline::EditorError::Render(e) => RenderFailure::Effect(e.into()),
+            pipeline::EditorError::StillNoDevice(e) => RenderFailure::StillNoDevice(e.into()),
+        };
+        // Show a message once per run of failures, not for every failed frame.
+        if !ERROR_SHOWN.load(Relaxed) && fail_render(effect, time, &failure) {
+            ERROR_SHOWN.store(true, Relaxed);
+        }
+        failure.status()
+    })?;
+    ERROR_SHOWN.store(false, Relaxed);
     // SAFETY: the window lies inside the output image's bounds and the canvas.
-    unsafe { image::encode(&result, canvas, &output.image, window) };
+    unsafe { image::encode(&pixels, canvas, &output.image, window) };
     Ok(())
 }
 
@@ -754,7 +753,7 @@ impl<C: CpuDepth> FrameSource for ClipFrames<'_, C> {
 }
 
 /// Removes the core slot's device when the render after `VFX_OFX_REMOVE_DEVICE_AFTER` CPU
-/// renders starts, the way a driver reset would. It's for the mini host's device loss test.
+/// or GPU renders starts, the way a driver reset would. It's for the mini hosts' device loss tests.
 /// The variable is read at the first render.
 fn remove_device_when_due() {
     static AFTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -771,6 +770,14 @@ fn remove_device_when_due() {
     }
     let note = match vfx_core::device::slot().try_wait() {
         Err(e) => format!("warning: VFX_OFX_REMOVE_DEVICE_AFTER: no device: {e}"),
+        #[cfg(not(windows))]
+        Ok(device) => {
+            let device = &device.gpu().device;
+            device.destroy();
+            let _ = vfx_core::poll_device(device, vfx_core::wgpu::PollType::wait_indefinitely());
+            format!("removed the GPU device after {after} renders")
+        }
+        #[cfg(windows)]
         Ok(device) => match vfx_host::remove_d3d12_device(&device.gpu().device) {
             Ok(()) => format!("removed the GPU device after {after} renders"),
             Err(e) => format!("warning: VFX_OFX_REMOVE_DEVICE_AFTER: {e}"),
