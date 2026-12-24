@@ -451,14 +451,16 @@ impl Drawer {
     /// Call this as a render starts. Errors the device reported before then don't count
     /// against this render. A `live` render waits [`LIVE_READBACK_TIMEOUT`] for its draw and
     /// shares the tile budget with the other instances. Any other render has to be exact.
-    pub fn begin_render(&mut self, live: bool) {
+    /// Returns whether the tiles cut in earlier renders are gone ([`SwarmPass::begin_render`]).
+    #[must_use]
+    pub fn begin_render(&mut self, live: bool) -> bool {
         let timeout = if live && !self.software {
             LIVE_READBACK_TIMEOUT
         } else {
             READBACK_TIMEOUT
         };
         self.pass.set_readback_timeout(timeout);
-        self.pass.set_exact(!live);
+        let tiles_lost = self.pass.begin_render(!live);
         self.faulted = false;
         // A browser reports errors in a later task, after this render has finished, so there the
         // count carries over and the next render fails.
@@ -466,6 +468,7 @@ impl Drawer {
         {
             self.errors_at_render_start = self.dev.error_count();
         }
+        tiles_lost
     }
 
     /// Widens the tile atlas so a tile `canvas_width` wide fits.
@@ -488,6 +491,11 @@ impl Drawer {
     #[cfg(test)]
     pub(crate) fn limit_tile_atlas(&mut self, side: u32, layers: u32) {
         self.pass.limit_tile_atlas(side, layers);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_idle(&mut self) {
+        self.pass.make_idle();
     }
 
     /// Fills the tile atlas and starts growing it, as in a browser, where the growth ends

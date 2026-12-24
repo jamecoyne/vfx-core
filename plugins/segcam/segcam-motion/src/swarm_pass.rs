@@ -3,10 +3,11 @@
 //! bar from texture atlases. Overlay and the mattes come from
 //! [`crate::output_pass`] and go through the same targets and readback.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
@@ -209,11 +210,16 @@ struct AtlasLimits {
 
 /// The bytes the tile atlases of every instance on one device hold together, and the most
 /// they may hold. An atlas takes bytes before it asks the GPU for a larger texture and gives
-/// them back when the GPU refuses or the atlas is dropped.
+/// them back when the GPU refuses, the atlas shrinks or it is dropped.
 pub(crate) struct AtlasBudget {
     limit: AtomicU64,
     /// Includes growths the GPU hasn't answered yet.
     held: AtomicU64,
+    /// What each atlas asks for: the bytes it holds, or `u64::MAX` after it was refused room.
+    demands: Mutex<BTreeMap<u64, u64>>,
+    next_member: AtomicU64,
+    /// The atlases of every instance on the device.
+    instances: Mutex<Vec<Weak<Mutex<Atlases>>>>,
 }
 
 impl AtlasBudget {
@@ -221,7 +227,75 @@ impl AtlasBudget {
         Self {
             limit: AtomicU64::new(limit),
             held: AtomicU64::new(0),
+            demands: Mutex::default(),
+            next_member: AtomicU64::new(0),
+            instances: Mutex::default(),
         }
+    }
+
+    fn register(&self, atlases: &Arc<Mutex<Atlases>>) {
+        let mut instances = lock(&self.instances);
+        instances.retain(|instance| instance.strong_count() > 0);
+        instances.push(Arc::downgrade(atlases));
+    }
+
+    /// Empties the tile atlases of idle instances, the longest idle first, until `bytes` more
+    /// fit the limit or none is left. An instance whose lock is taken isn't idle.
+    fn empty_idle(&self, device: &wgpu::Device, bytes: u64) {
+        let instances: Vec<_> = (lock(&self.instances).iter())
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut idle: Vec<_> = (instances.iter())
+            .filter_map(|instance| {
+                let atlases = instance.try_lock().ok()?;
+                atlases.is_idle().then_some((atlases.last_render, instance))
+            })
+            .collect();
+        idle.sort_by_key(|&(last_render, _)| last_render);
+        for (_, instance) in idle {
+            if self.room() >= bytes {
+                return;
+            }
+            if let Ok(mut atlases) = instance.try_lock()
+                && atlases.is_idle()
+            {
+                atlases.tiles = atlases.tiles.emptied(device);
+                atlases.tiles_lost = true;
+            }
+        }
+    }
+
+    /// A new atlas's key for [`Self::set_demand`] and [`Self::share`].
+    fn join(&self) -> u64 {
+        self.next_member.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn leave(&self, member: u64) {
+        lock(&self.demands).remove(&member);
+    }
+
+    fn set_demand(&self, member: u64, bytes: u64) {
+        lock(&self.demands).insert(member, bytes);
+    }
+
+    /// The most bytes `member` may hold: what the other atlases leave when each of them gets
+    /// its demand or an equal part of the budget, whichever is less.
+    fn share(&self, member: u64) -> u64 {
+        let demands = lock(&self.demands);
+        let mut others: Vec<u64> = (demands.iter())
+            .filter(|&(&other, _)| other != member)
+            .map(|(_, &bytes)| bytes)
+            .collect();
+        others.sort_unstable();
+        let mut left = self.limit.load(Ordering::Relaxed);
+        for (i, &demand) in others.iter().enumerate() {
+            let equal = left / (others.len() + 1 - i) as u64;
+            if demand >= equal {
+                return equal;
+            }
+            left -= demand;
+        }
+        left
     }
 
     /// Takes `bytes` if the limit leaves room for them. A take of zero bytes always
@@ -248,12 +322,12 @@ impl AtlasBudget {
         self.held.fetch_sub(bytes, Ordering::AcqRel);
     }
 
-    /// The bytes one atlas that holds `held` may grow to: what the others leave of the limit,
-    /// or all of it for an `exact` atlas.
-    fn most_for(&self, held: u64, exact: bool) -> u64 {
+    /// The bytes `member`, which holds `held`, may grow to: what the others leave of its share,
+    /// or the whole limit for an `exact` atlas.
+    fn most_for(&self, member: u64, held: u64, exact: bool) -> u64 {
         match exact {
             true => self.limit.load(Ordering::Relaxed),
-            false => held + self.room(),
+            false => self.share(member).min(held + self.room()),
         }
     }
 
@@ -304,11 +378,19 @@ struct Atlas {
     shelves: Vec<Shelf>,
     pending_growth: Option<PendingGrowth>,
     limits: AtlasLimits,
-    /// The device's budget this atlas's bytes count against, if any.
+    /// The device's budget this atlas's bytes count against, if any, and its key there.
     budget: Option<Arc<AtlasBudget>>,
     /// The render has to be exact, so what other atlases hold doesn't limit this one. A clip
     /// nobody plays keeps its atlas, and would leave the others in an editor without windows.
     exact: bool,
+    member: u64,
+    /// The layers a shrink keeps. New rects go below it, and the texture shrinks once the
+    /// layers above are empty.
+    drain_to: Option<u32>,
+    /// The layers a longer trail is expected to fill, until it has.
+    expected_layers: Option<u32>,
+    /// The most rows in shelves since [`Self::reset_peak`].
+    peak_rows: u64,
     /// The most bytes to ask for; it comes down as the GPU refuses.
     ceiling: u64,
     last_refusal: Option<Instant>,
@@ -319,6 +401,7 @@ impl Drop for Atlas {
     fn drop(&mut self) {
         if let Some(budget) = &self.budget {
             budget.give_back(self.bytes(self.size, self.layers));
+            budget.leave(self.member);
         }
     }
 }
@@ -330,12 +413,17 @@ struct Shelf {
     columns: FreeRuns,
 }
 
-/// A larger texture, in use once its error scopes report no error: on
-/// native backends at once, in browsers some time later.
+/// The atlas's next texture. The GPU has it once its error scopes report no error: on
+/// native backends at once, in browsers some time later. It is in use once every layer is copied.
 struct PendingGrowth {
     texture: wgpu::Texture,
     size: (u32, u32),
     layers: u32,
+    granted: bool,
+    /// The layers whose texels it lacks, among them those with a tile placed since their copy.
+    uncopied: BTreeSet<u32>,
+    /// How many layers it lacked after the last step.
+    left: usize,
     /// What it needs over what the atlas held when it was asked.
     reserved: Reservation,
     refusal: Pin<Box<dyn Future<Output = Option<wgpu::Error>> + Send>>,
@@ -399,6 +487,10 @@ impl Atlas {
     /// doesn't hold twice what its tiles need.
     const MOST_LAYERS_ADDED: u32 = 8;
     const GROWTH_RETRY_AFTER: Duration = Duration::from_secs(60);
+    /// The most bytes one render copies to the next texture, unless its tiles need the room.
+    /// Tests copy a layer a render, so a move takes them several renders too.
+    const SHRINK_STEP: u64 = if cfg!(test) { 1 } else { 64 << 20 };
+    const GROWTH_STEP: u64 = if cfg!(test) { 1 } else { 256 << 20 };
 
     fn new(
         device: &wgpu::Device,
@@ -422,15 +514,29 @@ impl Atlas {
             shelves: Vec::new(),
             pending_growth: None,
             limits,
+            member: budget.as_ref().map_or(0, |budget| budget.join()),
             budget,
             exact: false,
+            drain_to: None,
+            expected_layers: None,
+            peak_rows: 0,
             ceiling: u64::MAX,
             last_refusal: None,
             smallest_logged_refusal: u64::MAX,
         };
         if let Some(budget) = &atlas.budget {
             budget.take_unchecked(atlas.bytes(size, layers));
+            budget.set_demand(atlas.member, atlas.bytes(size, layers));
         }
+        atlas
+    }
+
+    /// An empty atlas in this one's place, at the size a new one has.
+    fn emptied(&self, device: &wgpu::Device) -> Self {
+        let size = (1024, 1024);
+        let budget = self.budget.clone();
+        let mut atlas = Self::new(device, self.label, self.format, size, self.limits, budget);
+        atlas.exact = self.exact;
         atlas
     }
 
@@ -456,7 +562,17 @@ impl Atlas {
             .max(height);
         loop {
             if let Some(at) = self.place_in_shelves(width, rows) {
+                if let Some(next) = &mut self.pending_growth {
+                    next.uncopied.insert(at[2]);
+                }
                 return Some(at);
+            }
+            // A drain the budget doesn't ask for ends when the tiles need the room after all.
+            if self.drain_to.is_some() && self.layers_in_share() >= self.layers {
+                self.drain_to = None;
+                self.pending_growth
+                    .take_if(|next| next.layers < self.layers);
+                continue;
             }
             if !self.grow(device, queue, width, rows) {
                 return None;
@@ -465,7 +581,10 @@ impl Atlas {
     }
 
     fn place_in_shelves(&mut self, width: u32, rows: u32) -> Option<[u32; 3]> {
-        for shelf in self.shelves.iter_mut().filter(|s| s.height == rows) {
+        // Layers past the count of a pending texture or a drain are dropped when it lands.
+        let pending = self.pending_growth.as_ref().map(|next| next.layers);
+        let layers = (pending.into_iter().chain(self.drain_to)).fold(self.layers, u32::min);
+        for shelf in (self.shelves.iter_mut()).filter(|s| s.height == rows && s.layer < layers) {
             if let Some(x) = shelf.columns.allocate(width) {
                 return Some([x, shelf.y, shelf.layer]);
             }
@@ -473,11 +592,6 @@ impl Atlas {
         if width > self.size.0 {
             return None;
         }
-        // Layers past a pending growth's count are dropped when it lands.
-        let layers = match &self.pending_growth {
-            Some(grown) => grown.layers.min(self.layers),
-            None => self.layers,
-        };
         let (layer, y) = (0..layers)
             .find_map(|layer| Some((layer, self.rows[layer as usize].allocate(rows)?)))?;
         let mut columns = FreeRuns::new(self.size.0);
@@ -517,6 +631,150 @@ impl Atlas {
         self.shelves.iter().map(|s| s.layer + 1).max().unwrap_or(0)
     }
 
+    /// The most layers of the current size the atlas's share of the budget holds.
+    fn layers_in_share(&self) -> u32 {
+        let share = (self.budget.as_ref().filter(|_| !self.exact))
+            .map_or(u64::MAX, |b| b.share(self.member));
+        u32::try_from(share / self.bytes(self.size, 1)).unwrap_or(u32::MAX)
+    }
+
+    fn set_demand(&self, refused: bool) {
+        if let Some(budget) = &self.budget {
+            let held = self.bytes(self.size, self.layers);
+            budget.set_demand(self.member, if refused { u64::MAX } else { held });
+        }
+    }
+
+    fn reset_peak(&mut self) {
+        self.peak_rows = 0;
+    }
+
+    fn note_peak(&mut self) {
+        let rows = self.shelves.iter().map(|s| u64::from(s.height)).sum();
+        self.peak_rows = self.peak_rows.max(rows);
+    }
+
+    /// Starts a drain to the layers the peak needs and a quarter more, if that frees at least
+    /// a quarter of the atlas.
+    fn drain_to_peak(&mut self) {
+        let rows = self.peak_rows + self.peak_rows / 4;
+        let needed = rows.div_ceil(u64::from(self.size.1)) as u32 + 1;
+        if u64::from(needed) * 4 <= u64::from(self.layers) * 3 {
+            self.drain_to = Some(needed);
+        }
+    }
+
+    /// Expects a trail `longer` times as long to fill that many times the layers.
+    fn expect_growth(&mut self, longer: f64) {
+        self.drain_to = None;
+        self.expected_layers = Some((f64::from(self.used_layers()) * longer).ceil() as u32);
+    }
+
+    /// Resizes the atlas ahead of need, a few layers a render. Call it once a render, before
+    /// the render places tiles.
+    ///
+    /// It grows to what a longer trail is expected to fill, at most to twice its layers at a
+    /// time. It drains to its share when another atlas on the device was refused room, and
+    /// shrinks once a drain's layers are empty.
+    fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.pending_growth.is_none() {
+            let share = self.layers_in_share();
+            let wanted = self.drain_to.unwrap_or(self.layers).min(share);
+            let kept = atlas_layers(self.size, wanted, self.layers);
+            self.drain_to = (kept < self.layers).then_some(kept);
+            if self.drain_to.is_some() {
+                if self.used_layers() > kept {
+                    return;
+                }
+                self.request_texture(device, self.size, kept, 0);
+            } else if let Some(expected) = self.expected_layers {
+                let filling = self.used_layers() + self.layers / 4 >= self.layers;
+                let wanted = expected.min(self.layers * 2);
+                if wanted <= self.layers {
+                    self.expected_layers = None;
+                }
+                if wanted <= self.layers
+                    || !filling
+                    || !self.request_layers(device, self.size, wanted)
+                {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        let shrinks = (self.pending_growth.as_ref()).is_some_and(|next| next.layers < self.layers);
+        let step = if shrinks {
+            Self::SHRINK_STEP
+        } else {
+            Self::GROWTH_STEP
+        };
+        let _ = self.move_to_pending(device, queue, step);
+    }
+
+    /// Asks the GPU for the texture that replaces this one, `reserved` bytes larger.
+    fn request_texture(
+        &mut self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        layers: u32,
+        reserved: u64,
+    ) {
+        let reserved = Reservation {
+            budget: self.budget.clone(),
+            bytes: reserved,
+        };
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let texture = atlas_texture(device, self.label, self.format, size, layers);
+        let out_of_memory = out_of_memory.pop();
+        let validation = validation.pop();
+        self.pending_growth = Some(PendingGrowth {
+            texture,
+            size,
+            layers,
+            granted: false,
+            uncopied: (0..self.layers.min(layers)).collect(),
+            left: self.layers.min(layers) as usize,
+            reserved,
+            refusal: Box::pin(async move { out_of_memory.await.or(validation.await) }),
+        });
+    }
+
+    /// Asks for a texture of `wanted` layers, or as many as the limits and the budget leave.
+    /// `false` when that is no growth or would drop a layer in use.
+    fn request_layers(&mut self, device: &wgpu::Device, size: (u32, u32), wanted: u32) -> bool {
+        let held = self.bytes(self.size, self.layers);
+        let own_limit = self.limits.bytes.min(self.ceiling);
+        let budgeted =
+            (self.budget.as_ref()).map_or(u64::MAX, |b| b.most_for(self.member, held, self.exact));
+        let most_layers = own_limit.min(budgeted) / self.bytes(size, 1);
+        if u64::from(wanted) * self.bytes(size, 1) > budgeted {
+            self.set_demand(true);
+        }
+        let most = u64::from(self.limits.layers).min(most_layers) as u32;
+        let layers = atlas_layers(size, wanted.min(most), most);
+        if layers > most
+            || layers < self.used_layers()
+            || (layers <= self.layers && size == self.size)
+        {
+            return false;
+        }
+        // Another instance may have taken the room since it was read.
+        let reserved = self.bytes(size, layers).saturating_sub(held);
+        if let Some(budget) = &self.budget {
+            if self.exact {
+                budget.empty_idle(device, reserved);
+                budget.take_unchecked(reserved);
+            } else if !budget.take(reserved) {
+                self.set_demand(true);
+                return false;
+            }
+        }
+        self.request_texture(device, size, layers, reserved);
+        true
+    }
+
     /// Grows the layers to fit `width` x `rows`, dropping empty ones the limits
     /// leave no room for, or adds layers when they already fit. `false` at the
     /// limit, after a refusal, or while the GPU's answer is pending.
@@ -538,118 +796,131 @@ impl Atlas {
                     self.size.0.max(width.next_power_of_two().min(side)),
                     self.size.1.max(rows),
                 );
-                let held = self.bytes(self.size, self.layers);
-                let budgeted =
-                    (self.budget.as_ref()).map_or(u64::MAX, |b| b.most_for(held, self.exact));
-                let most_bytes = self.limits.bytes.min(self.ceiling).min(budgeted);
-                let most_layers = most_bytes / self.bytes(size, 1);
                 let wanted = if size == self.size {
                     self.layers + self.layers.min(Self::MOST_LAYERS_ADDED)
                 } else {
                     self.layers
                 };
-                let most = u64::from(self.limits.layers).min(most_layers) as u32;
-                let layers = atlas_layers(size, wanted.min(most), most);
-                if layers > most
-                    || layers < self.used_layers()
-                    || (layers <= self.layers && size == self.size)
-                {
+                if !self.request_layers(device, size, wanted) {
                     return false;
                 }
-                // Another instance may have taken the room since it was read.
-                let reserved = self.bytes(size, layers).saturating_sub(held);
-                if let Some(budget) = &self.budget {
-                    if self.exact {
-                        budget.take_unchecked(reserved);
-                    } else if !budget.take(reserved) {
-                        return false;
-                    }
-                }
-                let reserved = Reservation {
-                    budget: self.budget.clone(),
-                    bytes: reserved,
-                };
-                let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let texture = atlas_texture(device, self.label, self.format, size, layers);
-                let out_of_memory = out_of_memory.pop();
-                let validation = validation.pop();
-                self.pending_growth = Some(PendingGrowth {
-                    texture,
-                    size,
-                    layers,
-                    reserved,
-                    refusal: Box::pin(async move { out_of_memory.await.or(validation.await) }),
-                });
             }
-            let pending = self.pending_growth.as_mut().expect("set above");
-            let answer = pending
-                .refusal
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()));
-            let Poll::Ready(refusal) = answer else {
-                return false;
-            };
-            let mut grown = self.pending_growth.take().expect("set above");
-            let (held, asked) = (
-                self.bytes(self.size, self.layers),
-                self.bytes(grown.size, grown.layers),
-            );
-            if let Some(e) = refusal {
-                grown.texture.destroy();
-                // Half the step next. Under an eighth of the atlas it isn't
-                // worth a copy. A refusal at or below the held size stops
-                // growth until the retry.
-                let step = asked.saturating_sub(held) / 2;
-                self.ceiling = if asked <= held {
-                    0
-                } else {
-                    held + if step < held / 8 { 0 } else { step }
-                };
-                self.last_refusal = Some(Instant::now());
-                if asked < self.smallest_logged_refusal {
-                    self.smallest_logged_refusal = asked;
-                    eprintln!(
-                        "segcam Motion: the GPU refused {} of {} MB, it holds {} MB ({e})",
-                        self.label,
-                        asked >> 20,
-                        held >> 20
-                    );
-                }
-                continue;
+            match self.move_to_pending(device, queue, u64::MAX) {
+                Poll::Pending => return false,
+                Poll::Ready(true) => return true,
+                Poll::Ready(false) => continue,
             }
-            let kept = self.layers.min(grown.layers);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            encoder.copy_texture_to_texture(
-                self.texture.as_image_copy(),
-                grown.texture.as_image_copy(),
-                wgpu::Extent3d {
-                    width: self.size.0,
-                    height: self.size.1,
-                    depth_or_array_layers: kept,
-                },
-            );
-            queue.submit(Some(encoder.finish()));
-            self.rows.truncate(kept as usize);
-            for rows in &mut self.rows {
-                rows.deallocate(self.size.1, grown.size.1 - self.size.1);
-            }
-            for shelf in &mut self.shelves {
-                shelf
-                    .columns
-                    .deallocate(self.size.0, grown.size.0 - self.size.0);
-            }
-            self.rows
-                .extend((kept..grown.layers).map(|_| FreeRuns::new(grown.size.1)));
-            self.view = array_view(&grown.texture);
-            // A browser otherwise holds the old texture until its garbage
-            // collector runs.
-            std::mem::replace(&mut self.texture, grown.texture).destroy();
-            (self.size, self.layers) = (grown.size, grown.layers);
-            // The reserved bytes are the atlas's now. A smaller atlas gives back the rest.
-            grown.reserved.bytes = held.saturating_sub(asked);
-            return true;
         }
+    }
+
+    /// Copies up to `step` bytes of layers to the pending texture, and moves the atlas to it
+    /// once it has them all. `Ready(false)` when the GPU refused the texture.
+    fn move_to_pending(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        step: u64,
+    ) -> Poll<bool> {
+        let layer_bytes = self.bytes(self.size, 1);
+        let next = (self.pending_growth.as_mut()).expect("the caller requested a texture");
+        let mut refusal = None;
+        if !next.granted {
+            let answer = (next.refusal.as_mut()).poll(&mut Context::from_waker(Waker::noop()));
+            let Poll::Ready(answer) = answer else {
+                return Poll::Pending;
+            };
+            next.granted = answer.is_none();
+            refusal = answer;
+        }
+        if next.granted {
+            // The layers that got tiles since the last step come on top, so each step gets on.
+            let step = usize::try_from(step.div_ceil(layer_bytes)).unwrap_or(usize::MAX);
+            next.left = next.left.saturating_sub(step);
+            let count = next.uncopied.len().saturating_sub(next.left);
+            let layers: Vec<u32> = next.uncopied.iter().copied().take(count).collect();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            for run in layers.chunk_by(|a, b| a + 1 == *b) {
+                let origin = wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: run[0],
+                };
+                let at = |texture| wgpu::TexelCopyTextureInfo {
+                    origin,
+                    ..wgpu::Texture::as_image_copy(texture)
+                };
+                encoder.copy_texture_to_texture(
+                    at(&self.texture),
+                    at(&next.texture),
+                    wgpu::Extent3d {
+                        width: self.size.0,
+                        height: self.size.1,
+                        depth_or_array_layers: run.len() as u32,
+                    },
+                );
+            }
+            queue.submit(Some(encoder.finish()));
+            next.uncopied.retain(|layer| !layers.contains(layer));
+            if !next.uncopied.is_empty() {
+                return Poll::Pending;
+            }
+        }
+        let mut next = self.pending_growth.take().expect("polled above");
+        let (held, asked) = (
+            self.bytes(self.size, self.layers),
+            self.bytes(next.size, next.layers),
+        );
+        let shrinks = next.size == self.size && next.layers < self.layers;
+        if shrinks {
+            self.drain_to = None;
+        }
+        if let Some(e) = refusal {
+            next.texture.destroy();
+            if shrinks {
+                return Poll::Ready(false);
+            }
+            // Half the step next. Under an eighth of the atlas it isn't
+            // worth a copy. A refusal at or below the held size stops
+            // growth until the retry.
+            let step = asked.saturating_sub(held) / 2;
+            self.ceiling = if asked <= held {
+                0
+            } else {
+                held + if step < held / 8 { 0 } else { step }
+            };
+            self.last_refusal = Some(Instant::now());
+            if asked < self.smallest_logged_refusal {
+                self.smallest_logged_refusal = asked;
+                eprintln!(
+                    "segcam Motion: the GPU refused {} of {} MB, it holds {} MB ({e})",
+                    self.label,
+                    asked >> 20,
+                    held >> 20
+                );
+            }
+            return Poll::Ready(false);
+        }
+        let kept = self.layers.min(next.layers);
+        self.rows.truncate(kept as usize);
+        for rows in &mut self.rows {
+            rows.deallocate(self.size.1, next.size.1 - self.size.1);
+        }
+        for shelf in &mut self.shelves {
+            shelf
+                .columns
+                .deallocate(self.size.0, next.size.0 - self.size.0);
+        }
+        self.rows
+            .extend((kept..next.layers).map(|_| FreeRuns::new(next.size.1)));
+        self.view = array_view(&next.texture);
+        // A browser otherwise holds the old texture until its garbage
+        // collector runs.
+        std::mem::replace(&mut self.texture, next.texture).destroy();
+        (self.size, self.layers) = (next.size, next.layers);
+        // The reserved bytes are the atlas's now. A smaller atlas gives back the rest.
+        next.reserved.bytes = held.saturating_sub(asked);
+        self.set_demand(false);
+        Poll::Ready(true)
     }
 
     /// Texels in shelves, of the texels the atlas has.
@@ -665,6 +936,23 @@ impl Atlas {
 struct Atlases {
     tiles: Atlas,
     bars: Atlas,
+    /// From the start of a render until its draw is submitted.
+    rendering: bool,
+    last_render: Instant,
+    /// Another instance's render emptied the tile atlas since this one's last render.
+    tiles_lost: bool,
+}
+
+impl Atlases {
+    /// How long after its last render an instance in an editor counts as idle, so clips that
+    /// play together don't empty each other's atlases.
+    const IDLE_AFTER: Duration = Duration::from_secs(10);
+
+    /// Whether another instance may empty the tile atlas. Never a live one's, whose earlier
+    /// frames can't be read again.
+    fn is_idle(&self) -> bool {
+        self.tiles.exact && !self.rendering && self.last_render.elapsed() >= Self::IDLE_AFTER
+    }
 }
 
 /// Where a tile's pixels and title bar sit in the atlases: x, y and layer.
@@ -1337,6 +1625,11 @@ pub struct SwarmPass {
     targets: Option<Targets>,
     /// Windows oldest first, then the same newest first.
     instances: Option<(wgpu::Buffer, u64)>,
+    /// The trail's length and the canvas in the last draw of windows.
+    last_trail: Option<(u32, (i32, i32))>,
+    /// Draws left until the atlases shrink to what they used since the trail got shorter or
+    /// the canvas smaller.
+    draws_until_drain: Option<u32>,
     /// How long a draw waits for the GPU before it fails.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     readback_timeout: Duration,
@@ -1347,7 +1640,8 @@ pub struct SwarmPass {
 
 impl SwarmPass {
     /// The most bytes the tile atlases of every live instance on a device hold together, and the
-    /// most one instance holds in a render that isn't live. Less in a browser, where a phone may end the page rather than refuse an allocation.
+    /// most one instance holds in a render that isn't live. Less in a browser, where a phone may
+    /// end the page rather than refuse an allocation.
     const TILE_BUDGET_BYTES: u64 = if cfg!(target_arch = "wasm32") {
         256 << 20
     } else {
@@ -1405,6 +1699,14 @@ impl SwarmPass {
             limits,
             None,
         );
+        let atlases = Arc::new(Mutex::new(Atlases {
+            tiles,
+            bars,
+            rendering: false,
+            last_render: Instant::now(),
+            tiles_lost: false,
+        }));
+        shared.tile_budget.register(&atlases);
         Self {
             globals: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("segcam swarm pass globals"),
@@ -1418,7 +1720,7 @@ impl SwarmPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            atlases: Arc::new(Mutex::new(Atlases { tiles, bars })),
+            atlases,
             no_frame: placeholder(F::Rgba8Unorm),
             no_frame_16: placeholder(F::Rgba16Uint),
             no_samples: placeholder(F::Rg32Float),
@@ -1430,6 +1732,8 @@ impl SwarmPass {
             mask_samples: None,
             targets: None,
             instances: None,
+            last_trail: None,
+            draws_until_drain: None,
             readback_timeout: Duration::from_secs(1),
             #[cfg(test)]
             time_out_next_readback: false,
@@ -1437,19 +1741,41 @@ impl SwarmPass {
         }
     }
 
-    /// The GPU memory the tile and title bar atlases hold.
+    /// The GPU memory the tile and title bar atlases hold, with the textures they move to.
     pub(crate) fn atlas_bytes(&self) -> u64 {
         let atlases = lock(&self.atlases);
         [&atlases.tiles, &atlases.bars]
-            .map(|atlas| atlas.bytes(atlas.size, atlas.layers))
+            .map(|atlas| {
+                let next = atlas.pending_growth.as_ref();
+                atlas.bytes(atlas.size, atlas.layers)
+                    + next.map_or(0, |next| atlas.bytes(next.size, next.layers))
+            })
             .iter()
             .sum()
     }
 
-    /// Whether the next renders have to be exact, so other instances' atlases don't limit
-    /// this one's. Never in a browser, which may end the page over memory.
-    pub fn set_exact(&mut self, exact: bool) {
-        lock(&self.atlases).tiles.exact = exact && !cfg!(target_arch = "wasm32");
+    /// Starts a render. One that has to be `exact` isn't limited by what other instances'
+    /// atlases hold, except in a browser, which may end the page over memory. Returns whether
+    /// the tiles cut in earlier renders are gone, because another instance needed their room.
+    #[must_use]
+    pub fn begin_render(&mut self, exact: bool) -> bool {
+        let mut atlases = lock(&self.atlases);
+        atlases.tiles.exact = exact && !cfg!(target_arch = "wasm32");
+        atlases.rendering = true;
+        std::mem::take(&mut atlases.tiles_lost)
+    }
+
+    fn end_render(&self) {
+        let mut atlases = lock(&self.atlases);
+        atlases.rendering = false;
+        atlases.last_render = Instant::now();
+    }
+
+    /// Makes the instance idle, as one that last rendered a while ago is.
+    #[cfg(test)]
+    pub(crate) fn make_idle(&mut self) {
+        let last_render = Instant::now().checked_sub(Atlases::IDLE_AFTER);
+        lock(&self.atlases).last_render = last_render.expect("the PC was on for 10 s");
     }
 
     pub fn set_readback_timeout(&mut self, timeout: Duration) {
@@ -1501,6 +1827,9 @@ impl SwarmPass {
             texture: atlas_texture(device, tiles.label, tiles.format, size, layers),
             size,
             layers,
+            granted: false,
+            uncopied: BTreeSet::new(),
+            left: 0,
             reserved,
             refusal: Box::pin(std::future::pending()),
         });
@@ -1739,19 +2068,60 @@ impl SwarmPass {
         texels
     }
 
-    /// Widens the tile atlas so a tile as wide as the canvas fits.
+    /// Widens the tile atlas so a tile as wide as the canvas fits, and shrinks the atlases
+    /// where they have layers to give back.
     pub fn fit_tile_atlas(&mut self, canvas_width: u32) {
         let shared = self.shared.clone();
-        lock(&self.atlases)
-            .tiles
-            .widen(&shared.device, &shared.queue, canvas_width);
+        let mut atlases = lock(&self.atlases);
+        atlases.tiles.resize(&shared.device, &shared.queue);
+        atlases.bars.resize(&shared.device, &shared.queue);
+        (atlases.tiles).widen(&shared.device, &shared.queue, canvas_width);
+    }
+
+    /// Notes a draw of windows with a trail of `trail_frames` on `canvas`. A longer trail grows
+    /// the atlases ahead of its tiles. After a shorter trail or a smaller canvas it watches
+    /// what the atlases use for two trails, then has them drain to that. Tiles coming and
+    /// going on their own never shrink an atlas.
+    fn note_trail(&mut self, trail_frames: i32, canvas: (i32, i32)) {
+        let frames = trail_frames.max(1) as u32;
+        let (last_frames, last_canvas) = self.last_trail.unwrap_or((frames, canvas));
+        self.last_trail = Some((frames, canvas));
+        let texels =
+            |frames, (w, h): (i32, i32)| u64::from(frames) * w.max(0) as u64 * h.max(0) as u64;
+        let mut atlases = lock(&self.atlases);
+        let Atlases { tiles, bars, .. } = &mut *atlases;
+        if texels(frames, canvas) < texels(last_frames, last_canvas) {
+            self.draws_until_drain = Some(2 * frames);
+            for atlas in [&mut *tiles, &mut *bars] {
+                atlas.expected_layers = None;
+                atlas.reset_peak();
+            }
+        } else if frames > last_frames && canvas == last_canvas {
+            self.draws_until_drain = None;
+            for atlas in [&mut *tiles, &mut *bars] {
+                atlas.expect_growth(f64::from(frames) / f64::from(last_frames));
+            }
+        }
+        let Some(draws) = &mut self.draws_until_drain else {
+            return;
+        };
+        tiles.note_peak();
+        bars.note_peak();
+        *draws -= 1;
+        if *draws == 0 {
+            self.draws_until_drain = None;
+            tiles.drain_to_peak();
+            bars.drain_to_peak();
+        }
     }
 
     /// Whether an atlas is waiting for the GPU to answer a request to grow
     /// (browsers).
     pub fn atlas_growing(&self) -> bool {
         let atlases = lock(&self.atlases);
-        atlases.tiles.pending_growth.is_some() || atlases.bars.pending_growth.is_some()
+        let unanswered =
+            |atlas: &Atlas| (atlas.pending_growth.as_ref()).is_some_and(|next| !next.granted);
+        unanswered(&atlases.tiles) || unanswered(&atlases.bars)
     }
 
     /// Texels in use and texels held, for the tile atlas and the bar atlas.
@@ -1881,7 +2251,9 @@ impl SwarmPass {
                 depth_or_array_layers: 1,
             },
         );
-        Ok(shared.queue.submit(Some(encoder.finish())))
+        let submitted = shared.queue.submit(Some(encoder.finish()));
+        self.end_render();
+        Ok(submitted)
     }
 
     /// Submits the draw of `layers` at depth `C` into `target`, a frame on
@@ -1932,7 +2304,9 @@ impl SwarmPass {
             );
             write_output(&mut encoder, &output, &target.view, targets, &draw);
         }
-        Ok(shared.queue.submit(Some(encoder.finish())))
+        let submitted = shared.queue.submit(Some(encoder.finish()));
+        self.end_render();
+        Ok(submitted)
     }
 
     /// The format a draw of `content` at `depth` is composed in.
@@ -1960,6 +2334,9 @@ impl SwarmPass {
                 height,
                 limit,
             });
+        }
+        if !matches!(layers, Layers::Marks(_)) {
+            self.note_trail(s.trail_frames, (w, h));
         }
         let depth = depth_index::<C>();
         let m = SwarmMetrics::new(h);
@@ -3896,6 +4273,9 @@ mod tests {
             texture: atlas_texture(&device, "test", atlas.format, size, layers),
             size,
             layers,
+            granted: false,
+            uncopied: BTreeSet::new(),
+            left: 0,
             reserved: Reservation {
                 budget: None,
                 bytes: 0,
@@ -3984,6 +4364,65 @@ mod tests {
             assert_eq!(placed.len() as u64 * LAYER, 10 * LAYER - held_by_first);
         }
 
+        /// Frees the tiles of `placed` one by one from the oldest, as a trail does, with a new
+        /// tile for each where there is room.
+        fn turn_over(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            atlas: &mut Atlas,
+            placed: &mut Vec<[u32; 3]>,
+        ) {
+            for at in std::mem::take(placed) {
+                atlas.resize(device, queue);
+                atlas.free(at, 1024);
+                placed.extend(atlas.place(device, queue, 1024, 1024));
+            }
+            for _ in 0..20 {
+                atlas.resize(device, queue);
+            }
+        }
+
+        #[test]
+        fn refused_atlas_gets_equal_share() {
+            let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+            let budget = Arc::new(AtlasBudget::new(20 * LAYER));
+            let mut first = budgeted_atlas(&device, &budget);
+            let mut on_first = fill(&device, &queue, &mut first);
+            let mut second = budgeted_atlas(&device, &budget);
+            let mut on_second = fill(&device, &queue, &mut second);
+            assert!(on_second.len() < 5, "the first left {}", on_second.len());
+            turn_over(&device, &queue, &mut first, &mut on_first);
+            on_second.extend(fill(&device, &queue, &mut second));
+            assert_eq!((on_first.len(), on_second.len()), (10, 10));
+            assert!(budget.held() <= 20 * LAYER, "{} held", budget.held());
+        }
+
+        #[test]
+        fn small_atlas_yields_room() {
+            let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+            let budget = Arc::new(AtlasBudget::new(20 * LAYER));
+            let _small = budgeted_atlas(&device, &budget);
+            let mut large = budgeted_atlas(&device, &budget);
+            let mut placed = fill(&device, &queue, &mut large);
+            turn_over(&device, &queue, &mut large, &mut placed);
+            assert!(placed.len() >= 17, "{} layers", placed.len());
+        }
+
+        #[test]
+        fn share_splits_room_between_refused() {
+            let budget = AtlasBudget::new(1200);
+            let [small, a, b] = [budget.join(), budget.join(), budget.join()];
+            budget.set_demand(small, 200);
+            budget.set_demand(a, 900);
+            budget.set_demand(b, 100);
+            assert_eq!(budget.share(a), 900);
+            budget.set_demand(b, u64::MAX);
+            assert_eq!(budget.share(a), 500);
+            assert_eq!(budget.share(b), 500);
+            budget.leave(b);
+            assert_eq!(budget.share(a), 1000);
+        }
+
         #[test]
         fn drop_returns_room() {
             let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
@@ -4010,6 +4449,9 @@ mod tests {
                 texture: atlas_texture(&device, "test", format, size, layers),
                 size,
                 layers,
+                granted: false,
+                uncopied: (0..2).collect(),
+                left: 2,
                 reserved: Reservation {
                     budget: Some(budget.clone()),
                     bytes: 2 * LAYER,
@@ -4022,6 +4464,173 @@ mod tests {
             assert!(filled.is_err(), "the copy succeeded");
             drop(atlas);
             assert_eq!(budget.held(), 0);
+        }
+    }
+
+    mod shrink {
+        use super::*;
+
+        const LIMITS: AtlasLimits = AtlasLimits {
+            side: 1024,
+            layers: 256,
+            bytes: u64::MAX,
+        };
+
+        /// An atlas with a tile in each of its first `count` layers, and where they are.
+        fn filled(count: usize) -> (wgpu::Device, wgpu::Queue, Atlas, Vec<[u32; 3]>) {
+            let (device, queue, mut atlas) = test_atlas((1024, 1024), LIMITS);
+            let placed = Vec::from_fn(count, |_| {
+                (atlas.place(&device, &queue, 1024, 1024)).expect("under the limits")
+            });
+            (device, queue, atlas, placed)
+        }
+
+        #[test]
+        fn shrink_waits_for_upper_layers() {
+            let (device, queue, mut atlas, placed) = filled(30);
+            let grown = atlas.layers;
+            atlas.peak_rows = 8 * 1024;
+            atlas.drain_to_peak();
+            atlas.resize(&device, &queue);
+            assert_eq!(atlas.layers, grown, "the upper layers hold tiles");
+            for &at in &placed[4..] {
+                atlas.free(at, 1024);
+            }
+            for _ in 0..11 {
+                atlas.resize(&device, &queue);
+            }
+            assert_eq!(atlas.layers, 11);
+        }
+
+        #[test]
+        fn drain_places_in_kept_layers() {
+            let (device, queue, mut atlas, placed) = filled(30);
+            atlas.free(placed[2], 1024);
+            atlas.free(placed[29], 1024);
+            atlas.drain_to = Some(8);
+            assert_eq!(atlas.place(&device, &queue, 1024, 1024), Some(placed[2]));
+        }
+
+        #[test]
+        fn full_kept_layers_end_drain() {
+            let (device, queue, mut atlas, placed) = filled(30);
+            atlas.free(placed[29], 1024);
+            atlas.drain_to = Some(8);
+            assert_eq!(atlas.place(&device, &queue, 1024, 1024), Some(placed[29]));
+            assert_eq!(atlas.drain_to, None);
+        }
+
+        #[test]
+        fn small_saving_keeps_layers() {
+            let (_, _, mut atlas, _) = filled(30);
+            atlas.peak_rows = 24 * 1024;
+            atlas.drain_to_peak();
+            assert_eq!(atlas.drain_to, None);
+        }
+    }
+
+    /// A live swarm of one large window a frame.
+    mod trail_change {
+        use super::*;
+
+        const CANVAS: (i32, i32) = (640, 360);
+
+        struct Swarm {
+            pass: SwarmPass,
+            trail: std::collections::VecDeque<(Tile, AtlasAllocation)>,
+            frame: i32,
+        }
+
+        impl Swarm {
+            fn new(shared: &Arc<SwarmPipelines>) -> Self {
+                Self {
+                    pass: SwarmPass::new(shared.clone()),
+                    trail: Default::default(),
+                    frame: 0,
+                }
+            }
+
+            /// Draws `draws` frames with a trail of `trail_frames` and returns the last one.
+            fn play(&mut self, draws: i32, trail_frames: i32) -> Vec<Argb<u8>> {
+                let (w, h) = CANVAS;
+                let s = RenderSettings {
+                    trail_frames,
+                    ..RenderSettings::default()
+                };
+                let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
+                let mut out = vec![Argb::<u8>::default(); (w * h) as usize];
+                for _ in 0..draws {
+                    let n = self.frame % 90;
+                    self.frame += 1;
+                    self.pass.fit_tile_atlas(w as u32);
+                    let pixels = scene::frame_pixels::<u8>(w, h, n);
+                    let rect = PixelRect::new(3 * n, 20 + n, 300, 160);
+                    let tile = Tile {
+                        content_rect: rect,
+                        clipped_rect: rect,
+                        crop: Some(rect),
+                        cut_from: TileFrame::Analysed,
+                        title: String::new(),
+                        hidden: false,
+                    };
+                    self.trail.truncate(trail_frames as usize - 1);
+                    let view = View::from_pixels(&pixels, w, h);
+                    let tiles = std::slice::from_ref(&tile);
+                    let placed = self.pass.cut_tiles(tiles, Some(&view), None, false, h);
+                    self.trail.push_front((tile, placed.expect("room")));
+                    let windows = self.trail.iter().rev();
+                    let windows = windows.map(|(tile, placed)| (tile, placed.slots[0]));
+                    let mut view = ViewMut::from_pixels(&mut out, w, h);
+                    let layers = Layers::Windows(windows, Occlusion::Depth);
+                    (self.pass.draw(&mut view, layers, None, &s, &shadow)).expect("a draw");
+                }
+                out
+            }
+
+            fn texels_held(&self) -> [u64; 2] {
+                self.pass.atlas_usage().map(|(_, held)| held)
+            }
+        }
+
+        #[test]
+        fn shorter_trail_returns_layers() {
+            let context = gpu::test_context();
+            let mut swarm = Swarm::new(&context.swarm);
+            swarm.play(60, 24);
+            let start = swarm.texels_held();
+            let held = [0; 3].map(|_| {
+                swarm.play(130, 120);
+                assert!(swarm.texels_held()[0] > start[0], "the atlas never grew");
+                swarm.play(100, 24);
+                swarm.texels_held()
+            });
+            let one_layer = [1024 * 1024, 1024 * 256];
+            assert!(
+                held[0][0] <= start[0] + one_layer[0] && held[0][1] <= start[1] + one_layer[1],
+                "{held:?} held, {start:?} at the start"
+            );
+            assert_eq!(held, [held[0]; 3]);
+        }
+
+        /// Every frame while the atlas moves to a larger texture and to a smaller one, against
+        /// an atlas that grows only when a tile needs it and never shrinks.
+        #[test]
+        fn move_leaves_pictures_unchanged() {
+            let context = gpu::test_context();
+            let mut moving = Swarm::new(&context.swarm);
+            let mut still = Swarm::new(&context.swarm);
+            let mut moves = 0;
+            for (draws, trail_frames) in [(30, 12), (90, 60), (60, 12), (90, 60)] {
+                for n in 0..draws {
+                    still.pass.last_trail = None;
+                    let expected = still.play(1, trail_frames);
+                    assert_eq!(moving.play(1, trail_frames), expected, "draw {n}");
+                    let atlases = lock(&moving.pass.atlases);
+                    moves += usize::from(atlases.tiles.pending_growth.is_some());
+                }
+            }
+            assert!(moves > 0, "no draw met a move under way");
+            assert!(moving.texels_held()[0] <= 2 * still.texels_held()[0]);
         }
     }
 

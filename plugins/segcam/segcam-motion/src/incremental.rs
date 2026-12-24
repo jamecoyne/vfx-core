@@ -504,8 +504,10 @@ impl IncrementalRenderer {
         }
         self.open_drawer();
         // The tile cuts and the draw count against one render.
-        if let Some(drawer) = self.drawer.as_mut() {
-            drawer.begin_render(source.live());
+        if let Some(drawer) = self.drawer.as_mut()
+            && drawer.begin_render(source.live())
+        {
+            self.atlas = AtlasPlacements::default();
         }
         #[cfg(not(target_arch = "wasm32"))]
         let software = match &self.drawer {
@@ -5410,6 +5412,29 @@ mod tests {
             let drawn = render_budgeted(&mut edited, &s, &frames, n, frames.len()).pixels;
             assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
             assert!(!edited.report().atlas_full);
+        }
+
+        /// An exact render that needs room empties an idle instance's atlas, whose next render
+        /// reads its frames again.
+        #[test]
+        fn emptied_idle_instance_redraws_trail() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let frames = crossing();
+            let (s, n) = (swarm_settings(), frames.len() - 1);
+            let mut idle = small_atlas(slot_context, &dev, 64);
+            let expected = render_budgeted(&mut idle, &s, &frames, n, frames.len()).pixels;
+            idle.drawer.as_mut().expect("a drawer").make_idle();
+            let mut edited = small_atlas(slot_context, &dev, 64);
+            let budget = dev.swarm.tile_budget();
+            let limit = budget.held();
+            budget.set_limit(limit);
+            for state in [&mut edited, &mut idle] {
+                let drawn = render_budgeted(state, &s, &frames, n, frames.len()).pixels;
+                assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+                state.drawer.as_mut().expect("a drawer").make_idle();
+                assert!(budget.held() <= limit, "{} of {limit} held", budget.held());
+            }
         }
 
         /// An edit to the frame whose window covers frame 0's.
