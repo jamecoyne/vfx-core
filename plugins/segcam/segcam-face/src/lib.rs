@@ -418,7 +418,10 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
         let mut find_faces = || {
             if parts.face || parts.eyes || parts.mouth {
                 for face in &self.detector.detect(frame) {
-                    self.push_face(frame, face, parts);
+                    let mesh = self.mesh.as_mut().filter(|_| parts.eyes || parts.mouth);
+                    let outline = mesh.and_then(|mesh| mesh.landmarks(frame, face));
+                    let size = frame.frame_size();
+                    push_face(&mut self.segments, size, face, parts, outline.as_deref());
                 }
             }
         };
@@ -456,77 +459,78 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
         if let Err(panic) = finding {
             std::panic::resume_unwind(panic);
         }
-        for body in found {
-            self.push(Kind::Body, body.rect);
-        }
+        self.segments
+            .extend(found.iter().map(|body| Segment::new(Kind::Body, body.rect)));
         &self.segments
     }
+}
 
-    fn push_face(&mut self, frame: &dyn ModelInputs, face: &Face, parts: Parts) {
-        let r = face.rect;
-        if parts.face {
-            let (width, height) = frame.frame_size();
-            let w = r.h * height as f64 / width.max(1) as f64;
-            let square = Rect {
-                x: r.x + (r.w - w) / 2.0,
-                y: r.y + r.h * FACE_OFFSET_Y,
-                w,
-                h: r.h,
-            };
-            self.push(Kind::Face, square.clamped());
-            if let Some(pushed) = self.segments.last_mut() {
-                pushed.detected = Some(r);
-                pushed.landmarks = Some(face.landmarks);
-            }
-        }
-        let outline = if parts.eyes || parts.mouth {
-            self.mesh.as_mut().and_then(|m| m.landmarks(frame, face))
-        } else {
-            None
-        };
-        if let Some(points) = outline {
-            let bound = |indices: &[usize], scale: f64| {
-                scaled_bounding_box(indices.iter().map(|&i| points[i]), scale)
-            };
-            if parts.eyes {
-                let left = bound(&mesh::LEFT_EYE, EYE_OUTLINE_SCALE);
-                let right = bound(&mesh::RIGHT_EYE, EYE_OUTLINE_SCALE);
-                self.push(Kind::EyeLeft, left);
-                self.push(Kind::EyeRight, right);
-            }
-            if parts.mouth {
-                let mouth = bound(&mesh::OUTER_LIPS, LIP_OUTLINE_SCALE);
-                self.push(Kind::Mouth, mouth);
-            }
-            return;
-        }
-
-        let [left_eye, right_eye, _nose, mouth_left, mouth_right] = face.landmarks;
-        if parts.eyes {
-            let (w, h) = (r.w * EYE_WIDTH, r.h * EYE_HEIGHT);
-            self.push(Kind::EyeLeft, box_around(left_eye, w, h));
-            self.push(Kind::EyeRight, box_around(right_eye, w, h));
-        }
-        if parts.mouth {
-            let (w, h) = (
-                (mouth_right.0 - mouth_left.0).abs() * MOUTH_WIDTH,
-                r.h * MOUTH_HEIGHT,
-            );
-            let centre = (
-                (mouth_left.0 + mouth_right.0) / 2.0,
-                (mouth_left.1 + mouth_right.1) / 2.0 + h * MOUTH_OFFSET_Y,
-            );
-            self.push(Kind::Mouth, box_around(centre, w, h));
-        }
-    }
-
-    fn push(&mut self, kind: Kind, rect: Rect) {
-        self.segments.push(Segment {
+impl Segment {
+    fn new(kind: Kind, rect: Rect) -> Self {
+        Self {
             kind,
             rect,
             detected: None,
             landmarks: None,
+        }
+    }
+}
+
+/// Adds the `parts` of `face`, found in a frame of `width` by `height`. The eyes and mouth
+/// come from `outline`, the mesh's landmarks, or without one from the detector's points.
+fn push_face(
+    segments: &mut Vec<Segment>,
+    (width, height): (usize, usize),
+    face: &Face,
+    parts: Parts,
+    outline: Option<&[(f64, f64)]>,
+) {
+    let r = face.rect;
+    if parts.face {
+        let w = r.h * height as f64 / width.max(1) as f64;
+        let square = Rect {
+            x: r.x + (r.w - w) / 2.0,
+            y: r.y + r.h * FACE_OFFSET_Y,
+            w,
+            h: r.h,
+        };
+        segments.push(Segment {
+            detected: Some(r),
+            landmarks: Some(face.landmarks),
+            ..Segment::new(Kind::Face, square.clamped())
         });
+    }
+    let mut push = |kind, rect| segments.push(Segment::new(kind, rect));
+    if let Some(points) = outline {
+        let bound = |indices: &[usize], scale: f64| {
+            scaled_bounding_box(indices.iter().map(|&i| points[i]), scale)
+        };
+        if parts.eyes {
+            push(Kind::EyeLeft, bound(&mesh::LEFT_EYE, EYE_OUTLINE_SCALE));
+            push(Kind::EyeRight, bound(&mesh::RIGHT_EYE, EYE_OUTLINE_SCALE));
+        }
+        if parts.mouth {
+            push(Kind::Mouth, bound(&mesh::OUTER_LIPS, LIP_OUTLINE_SCALE));
+        }
+        return;
+    }
+
+    let [left_eye, right_eye, _nose, mouth_left, mouth_right] = face.landmarks;
+    if parts.eyes {
+        let (w, h) = (r.w * EYE_WIDTH, r.h * EYE_HEIGHT);
+        push(Kind::EyeLeft, box_around(left_eye, w, h));
+        push(Kind::EyeRight, box_around(right_eye, w, h));
+    }
+    if parts.mouth {
+        let (w, h) = (
+            (mouth_right.0 - mouth_left.0).abs() * MOUTH_WIDTH,
+            r.h * MOUTH_HEIGHT,
+        );
+        let centre = (
+            (mouth_left.0 + mouth_right.0) / 2.0,
+            (mouth_left.1 + mouth_right.1) / 2.0 + h * MOUTH_OFFSET_Y,
+        );
+        push(Kind::Mouth, box_around(centre, w, h));
     }
 }
 
