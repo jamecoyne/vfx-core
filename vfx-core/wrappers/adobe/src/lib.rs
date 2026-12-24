@@ -267,8 +267,9 @@ pub fn handle_command(
             cpu_pre_render(&mut extra, &in_data, params)
         }
         ae::Command::SmartRender { extra } if cpu => cpu_render(&extra),
-        ae::Command::GlobalSetdown if cpu => {
+        ae::Command::GlobalSetdown => {
             KEPT_EFFECTS.shut_down();
+            vfx_host::unload(&LOG);
             Ok(())
         }
         ae::Command::SmartPreRender { mut extra } => gpu_pre_render(&mut extra, &in_data, params),
