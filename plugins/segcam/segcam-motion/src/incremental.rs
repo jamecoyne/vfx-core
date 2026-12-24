@@ -1313,8 +1313,14 @@ impl IncrementalRenderer {
         let Some(tiles) = analysed.tiles else {
             return false;
         };
-        let tiles = &kept.record.tiles.insert(tiles).tiles;
+        kept.record.tiles = Some(tiles);
         self.atlas.frames.remove(&frame);
+        // A frame can be read again where reads have no budget, so its tiles wait for that.
+        if !plan.live && plan.fetch_budget.is_none() {
+            self.free_buried(plan, frame);
+        }
+        let tiles = (self.kept.get(&frame).and_then(|kept| kept.record.tiles.as_ref()))
+            .map_or(&[][..], |cut| &cut.tiles);
         let Some(drawer) = self.drawer.as_deref_mut() else {
             return false;
         };
@@ -1323,6 +1329,16 @@ impl IncrementalRenderer {
         let cut_tiles = |d: &mut Drawer| d.cut_tiles(tiles, view, faces.as_ref(), mirrored, height);
         self.atlas.cut(frame, cut_tiles, drawer, plan.live);
         true
+    }
+
+    /// Frees the room of the frames whose windows the frames up to `newest` bury. The frames
+    /// after it only add windows on top, so those stay buried in this render's picture.
+    fn free_buried(&mut self, plan: &RenderPlan<'_>, newest: i64) {
+        let (s, number) = (plan.s, plan.number);
+        let used = analysis_frames_used(s, number, plan.window_start).filter(|&f| f <= newest);
+        let pile = pile_of(&self.kept, s, used, plan.window_start, plan.canvas, |_| true);
+        let visible = pile.visible_entries().map(|p| p.frame).collect();
+        self.atlas.free_hidden(newest, &visible);
     }
 
     /// Frames before `oldest_held_frame` can't be re-cut. Re-key their cached results to the
@@ -2152,6 +2168,12 @@ impl AtlasPlacements {
         })
     }
 
+    /// Frees the room of the frames before `newest` that aren't in `visible`.
+    fn free_hidden(&mut self, newest: i64, visible: &BTreeSet<i64>) {
+        let hidden = (self.frames).extract_if(..newest, |f, _| !visible.contains(f));
+        self.freed.extend(hidden.map(|(f, _)| f));
+    }
+
     /// The windows of `pile` that render `number` draws: its visible tiles that have room in
     /// the atlas. Notes the visible tiles of frames not evicted for [`Self::hidden_to_free`].
     fn drawn_windows<'a>(&mut self, number: i64, pile: &Pile<'a>) -> Vec<PileEntry<'a>> {
@@ -2374,17 +2396,32 @@ fn build_pile<'a>(
     whole_only: bool,
 ) -> Pile<'a> {
     let window_start = number - count as i64 + 1;
+    if s.mode != OutputMode::Swarm {
+        return Pile::new(width, height, s.max_tiles);
+    }
+    let frames = analysis_frames_used(s, number, window_start);
+    pile_of(kept, s, frames, window_start, (width, height), |(frame, products)| {
+        !whole_only || !products.stale || *frame == number
+    })
+}
+
+/// The pile of `frames`, oldest first, of those that `shown` takes.
+fn pile_of<'a>(
+    kept: &'a BTreeMap<i64, KeptFrame>,
+    s: &RenderSettings,
+    frames: impl Iterator<Item = i64>,
+    window_start: i64,
+    (width, height): (i32, i32),
+    shown: impl Fn(&(i64, KeptProducts<'a>)) -> bool,
+) -> Pile<'a> {
     let mut pile = Pile::new(width, height, s.max_tiles);
-    if s.mode == OutputMode::Swarm {
-        for frame in analysis_frames_used(s, number, window_start) {
-            let key = analysis_key(s, frame, window_start);
-            let products = KeptProducts::of(kept, frame, &key, s.mirror);
-            if whole_only && products.stale && frame != number {
-                continue;
-            }
-            for (index, tile) in products.tiles.into_iter().flatten().enumerate() {
-                pile.push(PileEntry { tile, frame, index });
-            }
+    let products = frames.map(|frame| {
+        let key = analysis_key(s, frame, window_start);
+        (frame, KeptProducts::of(kept, frame, &key, s.mirror))
+    });
+    for (frame, products) in products.filter(shown) {
+        for (index, tile) in products.tiles.into_iter().flatten().enumerate() {
+            pile.push(PileEntry { tile, frame, index });
         }
     }
     pile
@@ -5515,6 +5552,31 @@ mod tests {
 
             fn many_at_once(&self) -> bool {
                 true
+            }
+        }
+
+        /// A cold render frees the frames that newer ones push out of the pile. A step back shows
+        /// them again.
+        #[test]
+        fn cold_render_frees_buried_frames() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let (frames, s) = (crossing(), two_tiles());
+            let render = |state: &mut IncrementalRenderer, n: usize| {
+                let mut pixels = vec![Argb::default(); (W * H) as usize];
+                let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+                let mut source = BesideOthers(&frames[..=n]);
+                (state.render_frame(&s, &mut source, n + 1, n as i64, out)).unwrap();
+                pixels
+            };
+            let mut state = small_atlas(slot_context, &dev, 64);
+            render(&mut state, 13);
+            let held = state.atlas.frames.len();
+            assert!(held <= 2, "{held} frames hold tiles, 2 windows show");
+            assert!(state.atlas.freed.len() > 2);
+            for n in [12, 10] {
+                let fresh = render(&mut renderer(), n);
+                assert!(within_gpu_bound(&render(&mut state, n), &fresh), "frame {n}");
             }
         }
 
