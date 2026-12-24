@@ -85,7 +85,7 @@ were stored from the CPU draw before it went, and WARP draws them identically. A
 |---|---|---|---|
 | Frames in | one per render, earlier frames on request, may skip when behind | checked out before the render, renders in parallel (MFR) | one per call, forward, GL texture |
 | Depth | float | 8, 16 and 32 bit | 8 bit |
-| Kept state | a cache under F3, F4 | on Windows one effect per input layer and settings, until anything upstream changes or 10 s pass without a render; none on adjustment layers and macOS | kept for the run; holds the current frame in full, and of earlier frames what the trail draws, so a setting changed live reaches new windows only |
+| Kept state | a cache under F3, F4 | one effect per input layer and settings, until anything upstream changes or 10 s pass without a render; none on adjustment layers | kept for the run; holds the current frame in full, and of earlier frames what the trail draws, so a setting changed live reaches new windows only |
 | Frame number | timeline frame | time divided by frame length | frames received, back to 0 on a seek back or resize |
 | Analysis (F13) | every frame below 90 fps, from the project's frame rate | same, from the frame length | every frame: no frame rate |
 | Faces every 2nd analysis (F7) | halves face cost | halves face cost where work is kept; otherwise one detection per render | halves face cost on Windows; on macOS faces run on every analysis |
@@ -141,5 +141,5 @@ keep F3; its PR says so and updates the reference outputs.
 Planned after 1.0 in [ROADMAP.md](ROADMAP.md).
 
 Premiere Pro, Nuke, Natron, Linux, iOS, the web; a draft playback mode; frames staying on the
-host's GPU; keeping work between renders in After Effects on macOS; Windows code signing; a live only build
+host's GPU; Windows code signing; a live only build
 option; splitting or refactoring vfx-core for reuse.

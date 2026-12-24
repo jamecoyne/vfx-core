@@ -37,9 +37,8 @@ While Resolve streams, a render reads the current frame and the frames not yet a
 caught when its frame renders, or at the next full check, which runs on the first two renders after
 a pause or a jump. A frame the host couldn't hand over counts as empty for that render and is read
 again on the next. In the OpenFX mini host, renders run forwards, backwards, shuffled and cold give
-the same output ([OpenFX](#openfx)). After Effects on Windows keeps the work between
-renders until something upstream changes ([host guide](../../../docs/DEVELOPING.md)), and on macOS it
-makes a new effect per render. Multi Frame Rendering on and off give the same frames.
+the same output ([OpenFX](#openfx)). After Effects keeps the work between
+renders until something upstream changes ([host guide](../../../docs/DEVELOPING.md)). Multi Frame Rendering on and off give the same frames.
 
 ### Resolve playback
 

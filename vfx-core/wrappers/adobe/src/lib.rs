@@ -901,14 +901,14 @@ fn view<C: CpuDepth>(layer: &ae::Layer) -> Option<View<'_, C>> {
     })
 }
 
-/// Whether renders keep their effects. Off on macOS and in Premiere Pro, where it hasn't run.
+/// Whether renders keep their effects. Off in Premiere Pro, where it has had little testing.
 /// `VFX_AE_KEEP=1` turns it on and `VFX_AE_KEEP=0` off.
 fn keeps_effects(in_data: &ae::InData) -> bool {
     static KEEPS: OnceLock<bool> = OnceLock::new();
     *KEEPS.get_or_init(|| match std::env::var("VFX_AE_KEEP").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => cfg!(windows) && !in_data.is_premiere(),
+        _ => !in_data.is_premiere(),
     })
 }
 
