@@ -776,6 +776,11 @@ impl DeviceSlot {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The [`Device::id`] of the newest device, the host's included, or 0 before the first.
+    pub fn last_device_id(&self) -> u64 {
+        self.state().last_id
+    }
+
     /// Returns the device without blocking, for live callers. If no device is open it
     /// starts opening one when a retry is due, and returns the reason there isn't one
     /// yet.

@@ -202,7 +202,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | Parameters: `ParamSpec`, `ParamKind`, `ParamValue`, `ParamValues`, `ParamError`, `Requires`, `Unit` | vfx-core |
 | `contract::check` and `Clip` (a kept render equals a fresh one; under a fetch budget, in order, and after a jump within `held_catch_up_renders` for a held frame and `stream_catch_up_renders` for a stream) | vfx-host |
 | `CpuInstance` and `CpuRenderError` (one kept effect per host instance) | vfx-host |
-| `device` (for exports, waits) and `try_device` (for live renders, never blocks): the core slot's device, for GPU effects that go through RAM. `pool_key`. `release_own_device`, which a target calls after it shares a device | vfx-host |
+| `try_device`: the core slot's device for a live render, never blocks. `pipeline::render_for_editor`: a GPU effect's render in an editor, which waits for a device. `pool_key`. `release_own_device`, which a target calls after it shares a device | vfx-host |
 | `pipeline::run` returns a `Result` and fails on a validation error in its own calls (`pipeline::checked`). `pipeline::evict_lost` | vfx-host |
 | `remove_d3d12_device` and `RemoveDeviceError`: removes a D3D12 device through D3D12's own call, for device loss tests | vfx-host |
 | `wait_for_next_device` and `NextDevice`: an editor waits for the slot's next device after a render failed because there was none. Once a wait has timed out, later renders don't wait again until a device is back | vfx-host |
@@ -455,7 +455,7 @@ conversions. Each host also has a harness that runs the effects:
     as an export render, so the effect also waits for its own pipelines. A GPU effect's render goes
     through `vfx_host::pipeline::render_for_editor`, which does all of this.
   - On After Effects' own Metal device the render fails without a second try, because the plugin
-    can't open that device again.
+    can't open that device again. Later frames go through RAM.
   - If the frame fails again, the render fails. OpenFX returns `kOfxStatFailed` and shows one
     error through the message suite. After Effects returns an error code.
   - Once a wait has timed out, later renders that find no device fail right away, and OpenFX

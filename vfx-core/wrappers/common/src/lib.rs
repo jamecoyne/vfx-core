@@ -16,8 +16,8 @@ mod rows;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use device::{
-    NextDevice, RemoveDeviceError, device, pool_key, release_own_device, remove_d3d12_device,
-    try_device, unload, wait_for_next_device,
+    NextDevice, RemoveDeviceError, pool_key, release_own_device, remove_d3d12_device, try_device,
+    unload, wait_for_next_device,
 };
 pub use kept::{CpuInstance, CpuRenderError};
 pub use pin::pin_module;
