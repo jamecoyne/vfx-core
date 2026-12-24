@@ -1870,6 +1870,10 @@ impl SwarmPass {
         let mut atlases = lock(&self.atlases);
         atlases.tiles.exact = exact && !cfg!(target_arch = "wasm32");
         atlases.tiles.rereads |= atlases.tiles.exact;
+        if exact {
+            // The GPU may have the room by now.
+            (atlases.tiles.last_refusal, atlases.tiles.ceiling) = (None, u64::MAX);
+        }
         atlases.rendering = true;
         std::mem::take(&mut atlases.tiles_lost)
     }
@@ -1887,6 +1891,14 @@ impl SwarmPass {
         let mut atlases = lock(&self.atlases);
         atlases.last_render = last_render.expect("the PC was on for 10 s");
         atlases.rendering = false;
+    }
+
+    /// Leaves the tile atlas as the GPU's refusal of a growth does.
+    #[cfg(test)]
+    pub(crate) fn refuse_growth(&mut self) {
+        let tiles = &mut lock(&self.atlases).tiles;
+        tiles.ceiling = tiles.bytes(tiles.size, tiles.layers);
+        tiles.last_refusal = Some(Instant::now());
     }
 
     pub fn set_readback_timeout(&mut self, timeout: Duration) {

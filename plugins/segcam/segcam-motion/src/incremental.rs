@@ -184,6 +184,8 @@ pub struct IncrementalRenderer {
     /// This render may be exported under a fetch budget, so an earlier frame's windows stay out
     /// until its background is all read.
     whole_only: bool,
+    /// [`RenderPlan::reused_faces_need_windows`] in the last render.
+    reused_faces_had_windows: Option<bool>,
     faces_wanted: bool,
     analyser: Analyser,
     readings: Vec<Reading>,
@@ -245,6 +247,12 @@ struct RenderPlan<'a> {
 }
 
 impl<'a> RenderPlan<'a> {
+    /// Whether faces need windows on the frames that reuse them, because the trail is too short
+    /// to reach the frame they were found on.
+    fn reused_faces_need_windows(&self) -> bool {
+        self.trail_len <= self.s.analysis_step.every
+    }
+
     fn new(
         s: &'a RenderSettings,
         source: &dyn FrameSource,
@@ -478,7 +486,7 @@ impl IncrementalRenderer {
     ) -> Result<(), RenderError> {
         self.drew_on_gpu = Some(false);
         self.incomplete = false;
-        self.source_is_live = source.live();
+        let after_live = std::mem::replace(&mut self.source_is_live, source.live());
         if out.is_empty() {
             return Ok(());
         }
@@ -533,6 +541,9 @@ impl IncrementalRenderer {
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));
         self.whole_only = plan.may_be_exported && plan.fetch_budget.is_some();
+        let exact = !plan.live;
+        self.atlas.begin_render(number, exact, after_live);
+        self.recut_reused_faces(&plan);
         let current_hash = self.check_for_restart(&plan, source);
         if !plan.live || !s.faces.any() {
             self.analyser.live_faces.forget();
@@ -1769,6 +1780,7 @@ impl IncrementalRenderer {
         self.atlas.frames.retain(|f, _| read.contains(f));
         self.atlas.cut.retain(|f| read.contains(f));
         self.atlas.freed.retain(|f| read.contains(f));
+        self.atlas.evicted.retain(|f| read.contains(f));
         // What was worked out from a frame this render doesn't read goes too, the current
         // frame's own included.
         if let Some(newest) = deferred.last() {
@@ -1836,6 +1848,25 @@ impl IncrementalRenderer {
         self.kept.retain(|f, _| frames.contains(f));
         self.atlas.frames.retain(|f, _| frames.contains(f));
         self.atlas.cut.retain(|f| frames.contains(f));
+        self.atlas.evicted.retain(|f| frames.contains(f));
+    }
+
+    /// Drops the tiles of frames that reuse an earlier one's faces when the trail got long enough
+    /// to show those on their own frame, or too short. A live source can't hand them over again.
+    fn recut_reused_faces(&mut self, plan: &RenderPlan<'_>) {
+        let own_windows = plan.reused_faces_need_windows();
+        let same = self.reused_faces_had_windows.replace(own_windows) == Some(own_windows);
+        if same || plan.live {
+            return;
+        }
+        for (frame, kept) in &mut self.kept {
+            let analysis = kept.record.analysis.as_ref();
+            if analysis.is_some_and(|found| found.key.face_source.is_some()) {
+                kept.record.tiles = None;
+                self.atlas.frames.remove(frame);
+                self.atlas.cut.remove(frame);
+            }
+        }
     }
 }
 
@@ -1964,14 +1995,13 @@ impl Analyser {
         frame_size: Option<(i32, i32)>,
     ) -> CutTiles {
         let s = plan.s;
-        // Reused faces need tiles here if the trail is at most `every` frames
-        // long, so it draws no earlier analysis, or if the windows of held faces would leave it
+        // Reused faces also need tiles here if the windows of held faces would leave the trail
         // before the next analysis, as a slow detection's do on a short trail.
         let next_analysis = frame + s.analysis_step.every;
         let held_windows_leaving = self
             .live_faces
             .windows_leave_before(next_analysis, plan.trail_len);
-        let include_reused_faces = plan.trail_len <= s.analysis_step.every || held_windows_leaving;
+        let include_reused_faces = plan.reused_faces_need_windows() || held_windows_leaving;
         let tiles = frame_tiles(
             motion,
             frame_size,
@@ -2002,6 +2032,10 @@ struct AtlasPlacements {
     cut: BTreeSet<i64>,
     /// Frames before this lost their room when the atlas was full, and aren't drawn.
     evicted_before: Option<i64>,
+    /// The frames without room since then.
+    evicted: BTreeSet<i64>,
+    /// The number of the last render.
+    last_number: i64,
     /// The last render's visible frames.
     shown: Option<ShownFrames>,
     /// Cut frames whose room went while none of their tiles was visible.
@@ -2084,9 +2118,24 @@ impl AtlasPlacements {
             let any_evicted = visible.iter().any(|p| p.frame < first_kept);
             visible.retain(|p| p.frame >= first_kept);
             if !any_evicted {
-                self.evicted_before = None;
+                self.end_eviction();
             }
         }
+    }
+
+    /// Lets evicted frames have room again. One is read and cut again once it is visible.
+    fn end_eviction(&mut self) {
+        self.evicted_before = None;
+        self.freed.append(&mut self.evicted);
+    }
+
+    /// Starts render `number`. An eviction ends on a step back, whose pile may fit, and when an
+    /// exact render repeats a frame or is the first `after_live` ones, which share their room.
+    fn begin_render(&mut self, number: i64, exact: bool, after_live: bool) {
+        if number < self.last_number || exact && (after_live || number == self.last_number) {
+            self.end_eviction();
+        }
+        self.last_number = number;
     }
 
     /// Frees the room of every frame not in `analysed`, the frames a render analyses. A frame
@@ -2095,6 +2144,7 @@ impl AtlasPlacements {
         self.frames.retain(|f, _| analysed.contains(f));
         self.cut.retain(|f| analysed.contains(f));
         self.freed.retain(|f| analysed.contains(f));
+        self.evicted.retain(|f| analysed.contains(f));
     }
 
     /// Cuts frame `frame`'s tiles into `drawer`'s atlas with `cut_tiles`, a call of
@@ -2117,7 +2167,9 @@ impl AtlasPlacements {
         if let Some(shown) = &mut self.shown {
             shown.cut_since.insert(frame);
         }
+        self.evicted.remove(&frame);
         if self.evicted_before.is_some_and(|kept| frame < kept) {
+            self.evicted.insert(frame);
             return;
         }
         loop {
@@ -2142,9 +2194,11 @@ impl AtlasPlacements {
             let evicted = self.frames.keys().next().copied();
             let Some(oldest) = evicted.filter(|&oldest| oldest < frame) else {
                 self.evicted_before = Some(frame + 1);
+                self.evicted.insert(frame);
                 return;
             };
             self.frames.remove(&oldest);
+            self.evicted.insert(oldest);
             self.evicted_before = Some(oldest + 1);
         }
     }
@@ -5287,6 +5341,87 @@ mod tests {
                 small.atlas.evicted_before, None,
                 "a visible frame lost its room"
             );
+        }
+
+        /// Frames 0 to 9 with a square of 60, then 10 to 13 with one of 12.
+        fn shrinking() -> Vec<Vec<Argb<u8>>> {
+            let square = |n: i32| if n < 10 { 60 } else { 12 };
+            let rect = |n: i32| [6 + n * 7, 4 + n % 2 * 20, square(n), square(n)];
+            (0..14).map(|n| bright(&[rect(n)])).collect()
+        }
+
+        /// A small atlas is full at the end of the clip. Earlier in it the pile fits.
+        #[test]
+        fn seek_back_after_eviction_draws_windows() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let (frames, s) = (crossing(), swarm_settings());
+            let mut small = small_atlas(slot_context, &dev, 2);
+            render_budgeted(&mut small, &s, &frames, 13, frames.len());
+            assert!(small.report().atlas_full, "the atlas isn't too small");
+            let n = 2;
+            let drawn = render_budgeted(&mut small, &s, &frames, n, frames.len()).pixels;
+            let expected = render_budgeted(&mut renderer(), &s, &frames, n, frames.len()).pixels;
+            assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+            assert!(!small.report().atlas_full);
+        }
+
+        /// Playback that dropped a frame ran out of room. The paused frame after it, and an
+        /// export, draw the windows it left out.
+        #[test]
+        fn exact_render_restores_evicted_windows() {
+            let _lock = gpu_test_lock();
+            let (slot_context, _) = test_device();
+            let frames = crossing();
+            let (s, n) = (swarm_settings(), frames.len() - 1);
+            let mut state = renderer_in(slot_context);
+            let expected = render_budgeted(&mut state, &s, &frames, n, frames.len()).pixels;
+            state.source_is_live = true;
+            state.atlas.evicted_before = Some(n as i64);
+            state.atlas.evicted = (state.atlas.frames)
+                .extract_if(..n as i64, |_, _| true)
+                .map(|(f, _)| f)
+                .collect();
+            let drawn = render_budgeted(&mut state, &s, &frames, n, frames.len()).pixels;
+            assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+        }
+
+        /// The large windows evicted in the cold render aren't among those it draws, but a step
+        /// back shows them.
+        #[test]
+        fn step_back_draws_evicted_windows() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let frames = shrinking();
+            let s = RenderSettings {
+                max_tiles: 3,
+                ..swarm_settings()
+            };
+            let mut small = small_atlas(slot_context, &dev, 4);
+            for n in [13, 11, 10, 9] {
+                let drawn = render_budgeted(&mut small, &s, &frames, n, frames.len()).pixels;
+                if small.report().atlas_full {
+                    continue;
+                }
+                let expected =
+                    render_budgeted(&mut renderer(), &s, &frames, n, frames.len()).pixels;
+                assert!(within_gpu_bound(&drawn, &expected), "frame {n} lost windows");
+            }
+        }
+
+        /// The GPU refused a growth before, and has the room by the time the windows need it.
+        #[test]
+        fn exact_render_forgets_refused_growth() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let (frames, s) = (crossing(), swarm_settings());
+            let mut kept = small_atlas(slot_context, &dev, 64);
+            render_budgeted(&mut kept, &s, &frames, 1, frames.len());
+            kept.drawer.as_mut().expect("a drawer").refuse_atlas_growth();
+            let drawn = render_budgeted(&mut kept, &s, &frames, 13, frames.len()).pixels;
+            let expected = render_budgeted(&mut renderer(), &s, &frames, 13, frames.len()).pixels;
+            assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+            assert!(!kept.report().atlas_full);
         }
 
         /// A cold render cuts the whole trail before it draws. With a small atlas it matches a

@@ -494,6 +494,11 @@ impl Drawer {
     }
 
     #[cfg(test)]
+    pub(crate) fn refuse_atlas_growth(&mut self) {
+        self.pass.refuse_growth();
+    }
+
+    #[cfg(test)]
     pub(crate) fn make_idle(&mut self) {
         self.pass.make_idle();
     }
