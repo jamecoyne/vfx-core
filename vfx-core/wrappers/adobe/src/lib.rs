@@ -9,15 +9,18 @@
 //! at their own depth, with the earlier frames they ask for checked out through wide time
 //! input.
 
+mod kept;
 #[cfg(target_os = "macos")]
 mod metal;
 mod params;
 mod pixel;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 use after_effects as ae;
+use kept::{CurrentReads, InputKey, KeptEffects};
 use pixel::{Depth, Placement};
 use vfx_core::cpu::{Depth as CpuDepth, FrameSource, Image, View, ViewMut};
 use vfx_core::{Context, CpuEffect, FrameOut, ParamSpec, ParamValues, Processor, Region};
@@ -220,6 +223,15 @@ pub unsafe fn entry_v3(
 /// `k` is the frame `k` before the current one.
 const CURRENT_FRAME_CHECKOUT_ID: i32 = 0;
 const SECOND_LAYER_CHECKOUT_ID: i32 = 1;
+/// Added to the ID of a CPU effect's earlier frame for each time a render has
+/// read it. After Effects hands out the pixels of each checkout once.
+const READ_AGAIN: i32 = 1 << 16;
+/// How often a render can read one earlier frame: to render, and again after a
+/// lost device.
+const READS: i32 = 2;
+/// The same for a render with a kept effect, which also compares frames and
+/// renders again after a full atlas.
+const KEYED_READS: i32 = 4;
 const EFFECT_LAYER_PARAM_INDEX: i32 = 0;
 
 fn specs() -> &'static [ParamSpec] {
@@ -254,6 +266,10 @@ pub fn handle_command(
             cpu_pre_render(&mut extra, &in_data, params)
         }
         ae::Command::SmartRender { extra } if cpu => cpu_render(&extra),
+        ae::Command::GlobalSetdown if cpu => {
+            KEPT_EFFECTS.shut_down();
+            Ok(())
+        }
         ae::Command::SmartPreRender { mut extra } => gpu_pre_render(&mut extra, &in_data, params),
         ae::Command::SmartRender { extra } => gpu_render(&extra, &in_data, params),
         #[cfg(target_os = "macos")]
@@ -699,7 +715,12 @@ struct CpuPreRenderPlan {
     /// How many frames were checked out, the current one included.
     frame_count: usize,
     ctx: Context,
+    /// `None` when the render needs a new effect.
+    key: Option<InputKey>,
 }
+
+/// The effects kept for later renders.
+static KEPT_EFFECTS: KeptEffects<InputKey, KeptEffect> = KeptEffects::new();
 
 fn cpu_pre_render(
     extra: &mut ae::PreRenderExtra,
@@ -710,9 +731,10 @@ fn cpu_pre_render(
     let ctx = context(in_data);
     // Slow setup starts here, so a render and Multi-Frame Rendering's other threads don't
     // wait in it.
-    let wanted = cpu_instance()?.with(|effect| {
+    let (wanted, keeps_state) = cpu_instance(false)?.with(|effect| {
         effect.values_known(&values);
-        effect.frames_before(&values, ctx.frame_rate)
+        let wanted = effect.frames_before(&values, ctx.frame_rate);
+        (wanted, effect.keeps_state())
     });
 
     // CPU effects see the whole frame, so ask for the whole layer whatever region After
@@ -736,6 +758,10 @@ fn cpu_pre_render(
         time_scale,
     )?;
 
+    let key = (keeps_state && keeps_effects())
+        .then(|| InputKey::new(in_data, &request, &values))
+        .flatten();
+
     // The frames before it, nearest first, up to the start of the layer.
     let mut frame_count = 1;
     for k in 1..=wanted as i32 {
@@ -743,14 +769,20 @@ fn cpu_pre_render(
         if time < 0 {
             break;
         }
-        let previous = callbacks.checkout_layer(
-            EFFECT_LAYER_PARAM_INDEX,
-            k,
-            &request,
-            time,
-            step,
-            time_scale,
-        )?;
+        let checkout = |id| {
+            callbacks.checkout_layer(
+                EFFECT_LAYER_PARAM_INDEX,
+                id,
+                &request,
+                time,
+                step,
+                time_scale,
+            )
+        };
+        let previous = checkout(k)?;
+        for read in 1..if key.is_some() { KEYED_READS } else { READS } {
+            checkout(k + read * READ_AGAIN)?;
+        }
         if ae::Rect::from(previous.result_rect).is_empty() {
             break;
         }
@@ -764,40 +796,62 @@ fn cpu_pre_render(
         values,
         frame_count,
         ctx,
+        key,
     });
     Ok(())
 }
 
-/// Hands a CPU effect one checked-out frame at a time, oldest first, each checked back in
-/// as soon as it's done with it. The current frame arrives already checked out: After
-/// Effects refuses the output until at least one input is.
-struct LayerFrames<'a, C> {
+/// The frames before the current one, as pre-render checked them out.
+struct EarlierFrames {
     callbacks: ae::SmartRenderCallbacks,
-    frame_count: usize,
+    /// How often each frame has been read, by how far back it is.
+    reads: Vec<i32>,
+}
+
+impl EarlierFrames {
+    /// Calls `f` with the frame `back` before the current one, which is checked
+    /// back in as soon as `f` returns.
+    fn with_layer(
+        &mut self,
+        back: usize,
+        f: &mut dyn FnMut(Option<&ae::Layer>),
+    ) -> Result<(), ae::Error> {
+        let id = (back as i32 + self.reads[back] * READ_AGAIN) as u32;
+        self.reads[back] += 1;
+        let layer = self.callbacks.checkout_layer_pixels(id)?;
+        f(layer.as_ref());
+        self.callbacks.checkin_layer_pixels(id)
+    }
+}
+
+/// Hands a CPU effect one checked-out frame at a time, oldest first. The current frame arrives
+/// already checked out: After Effects refuses the output until at least one input is.
+struct LayerFrames<'a, C> {
+    earlier: &'a mut EarlierFrames,
     current: Option<&'a ae::Layer>,
+    frame_count: usize,
+    /// Whether an [`InputKey`] stands for the frames.
+    keyed: bool,
     error: Option<ae::Error>,
     _depth: std::marker::PhantomData<C>,
 }
 
 impl<C: CpuDepth> FrameSource for LayerFrames<'_, C> {
     fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
-        let id = (self.frame_count - 1 - index) as i32;
-        if id == CURRENT_FRAME_CHECKOUT_ID {
-            f(self.current.and_then(view::<C>).map(C::image));
-            return;
+        let mut hand_over = |layer: Option<&ae::Layer>| f(layer.and_then(view::<C>).map(C::image));
+        let back = self.frame_count - 1 - index;
+        if back == 0 {
+            hand_over(self.current);
+        } else if self.error.is_some() {
+            hand_over(None);
+        } else if let Err(e) = self.earlier.with_layer(back, &mut hand_over) {
+            self.error = Some(e);
+            hand_over(None);
         }
-        match self.callbacks.checkout_layer_pixels(id as u32) {
-            Ok(layer) => {
-                f(layer.as_ref().and_then(view::<C>).map(C::image));
-                if let Err(e) = self.callbacks.checkin_layer_pixels(id as u32) {
-                    self.error.get_or_insert(e);
-                }
-            }
-            Err(e) => {
-                self.error.get_or_insert(e);
-                f(None);
-            }
-        }
+    }
+
+    fn fixed(&self) -> bool {
+        self.keyed
     }
 }
 
@@ -818,18 +872,58 @@ fn view<C: CpuDepth>(layer: &ae::Layer) -> Option<View<'_, C>> {
     })
 }
 
-/// The CPU effect for one render. After Effects never keeps one between renders: its cache
-/// and Multi-Frame Rendering ask for any frame, on any thread ([`vfx_host::CpuInstance`]).
-fn cpu_instance() -> Result<vfx_host::CpuInstance, ae::Error> {
-    vfx_host::CpuInstance::new(vfx_host::plugin().make, false)
-        .ok_or(ae::Error::BadCallbackParameter)
+/// Whether renders keep their effects. Off on macOS, where it hasn't run in After Effects.
+/// `VFX_AE_KEEP=1` turns it on and `VFX_AE_KEEP=0` off.
+fn keeps_effects() -> bool {
+    static KEEPS: OnceLock<bool> = OnceLock::new();
+    *KEEPS.get_or_init(|| match std::env::var("VFX_AE_KEEP").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg!(windows),
+    })
+}
+
+/// A new CPU effect, `kept` if later renders may take it ([`vfx_host::CpuInstance`]).
+fn cpu_instance(kept: bool) -> Result<vfx_host::CpuInstance, ae::Error> {
+    vfx_host::CpuInstance::new(vfx_host::plugin().make, kept).ok_or(ae::Error::BadCallbackParameter)
+}
+
+/// An effect kept for later renders.
+struct KeptEffect {
+    instance: vfx_host::CpuInstance,
+    current_reads: CurrentReads,
+}
+
+impl KeptEffect {
+    fn new() -> Result<Self, ae::Error> {
+        Ok(Self {
+            instance: cpu_instance(true)?,
+            current_reads: CurrentReads::default(),
+        })
+    }
+}
+
+/// A hash of a layer's pixels, without the padding of its rows.
+fn pixel_hash(layer: Option<&ae::Layer>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    if let Some(layer) = layer {
+        let row_bytes = layer.width() * 4 * layer.bit_depth() as usize / 8;
+        let (pixels, stride) = (layer.buffer(), layer.row_bytes().unsigned_abs());
+        let mut rows = vec![0u64; layer.height()];
+        vfx_host::by_rows(&mut rows, 1, |y, hash| {
+            let mut hasher = DefaultHasher::new();
+            hasher.write(&pixels[y * stride..][..row_bytes]);
+            hash[0] = hasher.finish();
+        });
+        rows.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn cpu_render(extra: &ae::SmartRenderExtra) -> Result<(), ae::Error> {
     let plan = extra
         .pre_render_data::<CpuPreRenderPlan>()
         .ok_or(ae::Error::BadCallbackParameter)?;
-    let instance = cpu_instance()?;
     let callbacks = extra.callbacks();
     let current = callbacks.checkout_layer_pixels(CURRENT_FRAME_CHECKOUT_ID as u32)?;
     let result = (|| {
@@ -841,36 +935,104 @@ fn cpu_render(extra: &ae::SmartRenderExtra) -> Result<(), ae::Error> {
             output.bit_depth(),
             plan.frame_count
         ));
-        instance.with(|effect| {
-            catch_unwind(AssertUnwindSafe(|| match output.bit_depth() {
-                8 => render_at_depth::<u8>(effect, plan, callbacks, current.as_ref(), &mut output),
-                16 => {
-                    render_at_depth::<u16>(effect, plan, callbacks, current.as_ref(), &mut output)
-                }
-                32 => {
-                    render_at_depth::<f32>(effect, plan, callbacks, current.as_ref(), &mut output)
-                }
-                _ => Err(ae::Error::BadCallbackParameter),
-            }))
-            .unwrap_or(Err(ae::Error::BadCallbackParameter))
-        })
+        let mut earlier = EarlierFrames {
+            callbacks,
+            reads: vec![0; plan.frame_count],
+        };
+        match plan.key {
+            Some(key) => render_kept(key, plan, current.as_ref(), &mut earlier, &mut output),
+            None => {
+                let effect = cpu_instance(false)?;
+                render_with(&effect, plan, current.as_ref(), &mut earlier, &mut output)
+            }
+        }
     })();
     // Every way out checks the current frame back in.
     callbacks.checkin_layer_pixels(CURRENT_FRAME_CHECKOUT_ID as u32)?;
     result
 }
 
+/// Renders with the effect kept for `key`, or keeps the one it makes.
+fn render_kept(
+    key: InputKey,
+    plan: &CpuPreRenderPlan,
+    current: Option<&ae::Layer>,
+    earlier: &mut EarlierFrames,
+    output: &mut ae::Layer,
+) -> Result<(), ae::Error> {
+    let frame = plan.ctx.frame;
+    // Before the wait for the effect, which other renders wait for too.
+    let current_hash = pixel_hash(current);
+    let mut effect = KEPT_EFFECTS.take(key, frame, KeptEffect::new)?;
+    let consistent = effect
+        .current_reads
+        .confirm(frame, plan.frame_count, |back| {
+            let mut hash = 0;
+            earlier.with_layer(back, &mut |layer| hash = pixel_hash(layer))?;
+            Ok(hash)
+        });
+    match consistent {
+        Ok(true) => {}
+        Ok(false) => {
+            effect.refuse_key();
+            effect = KEPT_EFFECTS.take(key, frame, KeptEffect::new)?;
+        }
+        Err(e) => {
+            if e == ae::Error::InterruptCancel {
+                let bytes = effect.instance.report().atlas_bytes;
+                effect.keep(bytes);
+            }
+            return Err(e);
+        }
+    }
+    let mut rendered = render_with(&effect.instance, plan, current, earlier, output);
+    // A render that the GPU gave no room for tiles left out windows. It gets the
+    // room of the idle effects.
+    if rendered.is_ok() && effect.instance.report().atlas_full && KEPT_EFFECTS.clear() {
+        *effect = KeptEffect::new()?;
+        rendered = render_with(&effect.instance, plan, current, earlier, output);
+    }
+    // After Effects interrupts a render when the user moves on. The frames it
+    // didn't hand over count as missing, so the work on the others is good.
+    let usable = matches!(rendered, Ok(()) | Err(ae::Error::InterruptCancel));
+    let report = effect.instance.report();
+    if usable && !report.atlas_full {
+        effect.current_reads.note(frame, current_hash);
+        effect.keep(report.atlas_bytes);
+    }
+    rendered
+}
+
+fn render_with(
+    instance: &vfx_host::CpuInstance,
+    plan: &CpuPreRenderPlan,
+    current: Option<&ae::Layer>,
+    earlier: &mut EarlierFrames,
+    output: &mut ae::Layer,
+) -> Result<(), ae::Error> {
+    instance.with(|effect| {
+        catch_unwind(AssertUnwindSafe(|| match output.bit_depth() {
+            8 => render_at_depth::<u8>(effect, plan, current, earlier, output),
+            16 => render_at_depth::<u16>(effect, plan, current, earlier, output),
+            32 => render_at_depth::<f32>(effect, plan, current, earlier, output),
+            _ => Err(ae::Error::BadCallbackParameter),
+        }))
+        .unwrap_or(Err(ae::Error::BadCallbackParameter))
+    })
+}
+
 fn render_at_depth<C: CpuDepth>(
     effect: &mut dyn CpuEffect,
     plan: &CpuPreRenderPlan,
-    callbacks: ae::SmartRenderCallbacks,
     current: Option<&ae::Layer>,
+    earlier: &mut EarlierFrames,
     output: &mut ae::Layer,
 ) -> Result<(), ae::Error> {
     let mut frames = LayerFrames::<C> {
-        callbacks,
-        frame_count: plan.frame_count,
+        earlier,
         current,
+        frame_count: plan.frame_count,
+        keyed: plan.key.is_some(),
         error: None,
         _depth: std::marker::PhantomData,
     };
@@ -893,9 +1055,10 @@ fn render_at_depth<C: CpuDepth>(
     // If a render failed because there was no device, it waits for the slot's next device
     // and runs once more. After Effects' frames aren't live, so the effect also waits for
     // whatever it builds on that device.
-    if rendered
-        .as_ref()
-        .is_err_and(vfx_core::RenderError::needs_device)
+    if frames.error.is_none()
+        && rendered
+            .as_ref()
+            .is_err_and(vfx_core::RenderError::needs_device)
         && vfx_host::wait_for_next_device() == vfx_host::NextDevice::Ready
     {
         rendered = render(&mut frames);
@@ -947,7 +1110,7 @@ pub fn render_legacy(
             render_frame(values, in_layer, layer.as_ref(), out_layer, ctx)
         }
         Processor::Cpu(_) => {
-            let instance = cpu_instance()?;
+            let instance = cpu_instance(false)?;
             struct SingleFrame<'a, C>(&'a ae::Layer, std::marker::PhantomData<C>);
             impl<C: CpuDepth> FrameSource for SingleFrame<'_, C> {
                 fn with_frame(&mut self, _index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {

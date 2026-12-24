@@ -230,6 +230,8 @@ fn render(
 /// Without a budget every frame must match: in several orders, with the
 /// parameter sets in `values` taking turns, after edits upstream, with frames
 /// missing and after clearing the history.
+/// Frames from a [fixed](FrameSource::fixed) source must match in the same orders,
+/// also after renders that a host interrupted.
 ///
 /// Under a [fetch budget](FrameSource::fetch_budget) each render reads at most
 /// the budget, or twice it while catching up, and:
@@ -285,12 +287,37 @@ pub fn check(make: fn() -> Processor, clip: &Clip, values: &[ParamValues]) -> Re
         ("backwards", "backwards, again", (0..n).rev().collect()),
         ("shuffled", "shuffled, again", shuffled),
     ];
-    for (name, again, order) in orders {
+    for (name, again, order) in &orders {
         let mut kept = cpu_effect(make);
         for (i, &number) in order.iter().enumerate() {
             let values = &values[i % values.len()];
             compare(&mut *kept, clip, number, &[], values, name)?;
             compare(&mut *kept, clip, number, &[], values, again)?;
+        }
+    }
+    for (_, _, order) in &orders {
+        let mut kept = cpu_effect(make);
+        for (i, &number) in order.iter().enumerate() {
+            let values = &values[i % values.len()];
+            // A host can stop handing over frames when the user moves on, and
+            // ask for this frame again or go to the next.
+            if i % 2 == 1 {
+                let interrupted: Vec<i64> = (number - i as i64 * 5 % 17..number).collect();
+                render(&mut *kept, clip, number, &interrupted, values, None, true)?;
+            }
+            if i % 4 == 1 {
+                continue;
+            }
+            let got = render(&mut *kept, clip, number, &[], values, None, true)?;
+            let fresh = &mut *cpu_effect(make);
+            let want = render(fresh, clip, number, &[], values, None, false)?;
+            if let Some(pixel) = got.iter().zip(&want).position(|(a, b)| a != b) {
+                return Err(Mismatch::Differs {
+                    what: "fixed frames in any order",
+                    frame: number,
+                    pixel,
+                });
+            }
         }
     }
 
@@ -572,6 +599,8 @@ mod tests {
     struct Sums {
         seen: std::collections::BTreeMap<i64, u8>,
         trust: bool,
+        /// Keeps a missing frame as an empty one.
+        keeps_missing: bool,
     }
 
     impl CpuEffect for Sums {
@@ -605,7 +634,8 @@ mod tests {
                 frames.with_frame(index, &mut |image| {
                     let sum = match image {
                         Some(Image::U8(v)) => v.row(0)[0].red,
-                        _ => 0,
+                        _ if self.keeps_missing => 0,
+                        _ => return,
                     };
                     self.seen.insert(frame, sum);
                     total = total.wrapping_add(sum);
@@ -690,6 +720,22 @@ mod tests {
             let err = check(make, &clip(), &[ParamValues::new(&[])]).expect_err("stale");
             assert!(
                 matches!(&err, Mismatch::Differs { what, .. } if what.contains("edited")),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn rejects_kept_missing_frame() {
+            let make = || {
+                Processor::Cpu(Box::new(Sums {
+                    trust: true,
+                    keeps_missing: true,
+                    ..Sums::default()
+                }))
+            };
+            let err = check(make, &clip(), &[ParamValues::new(&[])]).expect_err("kept");
+            assert!(
+                matches!(&err, Mismatch::Differs { what, .. } if what.contains("fixed")),
                 "{err}"
             );
         }

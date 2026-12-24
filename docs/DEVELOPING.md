@@ -82,7 +82,23 @@ first render.
 
 A `CpuEffect` that keeps work between renders returns `true` from `keeps_state`. OpenFX, FFGL and
 the preview then keep one per instance (`vfx_host::CpuInstance`). `CpuInstance` also rebuilds the effect
-after a panic. After Effects never keeps one.
+after a panic.
+
+After Effects on Windows keeps one effect for each input layer with its settings (`vfx-ae`'s
+`kept.rs`). Its receipt for the layer (`PF_GetCurrentState`) changes with every edit upstream, and a
+new receipt starts a new effect. Multi-Frame Rendering's threads take turns with it. It is dropped
+after 10 s without a render, and when After Effects unloads the plugin.
+
+Some renders still get an effect of their own:
+- on an adjustment layer, because the receipt leaves out the layers below;
+- while one of the effect's parameters is animated;
+- on a layer that plays backwards;
+- for 10 s after After Effects handed out other pixels for a frame as the current one than as an
+  earlier one, as when a script starts a render slightly before a frame's time;
+- on macOS, where keeping isn't tested yet.
+
+`VFX_AE_KEEP=1` in After Effects' environment turns keeping on where it is off, and `VFX_AE_KEEP=0`
+turns it off, to compare the two.
 
 When a host's frames stop following on, it calls `clear_history`. That happens on a seek back, a clip
 loop or a resize. An effect that holds GPU resources implements `clear_history`, so those resources

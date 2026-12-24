@@ -2,7 +2,8 @@
 //!
 //! An effect that [keeps state](vfx_core::CpuEffect::keeps_state) is kept for the instance
 //! by a host that can keep one (OpenFX, FFGL, the preview), and made anew for every
-//! render otherwise, as After Effects must for its cache and Multi-Frame Rendering.
+//! render otherwise. After Effects keeps some by what they read, not by instance
+//! (`vfx-ae`'s `kept` module).
 //! Either way the output must be what a new effect renders from the same frames:
 //! [`crate::contract`] checks that. A render that panicked can leave the effect half
 //! updated, so the effect is made again.

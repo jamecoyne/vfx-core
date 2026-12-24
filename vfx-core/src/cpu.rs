@@ -383,7 +383,8 @@ pub trait FrameSource {
 
     /// Whether a frame's pixels stay as handed over, so an effect that keeps work between
     /// renders needn't read an earlier frame again. True for a host's own copies
-    /// ([`History`]) and for OpenFX in Resolve while renders stream; false where the host
+    /// ([`History`]), for OpenFX in Resolve while renders stream and for After Effects where
+    /// its receipt for the layer says nothing upstream has changed; false where the host
     /// renders earlier frames on request and an edit upstream can change them.
     ///
     /// A source that restarts its numbering hands out a different current frame, which an

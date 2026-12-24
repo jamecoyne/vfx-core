@@ -126,7 +126,8 @@ pub trait CpuEffect: Send {
     }
 
     /// Whether the effect keeps computed state between renders. Hosts that can keep one
-    /// effect per instance then do (OpenFX, FFGL, the preview); After Effects never does. What
+    /// effect per instance then do (OpenFX, FFGL, the preview). After Effects on Windows keeps
+    /// one per input layer and settings, which any thread may render with. What
     /// it keeps must not change any frame, even when earlier frames change upstream or a host
     /// can't hand one over, except under a
     /// [fetch budget](crate::cpu::FrameSource::fetch_budget), where a render may
