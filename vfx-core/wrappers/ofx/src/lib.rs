@@ -796,6 +796,39 @@ fn fetch_budget_bytes() -> usize {
     }
 }
 
+/// The most bytes of earlier frames a render that could start an export fetches, counted as
+/// [`FETCH_BUDGET_BYTES`] is. Resolve keeps every image until the render returns, so what doesn't
+/// fit is drawn from what was kept, and the export's first frames miss some of the trail.
+///
+/// On macOS a fetched frame takes 75 MB at 1080p in float, 2.3 times its pixels, and 60% of the
+/// machine's memory may go to them. That is 192 frames on 24 GB and 64 on 8 GB; the defaults
+/// read 41.
+fn start_budget_bytes() -> usize {
+    #[cfg(target_os = "macos")]
+    if let Some(memory) = physical_memory() {
+        return (memory as f64 * 0.6 / 2.3) as usize;
+    }
+    4 << 30
+}
+
+/// The machine's memory in bytes.
+#[cfg(target_os = "macos")]
+fn physical_memory() -> Option<u64> {
+    let mut bytes = 0_u64;
+    let mut size = size_of::<u64>();
+    // SAFETY: hw.memsize is a 64 bit integer, and `size` says how much room there is.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut bytes).cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && bytes > 0).then_some(bytes)
+}
+
 /// The frames of `canvas` at `depth` that fit in `bytes`, at least 2: a stream
 /// under a budget reads `budget - 1` new frames a render, so 1 would never
 /// catch up. Above 8K in float 2 frames are more than 1 GiB.
@@ -903,6 +936,24 @@ struct StreamPosition {
     /// the start of a loop, so this render checks everything, unless renders
     /// carry on straight after it.
     possible_stop: bool,
+    /// Another frame straight after a render that checked the earlier ones, or that did so itself.
+    /// Nobody edits a clip in that time, so earlier frames are taken as unchanged. An export's
+    /// first renders come this way, out of order, and so does the play from a pause.
+    after_check: bool,
+}
+
+impl StreamPosition {
+    /// Whether the kept earlier frames are taken as unchanged. Any other render checks them.
+    fn earlier_unchanged(self) -> bool {
+        self.continues || self.after_check
+    }
+
+    /// Whether the render keeps to playback's small fetch budget and draws what it kept until
+    /// later ones have read the rest. An export looks like a play from a pause, so every render
+    /// that could start one reads all it needs, as far as [`start_budget_bytes`] goes.
+    fn may_catch_up(self) -> bool {
+        self.continues || self.possible_stop
+    }
 }
 
 /// Steps of one frame before a skipped frame counts as dropped.
@@ -961,6 +1012,7 @@ fn stream_position(
         possible_stop: soon
             && step.abs() > MAX_STREAM_STEP
             && last.stream.single_steps >= RUN_BEFORE_DROPS,
+        after_check: !last.stream.may_catch_up() && gap < MAX_RESUME_GAP && step != 0,
     }
 }
 
@@ -1226,13 +1278,17 @@ impl CpuRender<'_> {
                 fetched: None,
                 decoded_pixels,
                 decoded_index: None,
-                earlier_frames_unchanged: self.stream.continues,
+                earlier_frames_unchanged: self.stream.earlier_unchanged(),
                 frames_dropped: self.stream.frames_dropped,
                 current_index: self.frame_count - 1,
                 // A fresh effect has nothing kept to draw while it catches up.
                 // Holding fetched images is measured in Resolve only.
                 fetch_budget: (self.effect.is_kept() && host::is_resolve())
-                    .then(|| frames_within(fetch_budget_bytes(), canvas, self.output.depth)),
+                    .then(|| match self.stream.may_catch_up() {
+                        true => fetch_budget_bytes(),
+                        false => start_budget_bytes(),
+                    })
+                    .map(|bytes| frames_within(bytes, canvas, self.output.depth)),
                 times: timing::enabled().then(timing::RenderTimes::default),
             };
             let started = timing::start(&frames.times);
@@ -1276,7 +1332,7 @@ impl CpuRender<'_> {
                 let line = timing::RenderLine {
                     frame: self.ctx.frame,
                     frames_asked: self.frame_count,
-                    earlier_unchanged: self.stream.continues,
+                    earlier_unchanged: self.stream.earlier_unchanged(),
                     frames_dropped: self.stream.frames_dropped,
                     render,
                     output: started.elapsed(),

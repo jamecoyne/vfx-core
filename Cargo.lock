@@ -3607,6 +3607,7 @@ dependencies = [
 name = "vfx-ofx"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "vfx-core",
  "vfx-host",
 ]
