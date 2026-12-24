@@ -753,6 +753,8 @@ struct Compose {
 struct MarkCompose {
     format: wgpu::TextureFormat,
     backdrop: wgpu::RenderPipeline,
+    /// Gives the windows' rounded corners depth, so they cover older marks.
+    corners: wgpu::RenderPipeline,
     marks: wgpu::RenderPipeline,
 }
 
@@ -980,6 +982,7 @@ impl SwarmPipelines {
         format: wgpu::TextureFormat,
         blend: Option<wgpu::BlendState>,
         depth_buffer: Option<(wgpu::CompareFunction, bool)>,
+        write_mask: wgpu::ColorWrites,
     ) -> wgpu::RenderPipeline {
         // An output reads the composite, which the compose pipelines draw
         // into and so can't have bound.
@@ -1026,7 +1029,7 @@ impl SwarmPipelines {
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask,
                     })],
                 }),
                 multiview_mask: None,
@@ -1039,6 +1042,7 @@ impl SwarmPipelines {
         if let Some(compose) = made.iter().find(|c| c.format == format) {
             return compose.clone();
         }
+        const ALL: wgpu::ColorWrites = wgpu::ColorWrites::ALL;
         use wgpu::CompareFunction::{Always, Less};
         let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let windows = Some((&WINDOW_ATTRIBUTES[..], size_of::<WindowInstance>()));
@@ -1050,6 +1054,7 @@ impl SwarmPipelines {
                 format,
                 None,
                 Some((Always, false)),
+                ALL,
             ),
             body: self.pipeline(
                 ("vs_body", "fs_body"),
@@ -1057,6 +1062,7 @@ impl SwarmPipelines {
                 format,
                 None,
                 Some((Less, true)),
+                ALL,
             ),
             window: self.pipeline(
                 ("vs_window", "fs_window"),
@@ -1064,6 +1070,7 @@ impl SwarmPipelines {
                 format,
                 over,
                 Some((Less, false)),
+                ALL,
             ),
         });
         made.push(compose.clone());
@@ -1077,8 +1084,10 @@ impl SwarmPipelines {
         if let Some(compose) = made.iter().find(|c| c.format == format) {
             return compose.clone();
         }
+        use wgpu::ColorWrites;
         let untested = Some((wgpu::CompareFunction::Always, false));
         let uncovered = Some((wgpu::CompareFunction::Less, false));
+        let windows = Some((&WINDOW_ATTRIBUTES[..], size_of::<WindowInstance>()));
         let marks = Some((&MARK_ATTRIBUTES[..], size_of::<MarkInstance>()));
         let compose = Arc::new(MarkCompose {
             format,
@@ -1088,8 +1097,24 @@ impl SwarmPipelines {
                 format,
                 None,
                 untested,
+                ColorWrites::ALL,
             ),
-            marks: self.pipeline(("vs_mark", "fs_mark"), marks, format, None, uncovered),
+            corners: self.pipeline(
+                ("vs_corners", "fs_corners"),
+                windows,
+                format,
+                None,
+                Some((wgpu::CompareFunction::Less, true)),
+                ColorWrites::empty(),
+            ),
+            marks: self.pipeline(
+                ("vs_mark", "fs_mark"),
+                marks,
+                format,
+                None,
+                uncovered,
+                ColorWrites::ALL,
+            ),
         });
         made.push(compose.clone());
         compose
@@ -1104,7 +1129,14 @@ impl SwarmPipelines {
         let output = Arc::new(Output {
             format,
             entry,
-            pipeline: self.pipeline(("vs_fullscreen", entry), None, format, None, None),
+            pipeline: self.pipeline(
+                ("vs_fullscreen", entry),
+                None,
+                format,
+                None,
+                None,
+                wgpu::ColorWrites::ALL,
+            ),
         });
         made.push(output.clone());
         output
@@ -2428,9 +2460,15 @@ fn compose(
         Content::Windows(occlusion) => {
             compose_windows(&mut pass, &shared.compose(format), draw, occlusion);
             if draw.marks_over_windows > 0 {
-                let windows = 2 * u64::from(draw.count) * size_of::<WindowInstance>() as u64;
-                pass.set_pipeline(&shared.mark_compose(format).marks);
-                pass.set_vertex_buffer(0, draw.instances.slice(windows..));
+                let marks = shared.mark_compose(format);
+                let windows = u64::from(draw.count) * size_of::<WindowInstance>() as u64;
+                if draw.count > 0 {
+                    pass.set_pipeline(&marks.corners);
+                    pass.set_vertex_buffer(0, draw.instances.slice(..windows));
+                    pass.draw(0..24, 0..draw.count);
+                }
+                pass.set_pipeline(&marks.marks);
+                pass.set_vertex_buffer(0, draw.instances.slice(2 * windows..));
                 pass.draw(0..6, 0..draw.marks_over_windows);
             }
         }
@@ -2826,21 +2864,17 @@ mod tests {
         }
     }
 
-    /// The marks of a window go under the windows over it.
-    #[test]
-    fn window_covers_older_marks() {
-        let _lock = gpu::gpu_test_lock();
+    /// Two overlapping windows, for boxes of these bounds, and the canvas pixels that Swarm
+    /// overlay changes over them.
+    fn overlaid_windows(
+        bounds: [crate::motion::NormRect; 2],
+        (w, h): (i32, i32),
+    ) -> (Vec<Tile>, impl Fn(i32, i32) -> bool) {
         let context = gpu::test_context();
-        let (w, h) = (320, 180);
         let motion = crate::motion::Segmentation {
-            blobs: [(0.1, 0.3), (0.3, 0.4)]
-                .map(|(x, y)| crate::motion::Blob {
-                    bounds: crate::motion::NormRect {
-                        x,
-                        y,
-                        w: 0.4,
-                        h: 0.4,
-                    },
+            blobs: bounds
+                .map(|bounds| crate::motion::Blob {
+                    bounds,
                     ..Default::default()
                 })
                 .to_vec(),
@@ -2876,13 +2910,50 @@ mod tests {
             drawn
         };
         let (plain, marked) = (draw(None), draw(Some(&marks)));
-        let changed = |x: i32, y: i32| {
+        let changed = move |x: i32, y: i32| {
             let at = (y * w + x) as usize;
             plain[at] != marked[at]
         };
+        (tiles, changed)
+    }
+
+    /// The marks of a window go under the windows over it.
+    #[test]
+    fn window_covers_older_marks() {
+        let _lock = gpu::gpu_test_lock();
+        let bounds = [(0.1, 0.3), (0.3, 0.4)].map(|(x, y)| crate::motion::NormRect {
+            x,
+            y,
+            w: 0.4,
+            h: 0.4,
+        });
+        let (_, changed) = overlaid_windows(bounds, (320, 180));
         assert!(changed(32, 100), "the lower window's left edge");
         assert!(changed(96, 100), "the upper window's left edge");
         assert!(!changed(159, 100), "the lower window's covered edge");
+    }
+
+    /// The bottom edge of a lower window's box runs through the upper window's rounded corners.
+    #[test]
+    fn rounded_corner_covers_older_marks() {
+        let _lock = gpu::gpu_test_lock();
+        let (w, h) = (1920, 1080);
+        let rect = |x, y, w, h| crate::motion::NormRect { x, y, w, h };
+        // The lower box ends 5 pixels above the upper one's bottom, and is wider on both sides.
+        let upper = rect(0.4, 0.4, 0.2, 0.2);
+        let lower = rect(0.3, 0.3, 0.4, 0.3 - 5.0 / 1080.0);
+        let (tiles, changed) = overlaid_windows([lower, upper], (w, h));
+        let window = tiles[1].content_rect;
+        let (left, right) = (window.x, window.x + window.w - 1);
+        let bottom = window.y + window.h;
+        let row = (bottom - 9..bottom - 4)
+            .find(|&row| changed(left - 3, row) && changed(right + 3, row))
+            .expect("the lower box's edge beside the corners");
+        // Inside the arc, and clear of the upper box's own edges.
+        for x in 5..chrome::CORNER_RADIUS {
+            assert!(!changed(left + x, row), "{x} pixels into the left corner");
+            assert!(!changed(right - x, row), "{x} pixels into the right corner");
+        }
     }
 
     /// Two boxes and a mask with soft edges between them.
