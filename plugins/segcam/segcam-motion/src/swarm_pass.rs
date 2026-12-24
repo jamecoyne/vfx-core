@@ -215,11 +215,34 @@ pub(crate) struct AtlasBudget {
     limit: AtomicU64,
     /// Includes growths the GPU hasn't answered yet.
     held: AtomicU64,
-    /// What each atlas asks for: the bytes it holds, or `u64::MAX` after it was refused room.
-    demands: Mutex<BTreeMap<u64, u64>>,
+    demands: Mutex<BTreeMap<u64, Demand>>,
     next_member: AtomicU64,
     /// The atlases of every instance on the device.
     instances: Mutex<Vec<Weak<Mutex<Atlases>>>>,
+}
+
+/// What one atlas asks of the budget.
+struct Demand {
+    held: u64,
+    last_render: Instant,
+    /// When it was last refused room it needed.
+    refused: Option<Instant>,
+}
+
+impl Demand {
+    /// How long a refusal counts. An atlas still short of room is refused again within a trail.
+    const REFUSAL_LASTS: Duration = Duration::from_secs(10);
+    /// How long after its last render an instance still counts as running.
+    const RUNNING_FOR: Duration = Duration::from_secs(2);
+
+    fn is_running(&self) -> bool {
+        self.last_render.elapsed() < Self::RUNNING_FOR
+    }
+
+    fn wants_more(&self) -> bool {
+        let refused = |at: Instant| at.elapsed() < Self::REFUSAL_LASTS;
+        self.is_running() && self.refused.is_some_and(refused)
+    }
 }
 
 impl AtlasBudget {
@@ -265,35 +288,52 @@ impl AtlasBudget {
         }
     }
 
-    /// A new atlas's key for [`Self::set_demand`] and [`Self::share`].
-    fn join(&self) -> u64 {
-        self.next_member.fetch_add(1, Ordering::Relaxed)
+    /// A new atlas's key, for an atlas that holds `held` bytes.
+    fn join(&self, held: u64) -> u64 {
+        let member = self.next_member.fetch_add(1, Ordering::Relaxed);
+        let demand = Demand {
+            held,
+            last_render: Instant::now(),
+            refused: None,
+        };
+        lock(&self.demands).insert(member, demand);
+        member
     }
 
     fn leave(&self, member: u64) {
         lock(&self.demands).remove(&member);
     }
 
-    fn set_demand(&self, member: u64, bytes: u64) {
-        lock(&self.demands).insert(member, bytes);
+    fn update(&self, member: u64, change: impl FnOnce(&mut Demand)) {
+        if let Some(demand) = lock(&self.demands).get_mut(&member) {
+            change(demand);
+        }
     }
 
-    /// The most bytes `member` may hold: what the other atlases leave when each of them gets
-    /// its demand or an equal part of the budget, whichever is less.
+    /// Whether another running atlas was refused room.
+    fn others_want_more(&self, member: u64) -> bool {
+        (lock(&self.demands).iter()).any(|(&other, d)| other != member && d.wants_more())
+    }
+
+    /// The most bytes `member` may hold: what the other running atlases leave when each of them
+    /// gets what it asks for or an equal part, whichever is less. An atlas that wants more asks
+    /// for all, and the rest ask for what they hold. What stopped atlases hold comes off first.
     fn share(&self, member: u64) -> u64 {
         let demands = lock(&self.demands);
-        let mut others: Vec<u64> = (demands.iter())
-            .filter(|&(&other, _)| other != member)
-            .map(|(_, &bytes)| bytes)
+        let others = (demands.iter()).filter(|&(&other, _)| other != member);
+        let (running, stopped): (Vec<_>, Vec<_>) = others.partition(|(_, d)| d.is_running());
+        let stopped: u64 = stopped.iter().map(|(_, d)| d.held).sum();
+        let mut left = (self.limit.load(Ordering::Relaxed)).saturating_sub(stopped);
+        let mut asked: Vec<u64> = (running.iter())
+            .map(|(_, d)| if d.wants_more() { u64::MAX } else { d.held })
             .collect();
-        others.sort_unstable();
-        let mut left = self.limit.load(Ordering::Relaxed);
-        for (i, &demand) in others.iter().enumerate() {
-            let equal = left / (others.len() + 1 - i) as u64;
-            if demand >= equal {
+        asked.sort_unstable();
+        for (i, &bytes) in asked.iter().enumerate() {
+            let equal = left / (asked.len() + 1 - i) as u64;
+            if bytes >= equal {
                 return equal;
             }
-            left -= demand;
+            left -= bytes;
         }
         left
     }
@@ -383,10 +423,15 @@ struct Atlas {
     /// The render has to be exact, so what other atlases hold doesn't limit this one. A clip
     /// nobody plays keeps its atlas, and would leave the others in an editor without windows.
     exact: bool,
+    /// It had an exact render, so its host can hand earlier frames over again, as an editor
+    /// does. Resolve's playback turns live when it drops a frame.
+    rereads: bool,
     member: u64,
     /// The layers a shrink keeps. New rects go below it, and the texture shrinks once the
     /// layers above are empty.
     drain_to: Option<u32>,
+    /// When the GPU last refused the texture of a shrink.
+    shrink_refused: Option<Instant>,
     /// The layers a longer trail is expected to fill, until it has.
     expected_layers: Option<u32>,
     /// The most rows in shelves since [`Self::reset_peak`].
@@ -487,6 +532,7 @@ impl Atlas {
     /// doesn't hold twice what its tiles need.
     const MOST_LAYERS_ADDED: u32 = 8;
     const GROWTH_RETRY_AFTER: Duration = Duration::from_secs(60);
+    const SHRINK_RETRY_AFTER: Duration = Duration::from_secs(5);
     /// The most bytes one render copies to the next texture, unless its tiles need the room.
     /// Tests copy a layer a render, so a move takes them several renders too.
     const SHRINK_STEP: u64 = if cfg!(test) { 1 } else { 64 << 20 };
@@ -503,7 +549,7 @@ impl Atlas {
         let size = (size.0.min(limits.side), size.1.min(limits.side));
         let layers = atlas_layers(size, 2, limits.layers);
         let texture = atlas_texture(device, label, format, size, layers);
-        let atlas = Self {
+        let mut atlas = Self {
             label,
             format,
             view: array_view(&texture),
@@ -514,10 +560,12 @@ impl Atlas {
             shelves: Vec::new(),
             pending_growth: None,
             limits,
-            member: budget.as_ref().map_or(0, |budget| budget.join()),
+            member: 0,
             budget,
             exact: false,
+            rereads: false,
             drain_to: None,
+            shrink_refused: None,
             expected_layers: None,
             peak_rows: 0,
             ceiling: u64::MAX,
@@ -525,8 +573,9 @@ impl Atlas {
             smallest_logged_refusal: u64::MAX,
         };
         if let Some(budget) = &atlas.budget {
-            budget.take_unchecked(atlas.bytes(size, layers));
-            budget.set_demand(atlas.member, atlas.bytes(size, layers));
+            let held = atlas.bytes(size, layers);
+            budget.take_unchecked(held);
+            atlas.member = budget.join(held);
         }
         atlas
     }
@@ -536,7 +585,7 @@ impl Atlas {
         let size = (1024, 1024);
         let budget = self.budget.clone();
         let mut atlas = Self::new(device, self.label, self.format, size, self.limits, budget);
-        atlas.exact = self.exact;
+        (atlas.exact, atlas.rereads) = (self.exact, self.rereads);
         atlas
     }
 
@@ -631,17 +680,19 @@ impl Atlas {
         self.shelves.iter().map(|s| s.layer + 1).max().unwrap_or(0)
     }
 
-    /// The most layers of the current size the atlas's share of the budget holds.
+    /// The most layers of the current size the atlas may keep: those in its share while another
+    /// running atlas wants more, else all. In an editor it keeps what it has, since an exact
+    /// render doesn't need another one's room.
     fn layers_in_share(&self) -> u32 {
-        let share = (self.budget.as_ref().filter(|_| !self.exact))
+        let share = (self.budget.as_ref())
+            .filter(|b| !self.exact && !self.rereads && b.others_want_more(self.member))
             .map_or(u64::MAX, |b| b.share(self.member));
         u32::try_from(share / self.bytes(self.size, 1)).unwrap_or(u32::MAX)
     }
 
-    fn set_demand(&self, refused: bool) {
+    fn note_refusal(&self) {
         if let Some(budget) = &self.budget {
-            let held = self.bytes(self.size, self.layers);
-            budget.set_demand(self.member, if refused { u64::MAX } else { held });
+            budget.update(self.member, |d| d.refused = Some(Instant::now()));
         }
     }
 
@@ -677,29 +728,19 @@ impl Atlas {
     /// time. It drains to its share when another atlas on the device was refused room, and
     /// shrinks once a drain's layers are empty.
     fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if let Some(budget) = &self.budget {
+            budget.update(self.member, |d| d.last_render = Instant::now());
+        }
         if self.pending_growth.is_none() {
             let share = self.layers_in_share();
             let wanted = self.drain_to.unwrap_or(self.layers).min(share);
             let kept = atlas_layers(self.size, wanted, self.layers);
             self.drain_to = (kept < self.layers).then_some(kept);
-            if self.drain_to.is_some() {
-                if self.used_layers() > kept {
-                    return;
-                }
-                self.request_texture(device, self.size, kept, 0);
-            } else if let Some(expected) = self.expected_layers {
-                let filling = self.used_layers() + self.layers / 4 >= self.layers;
-                let wanted = expected.min(self.layers * 2);
-                if wanted <= self.layers {
-                    self.expected_layers = None;
-                }
-                if wanted <= self.layers
-                    || !filling
-                    || !self.request_layers(device, self.size, wanted)
-                {
-                    return;
-                }
-            } else {
+            let started = match self.drain_to {
+                Some(kept) => self.start_shrink(device, kept),
+                None => self.start_expected_growth(device),
+            };
+            if !started {
                 return;
             }
         }
@@ -710,6 +751,36 @@ impl Atlas {
             Self::GROWTH_STEP
         };
         let _ = self.move_to_pending(device, queue, step);
+    }
+
+    /// Asks for the texture of a drain to `kept` layers once the layers above are empty.
+    fn start_shrink(&mut self, device: &wgpu::Device, kept: u32) -> bool {
+        let resting = |at: Instant| at.elapsed() < Self::SHRINK_RETRY_AFTER;
+        if self.used_layers() > kept || self.shrink_refused.is_some_and(resting) {
+            return false;
+        }
+        self.request_texture(device, self.size, kept, 0);
+        true
+    }
+
+    /// Asks for the layers a longer trail is expected to fill, once the atlas is nearly full. It
+    /// asks for at least a step of [`Self::grow`], since a trail that gets longer frame by frame
+    /// would otherwise ask for a texture for every layer.
+    fn start_expected_growth(&mut self, device: &wgpu::Device) -> bool {
+        let Some(expected) = self.expected_layers else {
+            return false;
+        };
+        if expected <= self.layers {
+            self.expected_layers = None;
+            return false;
+        }
+        let filling = self.used_layers() + self.layers / 4 >= self.layers;
+        let needed = expected.min(self.layers * 2);
+        filling && self.request_layers(device, self.size, needed, needed.max(self.next_step()))
+    }
+
+    fn next_step(&self) -> u32 {
+        self.layers + self.layers.min(Self::MOST_LAYERS_ADDED)
     }
 
     /// Asks the GPU for the texture that replaces this one, `reserved` bytes larger.
@@ -742,15 +813,26 @@ impl Atlas {
     }
 
     /// Asks for a texture of `wanted` layers, or as many as the limits and the budget leave.
-    /// `false` when that is no growth or would drop a layer in use.
-    fn request_layers(&mut self, device: &wgpu::Device, size: (u32, u32), wanted: u32) -> bool {
+    /// `false` when that is no growth or would drop a layer in use. Fewer than `needed` layers
+    /// count as a refusal.
+    fn request_layers(
+        &mut self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        needed: u32,
+        wanted: u32,
+    ) -> bool {
         let held = self.bytes(self.size, self.layers);
+        if let Some(budget) = self.budget.as_ref().filter(|_| !self.exact) {
+            let missing = (u64::from(needed) * self.bytes(size, 1)).saturating_sub(held);
+            budget.empty_idle(device, missing);
+        }
         let own_limit = self.limits.bytes.min(self.ceiling);
         let budgeted =
             (self.budget.as_ref()).map_or(u64::MAX, |b| b.most_for(self.member, held, self.exact));
         let most_layers = own_limit.min(budgeted) / self.bytes(size, 1);
-        if u64::from(wanted) * self.bytes(size, 1) > budgeted {
-            self.set_demand(true);
+        if u64::from(needed) * self.bytes(size, 1) > budgeted {
+            self.note_refusal();
         }
         let most = u64::from(self.limits.layers).min(most_layers) as u32;
         let layers = atlas_layers(size, wanted.min(most), most);
@@ -767,7 +849,7 @@ impl Atlas {
                 budget.empty_idle(device, reserved);
                 budget.take_unchecked(reserved);
             } else if !budget.take(reserved) {
-                self.set_demand(true);
+                self.note_refusal();
                 return false;
             }
         }
@@ -796,12 +878,12 @@ impl Atlas {
                     self.size.0.max(width.next_power_of_two().min(side)),
                     self.size.1.max(rows),
                 );
-                let wanted = if size == self.size {
-                    self.layers + self.layers.min(Self::MOST_LAYERS_ADDED)
+                let (needed, wanted) = if size == self.size {
+                    (self.layers + 1, self.next_step())
                 } else {
-                    self.layers
+                    (self.layers, self.layers)
                 };
-                if !self.request_layers(device, size, wanted) {
+                if !self.request_layers(device, size, needed, wanted) {
                     return false;
                 }
             }
@@ -871,12 +953,10 @@ impl Atlas {
             self.bytes(next.size, next.layers),
         );
         let shrinks = next.size == self.size && next.layers < self.layers;
-        if shrinks {
-            self.drain_to = None;
-        }
         if let Some(e) = refusal {
             next.texture.destroy();
             if shrinks {
+                self.shrink_refused = Some(Instant::now());
                 return Poll::Ready(false);
             }
             // Half the step next. Under an eighth of the atlas it isn't
@@ -919,7 +999,12 @@ impl Atlas {
         (self.size, self.layers) = (next.size, next.layers);
         // The reserved bytes are the atlas's now. A smaller atlas gives back the rest.
         next.reserved.bytes = held.saturating_sub(asked);
-        self.set_demand(false);
+        if shrinks {
+            (self.drain_to, self.shrink_refused) = (None, None);
+        }
+        if let Some(budget) = &self.budget {
+            budget.update(self.member, |d| (d.held, d.refused) = (asked, None));
+        }
         Poll::Ready(true)
     }
 
@@ -948,10 +1033,10 @@ impl Atlases {
     /// play together don't empty each other's atlases.
     const IDLE_AFTER: Duration = Duration::from_secs(10);
 
-    /// Whether another instance may empty the tile atlas. Never a live one's, whose earlier
-    /// frames can't be read again.
+    /// Whether another instance may empty the tile atlas. Never in a live host, which can't hand
+    /// earlier frames over again.
     fn is_idle(&self) -> bool {
-        self.tiles.exact && !self.rendering && self.last_render.elapsed() >= Self::IDLE_AFTER
+        self.tiles.rereads && !self.rendering && self.last_render.elapsed() >= Self::IDLE_AFTER
     }
 }
 
@@ -1761,6 +1846,7 @@ impl SwarmPass {
     pub fn begin_render(&mut self, exact: bool) -> bool {
         let mut atlases = lock(&self.atlases);
         atlases.tiles.exact = exact && !cfg!(target_arch = "wasm32");
+        atlases.tiles.rereads |= atlases.tiles.exact;
         atlases.rendering = true;
         std::mem::take(&mut atlases.tiles_lost)
     }
@@ -1775,7 +1861,9 @@ impl SwarmPass {
     #[cfg(test)]
     pub(crate) fn make_idle(&mut self) {
         let last_render = Instant::now().checked_sub(Atlases::IDLE_AFTER);
-        lock(&self.atlases).last_render = last_render.expect("the PC was on for 10 s");
+        let mut atlases = lock(&self.atlases);
+        atlases.last_render = last_render.expect("the PC was on for 10 s");
+        atlases.rendering = false;
     }
 
     pub fn set_readback_timeout(&mut self, timeout: Duration) {
@@ -4411,16 +4499,73 @@ mod tests {
         #[test]
         fn share_splits_room_between_refused() {
             let budget = AtlasBudget::new(1200);
-            let [small, a, b] = [budget.join(), budget.join(), budget.join()];
-            budget.set_demand(small, 200);
-            budget.set_demand(a, 900);
-            budget.set_demand(b, 100);
+            let [_, a, b] = [200, 900, 100].map(|held| budget.join(held));
             assert_eq!(budget.share(a), 900);
-            budget.set_demand(b, u64::MAX);
+            budget.update(b, |d| d.refused = Some(Instant::now()));
             assert_eq!(budget.share(a), 500);
             assert_eq!(budget.share(b), 500);
             budget.leave(b);
             assert_eq!(budget.share(a), 1000);
+        }
+
+        fn ago(time: Duration) -> Instant {
+            let then = Instant::now().checked_sub(time);
+            then.expect("the PC was on for a while")
+        }
+
+        /// A second atlas was refused room beside a full one. Returns the layers the first one
+        /// has before and after its next renders, with the second one's demand changed.
+        fn layers_beside_refused(change: impl FnOnce(&mut Demand)) -> (u32, u32) {
+            let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+            let budget = Arc::new(AtlasBudget::new(20 * LAYER));
+            let mut first = budgeted_atlas(&device, &budget);
+            let mut on_first = fill(&device, &queue, &mut first);
+            let before = first.layers;
+            let mut second = budgeted_atlas(&device, &budget);
+            fill(&device, &queue, &mut second);
+            budget.update(second.member, change);
+            turn_over(&device, &queue, &mut first, &mut on_first);
+            (before, first.layers)
+        }
+
+        #[test]
+        fn running_atlas_drains_beside_refused() {
+            let (before, after) = layers_beside_refused(|_| {});
+            assert!(after < before, "{before} to {after}");
+        }
+
+        #[test]
+        fn stopped_atlas_loses_claim() {
+            let (before, after) =
+                layers_beside_refused(|d| d.last_render = ago(Demand::RUNNING_FOR));
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        fn old_refusal_loses_claim() {
+            let (before, after) =
+                layers_beside_refused(|d| d.refused = Some(ago(Demand::REFUSAL_LASTS)));
+            assert_eq!(before, after);
+        }
+
+        /// Three clips in an editor went over the budget, and playback of one drops a frame.
+        #[test]
+        fn dropped_frame_keeps_editor_layers() {
+            let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+            let budget = Arc::new(AtlasBudget::new(20 * LAYER));
+            let mut clips = [0; 3].map(|_| {
+                let mut atlas = budgeted_atlas(&device, &budget);
+                (atlas.exact, atlas.rereads) = (true, true);
+                let placed = Vec::from_fn(12, |_| {
+                    (atlas.place(&device, &queue, 1024, 1024)).expect("an exact atlas grows")
+                });
+                (atlas, placed)
+            });
+            let (playing, placed) = &mut clips[2];
+            let layers = playing.layers;
+            playing.exact = false;
+            turn_over(&device, &queue, playing, placed);
+            assert_eq!((playing.layers, placed.len()), (layers, 12));
         }
 
         #[test]
@@ -4518,6 +4663,45 @@ mod tests {
             atlas.drain_to = Some(8);
             assert_eq!(atlas.place(&device, &queue, 1024, 1024), Some(placed[29]));
             assert_eq!(atlas.drain_to, None);
+        }
+
+        #[test]
+        fn refused_shrink_rests() {
+            let (device, queue, mut atlas, placed) = filled(30);
+            for &at in &placed[4..] {
+                atlas.free(at, 1024);
+            }
+            let layers = atlas.layers;
+            atlas.drain_to = Some(8);
+            atlas.request_texture(&device, (1024, 1024), 8, 0);
+            let source = Box::from("no memory");
+            let refusal = std::future::ready(Some(wgpu::Error::OutOfMemory { source }));
+            atlas.pending_growth.as_mut().expect("requested").refusal = Box::pin(refusal);
+            for _ in 0..3 {
+                atlas.resize(&device, &queue);
+                assert!(atlas.pending_growth.is_none(), "asked again right away");
+                assert_eq!((atlas.layers, atlas.drain_to), (layers, Some(8)));
+            }
+        }
+
+        /// A trail that goes from 60 to 120 frames one frame a draw.
+        #[test]
+        fn gradual_trail_grows_in_steps() {
+            let (device, queue, mut atlas, _) = filled(50);
+            let (mut textures, mut layers) = (0, atlas.layers);
+            for frames in 60..120 {
+                atlas.expect_growth(f64::from(frames + 1) / f64::from(frames));
+                for _ in 0..3 {
+                    atlas.resize(&device, &queue);
+                    textures += u32::from(atlas.layers != layers);
+                    layers = atlas.layers;
+                }
+                let placed = atlas.place(&device, &queue, 1024, 1024);
+                assert!(placed.is_some());
+                textures += u32::from(atlas.layers != layers);
+                layers = atlas.layers;
+            }
+            assert!(textures <= 9, "{textures} textures for 60 more layers");
         }
 
         #[test]

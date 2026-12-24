@@ -5424,7 +5424,10 @@ mod tests {
             let (s, n) = (swarm_settings(), frames.len() - 1);
             let mut idle = small_atlas(slot_context, &dev, 64);
             let expected = render_budgeted(&mut idle, &s, &frames, n, frames.len()).pixels;
-            idle.drawer.as_mut().expect("a drawer").make_idle();
+            let drawer = idle.drawer.as_mut().expect("a drawer");
+            // Playback that dropped a frame was the clip's last render.
+            let _ = drawer.begin_render(true);
+            drawer.make_idle();
             let mut edited = small_atlas(slot_context, &dev, 64);
             let budget = dev.swarm.tile_budget();
             let limit = budget.held();
