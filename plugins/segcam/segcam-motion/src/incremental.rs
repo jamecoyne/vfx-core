@@ -5405,7 +5405,10 @@ mod tests {
                 }
                 let expected =
                     render_budgeted(&mut renderer(), &s, &frames, n, frames.len()).pixels;
-                assert!(within_gpu_bound(&drawn, &expected), "frame {n} lost windows");
+                assert!(
+                    within_gpu_bound(&drawn, &expected),
+                    "frame {n} lost windows"
+                );
             }
         }
 
@@ -5417,7 +5420,10 @@ mod tests {
             let (frames, s) = (crossing(), swarm_settings());
             let mut kept = small_atlas(slot_context, &dev, 64);
             render_budgeted(&mut kept, &s, &frames, 1, frames.len());
-            kept.drawer.as_mut().expect("a drawer").refuse_atlas_growth();
+            kept.drawer
+                .as_mut()
+                .expect("a drawer")
+                .refuse_atlas_growth();
             let drawn = render_budgeted(&mut kept, &s, &frames, 13, frames.len()).pixels;
             let expected = render_budgeted(&mut renderer(), &s, &frames, 13, frames.len()).pixels;
             assert!(within_gpu_bound(&drawn, &expected), "windows are missing");

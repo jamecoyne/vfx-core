@@ -352,7 +352,10 @@ fn trail_of_one_shows_reused_faces() {
         ..RenderSettings::default()
     };
     let render = |state: &mut segcam_motion::IncrementalRenderer, trail_frames| {
-        let frames: Vec<_> = clip.frames[..6].iter().map(|f| Some(f.as_slice())).collect();
+        let frames: Vec<_> = clip.frames[..6]
+            .iter()
+            .map(|f| Some(f.as_slice()))
+            .collect();
         let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
         let view = &mut ViewMut::from_pixels(&mut out, W, H);
         let s = settings(trail_frames);
@@ -365,7 +368,10 @@ fn trail_of_one_shows_reused_faces() {
     for trail_frames in [1, 60] {
         let fresh = render(&mut Default::default(), trail_frames);
         assert!(fresh.iter().any(|p| p.alpha > 0), "no windows");
-        assert!(render(&mut kept, trail_frames) == fresh, "trail {trail_frames}");
+        assert!(
+            render(&mut kept, trail_frames) == fresh,
+            "trail {trail_frames}"
+        );
     }
 }
 
