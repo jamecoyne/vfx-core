@@ -2043,7 +2043,7 @@ struct Recording {
 #[cfg(not(target_arch = "wasm32"))]
 enum Layer {
     Off,
-    Video(video::Video),
+    Video(Box<video::Video>),
     Still {
         image: image::RgbaImage,
         /// The size the still was last written at, so it's refitted when the frame changes.
@@ -2237,7 +2237,7 @@ impl Preview {
                 self.effects.size(),
                 None,
             )
-            .map(Layer::Video)
+            .map(|video| Layer::Video(Box::new(video)))
             .map_err(LayerError::from)
         };
         self.set_layer(layer, name);
@@ -2247,7 +2247,7 @@ impl Preview {
     fn open_layer_camera(&mut self, camera: String) {
         let input = video::Input::Camera(camera.clone(), None);
         let layer = video::Video::open_fitted(input, self.effects.size(), None)
-            .map(Layer::Video)
+            .map(|video| Layer::Video(Box::new(video)))
             .map_err(LayerError::from);
         self.set_layer(layer, format!("Webcam: {camera}"));
     }
@@ -2277,7 +2277,7 @@ impl Preview {
         };
         if let Some(input) = refit {
             match video::Video::open_fitted(input, size, None) {
-                Ok(video) => self.layer = Layer::Video(video),
+                Ok(video) => self.layer = Layer::Video(Box::new(video)),
                 Err(e) => {
                     self.message = Some(e.to_string());
                     self.clear_layer();

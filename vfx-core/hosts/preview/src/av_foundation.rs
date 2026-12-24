@@ -49,9 +49,12 @@ pub enum DecodeError {
 }
 
 /// AVFoundation decodes the same for every device.
-pub type Device = ();
+#[derive(Clone, Copy)]
+pub struct Device;
 
-pub fn device(_: &Gpu) -> Device {}
+pub fn device(_: &Gpu) -> Device {
+    Device
+}
 
 /// A file's pictures in order.
 pub struct Session {
@@ -249,7 +252,7 @@ impl Drop for Reader {
 }
 
 #[derive(Default)]
-pub struct Importer;
+pub struct Importer {}
 
 impl Importer {
     pub fn planes(
@@ -456,7 +459,7 @@ mod tests {
             false => (2, 0, 2),
         };
         let screen = Screen::new(colour);
-        let mut session = Session::open(&clip(path, colour), ()).unwrap();
+        let mut session = Session::open(&clip(path, colour), Device).unwrap();
         for (n, (expected, colours)) in ffmpeg_planes.iter().zip(&colours).enumerate() {
             let Some(Sample { picture, time }) = session.read().unwrap() else {
                 panic!("ended at frame {n}");
@@ -577,7 +580,7 @@ mod tests {
     fn seek_lands_at_or_before() {
         let args = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "15"];
         let mut session =
-            Session::open(&clip(pattern("seek.mp4", &args), BT601_VIDEO_RANGE), ()).unwrap();
+            Session::open(&clip(pattern("seek.mp4", &args), BT601_VIDEO_RANGE), Device).unwrap();
         for frame in [20, 3, 0, FRAMES - 1] {
             let asked = frame as f64 / FPS;
             session.seek(asked).unwrap();
@@ -592,6 +595,6 @@ mod tests {
     #[test]
     fn open_fails_on_missing_file() {
         let missing = clip(PathBuf::from("/nowhere/clip.mp4"), BT601_VIDEO_RANGE);
-        assert!(Session::open(&missing, ()).is_err());
+        assert!(Session::open(&missing, Device).is_err());
     }
 }
