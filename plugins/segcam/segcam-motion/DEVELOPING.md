@@ -43,11 +43,13 @@ renders until something upstream changes ([host guide](../../../docs/DEVELOPING.
 ### Resolve playback
 
 The OpenFX wrapper (`vfx-core/wrappers/ofx/src/lib.rs`) treats a stream as playback after 8 single
-steps in a row followed by a skipped frame. Playback doesn't fetch the frames Resolve dropped, since
-a dropped frame costs far more to fetch than a decoded one, so playback output can differ from an
-export. A step of more than 16 frames out of a run is a stop, and that render does the full check,
-since its frame stays on screen while paused. No host property separates playback from a render
-Resolve will save, and Resolve's render cache can carry playback pictures into an export. The user
+steps in a row and a skip of two frames or more, or of one frame and another step forward. The render
+that skips one frame still reads it: a TIFF export renders some frames in swapped pairs, and its step
+back comes next. After that playback doesn't fetch the frames Resolve dropped, since a dropped frame
+costs far more to fetch than a decoded one, so playback output can differ from an export. A step of
+more than 16 frames out of a run is a stop, and that render does the full check, since its frame
+stays on screen while paused. No host property separates playback from a render Resolve will save,
+and Resolve's render cache can carry playback pictures into an export. The user
 facing limit is in the [segcam README](../README.md#known-limits).
 
 ### Analysis rate

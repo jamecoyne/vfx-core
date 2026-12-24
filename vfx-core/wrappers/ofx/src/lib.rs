@@ -961,12 +961,15 @@ struct StreamPosition {
     /// breaks a stream and the next check them: an export can still step back after it.
     continues: bool,
     /// How many renders in a row have stepped one frame. Any other step starts the count over, so
-    /// a retimed clip's steps can't add up to look like playback dropping frames. Once frames are
-    /// dropped it keeps its count, which a possible stop needs.
+    /// a retimed clip's steps can't add up to look like playback dropping frames. From the first
+    /// frame skipped after a run it keeps its count, which a possible stop needs.
     single_steps: u32,
-    /// The stream skipped a frame after running in order, which an export doesn't do past its
-    /// first few frames. It stays so until the stream breaks, since later frames build on what
-    /// went missing, and the renders that break it check everything again.
+    /// It skipped one frame after running in order. An export that swaps two frames does so too and
+    /// steps back next, so this one still reads what it skipped.
+    skipped_after_run: bool,
+    /// The stream went on forward after such a skip, which an export doesn't do past its first few
+    /// frames. It stays so until the stream breaks, since later frames build on what went missing,
+    /// and the renders that break it check everything again.
     frames_dropped: bool,
     /// A big step out of a run, forward to where playback stopped or back to
     /// the start of a loop, so this render checks everything, unless renders
@@ -1023,10 +1026,13 @@ fn stream_position(
     let resumes = last.stream.possible_stop && gap < MAX_RESUME_GAP && step >= 1;
     let follows = resumes || soon && (1..=MAX_STREAM_STEP).contains(&step);
     let continues = follows && (resumes || last.stream.follows);
+    let skips = step > 1 && last.stream.single_steps >= RUN_BEFORE_DROPS;
     let frames_dropped = continues
         && (resumes
             || last.stream.frames_dropped
-            || step > 1 && last.stream.single_steps >= RUN_BEFORE_DROPS);
+            || last.stream.skipped_after_run
+            || skips && step > 2);
+    let skipped_after_run = continues && !frames_dropped && skips;
     // The render that made a possible stop broke the stream, so resuming restores the count.
     let single_steps = if resumes {
         last.stream.single_steps.max(RUN_BEFORE_DROPS)
@@ -1034,7 +1040,7 @@ fn stream_position(
         0
     } else if step == 1 {
         last.stream.single_steps + 1
-    } else if frames_dropped {
+    } else if frames_dropped || skipped_after_run {
         last.stream.single_steps
     } else {
         0
@@ -1043,6 +1049,7 @@ fn stream_position(
         follows,
         continues,
         single_steps,
+        skipped_after_run,
         frames_dropped,
         possible_stop: soon
             && step.abs() > MAX_STREAM_STEP
@@ -1591,8 +1598,27 @@ mod tests {
             assert!(!dropped(&export_start).contains(&true));
             let run: Vec<i64> = (0..12).collect();
             let playback = [&run[..], &[13, 14, 15, 2, 3, 4]].concat();
-            let want = (0..playback.len()).map(|i| (12..=14).contains(&i));
+            let want = (0..playback.len()).map(|i| (13..=14).contains(&i));
             assert_eq!(dropped(&playback), want.collect::<Vec<_>>());
+        }
+
+        /// A swapped pair skips one frame, so more are playback's at once.
+        #[test]
+        fn longer_skip_drops_frames_at_once() {
+            let run: Vec<i64> = (0..12).collect();
+            let frames = [&run[..], &[14]].concat();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            assert!(streams[12].frames_dropped);
+        }
+
+        /// Resolve renders some frames of a TIFF export in swapped pairs.
+        #[test]
+        fn swapped_pair_drops_no_frames() {
+            let run: Vec<i64> = (0..12).collect();
+            let frames = [&run[..], &[13, 12, 14, 15, 16]].concat();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            assert!(streams.iter().all(|p| p.may_be_exported()), "{streams:?}");
+            assert!(!streams[13].earlier_unchanged(), "the step back checks");
         }
 
         /// The jump to where the playhead stopped is checked, since that frame stays on screen.
@@ -1719,10 +1745,15 @@ mod tests {
                 let renders = parse_log(log);
                 let wrap = wrap_index(&renders);
                 let streams = replay(&renders);
+                // The logs are from when the first skip already counted as dropped.
+                let first_skip = renders.iter().position(|r| r.frames_dropped);
                 for (i, (render, stream)) in renders[..wrap].iter().zip(streams).enumerate() {
                     assert_eq!(
                         (stream.continues, stream.frames_dropped),
-                        (render.continues, render.frames_dropped),
+                        (
+                            render.continues,
+                            render.frames_dropped && Some(i) != first_skip
+                        ),
                         "{system}: render {i} of frame {}",
                         render.frame
                     );
