@@ -384,9 +384,14 @@ async fn device_on(adapter: &wgpu::Adapter) -> Result<Gpu, wgpu::RequestDeviceEr
     let interop = adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32;
     #[cfg(not(windows))]
     let interop = wgpu::Features::empty();
+    // Decoded video comes in as planar or 16 bit textures.
+    let planar = adapter.features()
+        & (wgpu::Features::TEXTURE_FORMAT_NV12
+            | wgpu::Features::TEXTURE_FORMAT_P010
+            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
     // Effects blend in 32-bit float targets where the adapter can.
     let float_blend = adapter.features() & wgpu::Features::FLOAT32_BLENDABLE;
-    let required_features = interop | float_blend;
+    let required_features = interop | planar | float_blend;
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             required_features,
@@ -496,13 +501,13 @@ impl Media {
         Ok(())
     }
 
-    /// The picture looped without a seek. The sound is restarted with it, not looped by ffplay,
+    /// The picture jumped without a seek. The sound is restarted with it, not looped by ffplay,
     /// which would drift from the picture over a show.
-    fn restart_sound_after_loop(&mut self, sound_on: bool) {
-        if self.video.take_looped() {
+    fn restart_sound_after_jump(&mut self, sound_on: bool) {
+        if self.video.take_jumped() {
             self.sound = None;
             if sound_on {
-                self.sound = video::SoundPlayer::play(&self.video.info, 0.0);
+                self.sound = video::SoundPlayer::play(&self.video.info, self.video.position());
             }
         }
     }
@@ -727,8 +732,8 @@ impl Preview {
         }
         let name = input.name();
         let opened = match size {
-            None => video::Video::open(input, effects::MAX_IMAGE_SIDE),
-            Some(size) => video::Video::open_fitted(input, size),
+            None => video::Video::open(input, effects::MAX_IMAGE_SIDE, Some(&self.gpu)),
+            Some(size) => video::Video::open_fitted(input, size, Some(&self.gpu)),
         };
         self.message = match opened {
             Ok(video) => {
@@ -969,12 +974,13 @@ impl Preview {
             }
 
             self.counts.arrived += media.video.take_arrived_count();
-            if let Some(pixels) = self.effects.take_video_frame(&media.video)
-                && let Some(tracker) = self.tracker.as_ref().filter(|_| tracker_needed)
-            {
+            let tracker = self.tracker.as_ref().filter(|_| tracker_needed);
+            let pixels =
+                (self.effects).take_video_frame(&self.gpu, &mut media.video, tracker.is_some());
+            if let (Some(pixels), Some(tracker)) = (pixels, tracker) {
                 tracker.submit(pixels, media.video.info.size);
             }
-            media.restart_sound_after_loop(self.sound_on);
+            media.restart_sound_after_jump(self.sound_on);
             let position = media.video.position();
             frame_time = position;
             self.variables = modulation::variable_values(
@@ -2189,9 +2195,13 @@ impl Preview {
                 })
                 .map_err(LayerError::from)
         } else {
-            video::Video::open_fitted(video::Input::File(path.to_path_buf()), self.effects.size())
-                .map(Layer::Video)
-                .map_err(LayerError::from)
+            video::Video::open_fitted(
+                video::Input::File(path.to_path_buf()),
+                self.effects.size(),
+                None,
+            )
+            .map(Layer::Video)
+            .map_err(LayerError::from)
         };
         self.set_layer(layer, name);
     }
@@ -2199,7 +2209,7 @@ impl Preview {
     /// Feeds the layer from a webcam.
     fn open_layer_camera(&mut self, camera: String) {
         let input = video::Input::Camera(camera.clone(), None);
-        let layer = video::Video::open_fitted(input, self.effects.size())
+        let layer = video::Video::open_fitted(input, self.effects.size(), None)
             .map(Layer::Video)
             .map_err(LayerError::from);
         self.set_layer(layer, format!("Webcam: {camera}"));
@@ -2229,7 +2239,7 @@ impl Preview {
             _ => None,
         };
         if let Some(input) = refit {
-            match video::Video::open_fitted(input, size) {
+            match video::Video::open_fitted(input, size, None) {
                 Ok(video) => self.layer = Layer::Video(video),
                 Err(e) => {
                     self.message = Some(e.to_string());
@@ -2418,6 +2428,10 @@ impl Preview {
         if let Some(receiver) = &mut self.spout {
             receiver.release_device();
         }
+        #[cfg(gpu_input)]
+        if let Some(media) = &mut self.media {
+            media.video.release_device();
+        }
         let (released, effects_on_device) = self.effects.take().release();
         // On the window's thread, since macOS wants the surface's layer there.
         drop(self.surface.take());
@@ -2445,7 +2459,7 @@ impl Preview {
             {
                 released.take_video_frame(&media.video);
             }
-            media.restart_sound_after_loop(self.sound_on);
+            media.restart_sound_after_jump(self.sound_on);
         }
         if let Layer::Video(video) = &mut self.layer {
             if video.ended()
@@ -2584,6 +2598,10 @@ impl Preview {
         #[cfg(windows)]
         if let Some(receiver) = &mut self.spout {
             receiver.use_device(AdapterId::of(&info));
+        }
+        #[cfg(gpu_input)]
+        if let Some(media) = &mut self.media {
+            media.video.use_device(&self.gpu);
         }
         // Later readers, as a CPU effect that looks for its next device, find this one.
         self.gpu.share();

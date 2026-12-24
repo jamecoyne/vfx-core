@@ -1,8 +1,9 @@
 # vfx-preview
 
 The repository's preview: one effect at a time, on a test pattern, an image, a video file, a
-webcam or, on Windows, a Spout sender. [docs/DEVELOPING.md](../../../docs/DEVELOPING.md#the-preview)
-describes how it fits in the repository, and [DEVELOPING.md](DEVELOPING.md) covers measuring with it.
+webcam or, on Windows, a Spout sender.
+[docs/DEVELOPING.md](../../../docs/DEVELOPING.md#the-preview) describes how it fits in the repository,
+and [DEVELOPING.md](DEVELOPING.md) covers measuring with it.
 
 A file dropped on the window opens as the source. In a browser, a drop works like the file picker.
 It takes video only and the first of several files. Anything else leaves the source as it is and
@@ -25,6 +26,21 @@ than 1920 pixels across are scaled down to fit, the same as videos.
 
 The Expressions panel's Detect faces box doesn't read a Spout sender yet. An effect that finds faces
 itself, like segcam, still gives the face variables.
+
+## Video files
+
+H.264 and H.265 files in 4:2:0 are decoded by the GPU and stay there: by Media Foundation on Windows, on NVIDIA
+cards, and by AVFoundation on Macs with Apple's chips. 8 and 10 bit files both work. The colours follow ffmpeg's.
+
+Everything else goes through ffmpeg:
+
+- other codecs and pixel formats, interlaced video, and phone clips that are stored turned
+- BT.2020 files, so HDR
+- webcams, layers, and videos that `--size` pads
+- a file the GPU's decoder fails on; the log says why
+
+To choose for yourself, set the environment variable `VFX_PREVIEW_DECODE` to `ffmpeg`, or to `gpu` to try the
+GPU's decoder on any card.
 
 ## Record
 

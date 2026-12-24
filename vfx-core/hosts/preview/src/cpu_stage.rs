@@ -347,7 +347,7 @@ impl CpuStage {
 }
 
 /// Draws `input` into `output` with `pass`.
-fn draw_input(gpu: &Gpu, pass: &FullscreenPass, input: &Frame, output: &Frame) {
+pub fn draw_input(gpu: &Gpu, pass: &FullscreenPass, input: &Frame, output: &Frame) {
     let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("CPU effect input"),
         layout: &pass.layout,
@@ -443,7 +443,7 @@ fn eight_bit_pass(gpu: &Gpu, wgsl: &str) -> FullscreenPass {
     )
 }
 
-const EIGHT_BIT_WGSL: &str = r#"
+pub const EIGHT_BIT_WGSL: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
 
 @vertex

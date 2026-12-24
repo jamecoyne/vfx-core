@@ -6,10 +6,10 @@ use vfx_core::Gpu;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Query,
-    ID3D11Texture2D,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter1,
@@ -172,6 +172,19 @@ pub fn adapter_name(adapter: &IDXGIAdapter1) -> String {
 
 impl D3d {
     pub fn new(adapter: &IDXGIAdapter1) -> Result<Self, D3d11Error> {
+        Self::with_flags(adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+    }
+
+    /// A device that can decode video.
+    pub fn for_video(adapter: &IDXGIAdapter1) -> Result<Self, D3d11Error> {
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        Self::with_flags(adapter, flags)
+    }
+
+    fn with_flags(
+        adapter: &IDXGIAdapter1,
+        flags: D3D11_CREATE_DEVICE_FLAG,
+    ) -> Result<Self, D3d11Error> {
         let (mut device, mut context) = (None, None);
         // SAFETY: plain device creation; the out pointers live through the call.
         unsafe {
@@ -179,7 +192,7 @@ impl D3d {
                 adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -308,6 +321,8 @@ pub struct Handle(pub HANDLE);
 
 // SAFETY: a kernel handle may be used and closed from any thread.
 unsafe impl Send for Handle {}
+// SAFETY: as above.
+unsafe impl Sync for Handle {}
 
 impl Handle {
     pub fn mutex(name: &str) -> Option<Self> {

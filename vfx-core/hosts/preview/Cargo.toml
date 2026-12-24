@@ -51,6 +51,17 @@ sysinfo = { version = "0.40.1", default-features = false, features = ["system"] 
 # Runs the face model (models/face_detection_yunet_2023mar.onnx); segcam-face has no ONNX Runtime
 # on macOS.
 ort = "=2.0.0-rc.15"
+# Video files decoded by AVFoundation (av_foundation.rs), as textures on
+# wgpu's Metal device. Same objc2 versions wgpu uses.
+objc2 = "0.6.5"
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVMediaFormat", "objc2-core-foundation", "objc2-core-media"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMSampleBuffer", "CMTime", "CMTimeRange", "objc2-core-video"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "objc2-io-surface"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2", "objc2-core-foundation"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"] }
+
 
 [target.'cfg(not(any(target_os = "macos", target_arch = "wasm32")))'.dependencies]
 segcam-face = { path = "../../../plugins/segcam/segcam-face", optional = true }
@@ -58,12 +69,14 @@ segcam-face = { path = "../../../plugins/segcam/segcam-face", optional = true }
 [target.'cfg(windows)'.dependencies]
 # A job object, so ffmpeg and ffplay close with the app.
 windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
-# wgpu's own version. Spout input (spout.rs) opens senders' textures with D3D11 and shares them
+# wgpu's own version. Spout input and video files (d3d11.rs) come in as D3D11 textures, shared
 # with wgpu's device.
 windows = { version = "0.62.2", features = [
     "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
-    "Win32_Security", "Win32_System_Memory", "Win32_System_Threading",
+    "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_System_Threading",
+    "Win32_System_Variant",
 ] }
 
 # The web build (GitHub Pages): WebGPU in the browser, started from JavaScript.
