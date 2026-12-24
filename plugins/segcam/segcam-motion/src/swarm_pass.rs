@@ -248,6 +248,15 @@ impl AtlasBudget {
         self.held.fetch_sub(bytes, Ordering::AcqRel);
     }
 
+    /// The bytes one atlas that holds `held` may grow to: what the others leave of the limit,
+    /// or all of it for an `exact` atlas.
+    fn most_for(&self, held: u64, exact: bool) -> u64 {
+        match exact {
+            true => self.limit.load(Ordering::Relaxed),
+            false => held + self.room(),
+        }
+    }
+
     /// Bytes still free under the limit.
     fn room(&self) -> u64 {
         let limit = self.limit.load(Ordering::Relaxed);
@@ -297,6 +306,9 @@ struct Atlas {
     limits: AtlasLimits,
     /// The device's budget this atlas's bytes count against, if any.
     budget: Option<Arc<AtlasBudget>>,
+    /// The render has to be exact, so what other atlases hold doesn't limit this one. A clip
+    /// nobody plays keeps its atlas, and would leave the others in an editor without windows.
+    exact: bool,
     /// The most bytes to ask for; it comes down as the GPU refuses.
     ceiling: u64,
     last_refusal: Option<Instant>,
@@ -411,6 +423,7 @@ impl Atlas {
             pending_growth: None,
             limits,
             budget,
+            exact: false,
             ceiling: u64::MAX,
             last_refusal: None,
             smallest_logged_refusal: u64::MAX,
@@ -526,7 +539,8 @@ impl Atlas {
                     self.size.1.max(rows),
                 );
                 let held = self.bytes(self.size, self.layers);
-                let budgeted = (self.budget.as_ref()).map_or(u64::MAX, |b| held + b.room());
+                let budgeted =
+                    (self.budget.as_ref()).map_or(u64::MAX, |b| b.most_for(held, self.exact));
                 let most_bytes = self.limits.bytes.min(self.ceiling).min(budgeted);
                 let most_layers = most_bytes / self.bytes(size, 1);
                 let wanted = if size == self.size {
@@ -544,10 +558,12 @@ impl Atlas {
                 }
                 // Another instance may have taken the room since it was read.
                 let reserved = self.bytes(size, layers).saturating_sub(held);
-                if let Some(budget) = &self.budget
-                    && !budget.take(reserved)
-                {
-                    return false;
+                if let Some(budget) = &self.budget {
+                    if self.exact {
+                        budget.take_unchecked(reserved);
+                    } else if !budget.take(reserved) {
+                        return false;
+                    }
                 }
                 let reserved = Reservation {
                     budget: self.budget.clone(),
@@ -1298,8 +1314,8 @@ pub struct SwarmPass {
 }
 
 impl SwarmPass {
-    /// The most bytes the tile atlases of every instance on a device hold together. Less in a
-    /// browser, where a phone may end the page rather than refuse an allocation.
+    /// The most bytes the tile atlases of every live instance on a device hold together, and the
+    /// most one instance holds in a render that isn't live. Less in a browser, where a phone may end the page rather than refuse an allocation.
     const TILE_BUDGET_BYTES: u64 = if cfg!(target_arch = "wasm32") {
         256 << 20
     } else {
@@ -1387,6 +1403,12 @@ impl SwarmPass {
             time_out_next_readback: false,
             shared,
         }
+    }
+
+    /// Whether the next renders have to be exact, so other instances' atlases don't limit
+    /// this one's. Never in a browser, which may end the page over memory.
+    pub fn set_exact(&mut self, exact: bool) {
+        lock(&self.atlases).tiles.exact = exact && !cfg!(target_arch = "wasm32");
     }
 
     pub fn set_readback_timeout(&mut self, timeout: Duration) {

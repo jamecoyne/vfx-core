@@ -449,7 +449,8 @@ impl Drawer {
     }
 
     /// Call this as a render starts. Errors the device reported before then don't count
-    /// against this render. A `live` render waits [`LIVE_READBACK_TIMEOUT`] for its draw.
+    /// against this render. A `live` render waits [`LIVE_READBACK_TIMEOUT`] for its draw and
+    /// shares the tile budget with the other instances. Any other render has to be exact.
     pub fn begin_render(&mut self, live: bool) {
         let timeout = if live && !self.software {
             LIVE_READBACK_TIMEOUT
@@ -457,6 +458,7 @@ impl Drawer {
             READBACK_TIMEOUT
         };
         self.pass.set_readback_timeout(timeout);
+        self.pass.set_exact(!live);
         self.faulted = false;
         // A browser reports errors in a later task, after this render has finished, so there the
         // count carries over and the next render fails.

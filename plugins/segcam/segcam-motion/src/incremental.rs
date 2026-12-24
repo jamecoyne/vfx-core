@@ -5300,37 +5300,48 @@ mod tests {
             });
         }
 
-        /// Two instances on one device share its budget: hidden frames give room up, and the
-        /// visible windows of both stay.
+        /// Two live instances on one device share its budget: hidden frames give room up, and
+        /// the visible windows of both stay.
         #[test]
-        fn instances_share_budget() {
+        fn live_instances_share_budget() {
             let _lock = gpu_test_lock();
             let (slot_context, dev) = test_device();
-            let frames = crossing();
-            let s = two_tiles();
-            let mut first = small_atlas(slot_context, &dev, 64);
             let mut second = small_atlas(slot_context, &dev, 64);
+            let mut first = small_atlas(slot_context, &dev, 64);
             let budget = dev.swarm.tile_budget();
             let limit = budget.held() + 4 * 64 * 64 * 4;
             budget.set_limit(limit);
-            let mut roomy = renderer();
-            for f in 0..frames.len() {
-                let expected = render_budgeted(&mut roomy, &s, &frames, f, 2).pixels;
-                for state in [&mut first, &mut second] {
-                    let drawn = render_budgeted(state, &s, &frames, f, 2).pixels;
-                    assert!(
-                        within_gpu_bound(&drawn, &expected),
-                        "frame {f} lost windows"
-                    );
-                }
-                assert!(budget.held() <= limit, "{} of {limit} held", budget.held());
+            let mut freed_any = false;
+            for state in [&mut first, &mut second] {
+                render_live(state, |state, n, drawn, expected| {
+                    assert!(within_gpu_bound(drawn, expected), "frame {n} lost windows");
+                    assert!(budget.held() <= limit, "{} of {limit} held", budget.held());
+                    assert_eq!(state.atlas.evicted_before, None);
+                    freed_any |= !state.atlas.freed.is_empty();
+                });
             }
-            assert_eq!(first.atlas.evicted_before, None);
-            assert_eq!(second.atlas.evicted_before, None);
             assert!(
-                !first.atlas.freed.is_empty() || !second.atlas.freed.is_empty(),
+                freed_any,
                 "the budget never made a hidden frame give its room up"
             );
+        }
+
+        /// A clip nobody plays any more holds the whole budget. Another clip in an editor still
+        /// gets its windows, as an export of both needs.
+        #[test]
+        fn exact_render_ignores_idle_instance() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let frames = crossing();
+            let (s, n) = (swarm_settings(), frames.len() - 1);
+            let mut idle = small_atlas(slot_context, &dev, 64);
+            let expected = render_budgeted(&mut idle, &s, &frames, n, frames.len()).pixels;
+            let mut edited = small_atlas(slot_context, &dev, 64);
+            let budget = dev.swarm.tile_budget();
+            budget.set_limit(budget.held());
+            let drawn = render_budgeted(&mut edited, &s, &frames, n, frames.len()).pixels;
+            assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+            assert!(!edited.report().atlas_full);
         }
 
         /// An edit to the frame whose window covers frame 0's.
