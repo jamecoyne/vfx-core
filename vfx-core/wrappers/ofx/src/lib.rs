@@ -437,6 +437,12 @@ fn fetch_image(clip: OfxImageClipHandle, time: OfxTime) -> Result<Option<Fetched
     // SAFETY: a clip handle; a null region asks for the whole image.
     let status =
         unsafe { (required(suites().effect.clipGetImage)?)(clip, time, ptr::null(), &mut props) };
+    if status == kOfxStatErrMemory || status == kOfxStatErrBadHandle {
+        return Err(status);
+    }
+    if status != kOfxStatOK && status != kOfxStatFailed {
+        LOG.note(&format!("warning: no image from the host: status {status}"));
+    }
     if status != kOfxStatOK || props.is_null() {
         return Ok(None);
     }

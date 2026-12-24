@@ -225,6 +225,7 @@ typedef struct OfxImageClipStruct {
     char name[32];
     OfxPropertySetHandle props;
     OfxPropertySetHandle image; /* the image handed out for this clip */
+    OfxStatus image_error;      /* what clipGetImage returns in its place, if set */
 } ClipRec;
 
 struct OfxImageEffectStruct {
@@ -271,6 +272,7 @@ static OfxStatus clipGetImage(OfxImageClipHandle c, OfxTime t, const OfxRectD *r
         images_out++;
         return kOfxStatOK;
     }
+    if (c->image_error) return c->image_error;
     if (!c->image) return kOfxStatFailed;
     images_out++;
     *image = c->image;
@@ -610,6 +612,12 @@ static void case_blend(void) {
     f.has_layer = 0;
     render(e, &f, full);
     CHECK(max_diff(&f.source, &f.output) < 1e-5, "unconnected layer changed the image");
+    /* A connected layer the host has no memory for: no frame rather than one without it. */
+    f.has_layer = 1;
+    clip_find(e, "Layer")->image_error = kOfxStatErrMemory;
+    OfxStatus s = render(e, &f, full);
+    CHECK(s == kOfxStatErrMemory, "a render without its layer returned %d", s);
+    CHECK(images_out == 0, "%d images not released", images_out);
 }
 
 static void case_grow(void) {
