@@ -35,6 +35,13 @@ pub fn forget_cpu_pick() -> bool {
     false
 }
 
+/// Cancels a model load under way, as [`runtime::cancel_load`] does. A build without ONNX Runtime
+/// has none.
+pub fn cancel_load() {
+    #[cfg(feature = "onnx")]
+    runtime::cancel_load();
+}
+
 /// The bundled YuNet model, `face_detection_yunet_2023mar.onnx`.
 #[cfg(feature = "onnx")]
 pub const YUNET_MODEL: &[u8] = include_bytes!("../models/yunet.onnx");

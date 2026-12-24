@@ -12,61 +12,99 @@ use crate::render::FaceParts;
 #[cfg(not(target_arch = "wasm32"))]
 mod models {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::{LazyLock, Mutex, MutexGuard, Once, OnceLock};
+    use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
     use std::time::Instant;
 
     use segcam_face::{Image, Parts, Pixels, Segmenter};
     use vfx_core::ReopenBackoff;
+    use vfx_core::background::{self, StopToken};
 
-    pub(super) static MODELS: OnceLock<Mutex<Option<Segmenter>>> = OnceLock::new();
-    static START: Once = Once::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Unloaded,
+        Loading,
+        /// Loaded, or failed to.
+        Loaded,
+    }
+
+    static PHASE: Mutex<Phase> = Mutex::new(Phase::Unloaded);
+    static LOAD_DONE: Condvar = Condvar::new();
+    pub(super) static MODELS: Mutex<Option<Segmenter>> = Mutex::new(None);
     static RUNS_ON: Mutex<Option<&'static str>> = Mutex::new(None);
 
     /// The models, once they have loaded or failed to. A panic while they ran leaves them usable:
     /// each detection starts over, so only that detection's faces are lost; a poisoned lock would
     /// drop faces from every later render without a word.
     pub(super) fn lock() -> Option<MutexGuard<'static, Option<Segmenter>>> {
-        let models = MODELS.get()?;
-        Some(models.lock().unwrap_or_else(|poisoned| {
+        if *phase() != Phase::Loaded {
+            return None;
+        }
+        Some(MODELS.lock().unwrap_or_else(|poisoned| {
             eprintln!("segcam Motion: the face models panicked; carrying on with them");
-            models.clear_poison();
+            MODELS.clear_poison();
             poisoned.into_inner()
         }))
     }
 
+    fn phase() -> MutexGuard<'static, Phase> {
+        PHASE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The phase once no load is under way.
+    fn settled_phase() -> MutexGuard<'static, Phase> {
+        LOAD_DONE
+            .wait_while(phase(), |phase| *phase == Phase::Loading)
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Loads the models every instance shares, on first use, in the background: timing each device
-    /// and loading on the best takes seconds, which would stall a live render.
+    /// and loading on the best takes seconds, which would stall a live render. A
+    /// [`background::stop`] cancels the load, and the next start loads them again.
     pub fn start() {
-        START.call_once(|| {
-            let spawned = std::thread::Builder::new()
-                .name("segcam faces".into())
-                .spawn(load)
-                .is_ok();
-            if !spawned {
-                load();
+        {
+            let mut phase = phase();
+            if *phase != Phase::Unloaded {
+                return;
             }
-        });
+            *phase = Phase::Loading;
+        }
+        background::on_stop(segcam_face::cancel_load);
+        if background::spawn("segcam faces", load).is_err() {
+            load();
+        }
     }
 
     /// Whether the models have loaded, or failed to: [`super::find`] won't wait.
     pub fn ready() -> bool {
         start();
-        MODELS.get().is_some()
+        *phase() == Phase::Loaded
     }
 
     /// Waits for the models to load, or fail to.
     pub fn wait() {
         start();
-        MODELS.wait();
+        drop(settled_phase());
     }
 
     /// A panic in a broken runtime counts as no models, so [`wait`] and [`ready`] still get an answer.
     fn load() {
-        let _ = MODELS.set(Mutex::new(new_segmenter()));
+        let stop = StopToken::new();
+        let loaded = new_segmenter();
+        // A load a stop cut short may lack some of the models.
+        let next = if stop.stopped() {
+            loaded.into_iter().for_each(release);
+            Phase::Unloaded
+        } else {
+            *MODELS.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+            Phase::Loaded
+        };
+        *phase() = next;
+        LOAD_DONE.notify_all();
     }
 
     fn new_segmenter() -> Option<Segmenter> {
         let started = Instant::now();
+        let stop = StopToken::new();
         let segmenter = catch_unwind(AssertUnwindSafe(load_warmed_segmenter)).unwrap_or(None);
         match &segmenter {
             Some(segmenter) => {
@@ -80,6 +118,7 @@ mod models {
                 *RUNS_ON.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Box::leak(device_name.to_owned().into_boxed_str()));
             }
+            None if stop.stopped() => eprintln!("segcam Motion: stopped loading the face models"),
             None => eprintln!("segcam Motion: no face models"),
         }
         segmenter
@@ -220,9 +259,7 @@ mod models {
         let adapter = adapter.clone();
         let release_models = move || {
             // A first load in flight may land on the lost device.
-            if START.is_completed() {
-                MODELS.wait();
-            }
+            drop(settled_phase());
             let Some(mut models) = lock() else {
                 return;
             };
@@ -248,9 +285,7 @@ mod models {
                 reload().set_aside(old, release);
             }
         };
-        let spawned = std::thread::Builder::new()
-            .name("segcam faces release".into())
-            .spawn(release_models.clone());
+        let spawned = background::spawn("segcam faces release", release_models.clone());
         if spawned.is_err() {
             release_models();
         }
@@ -2158,7 +2193,7 @@ mod tests {
         });
         assert!(panicked.join().is_err());
         assert!(models::lock().is_some());
-        assert!(!models::MODELS.get().unwrap().is_poisoned());
+        assert!(!models::MODELS.is_poisoned());
     }
 
     fn reading_value(readings: &[Reading], name: &str) -> Option<f32> {

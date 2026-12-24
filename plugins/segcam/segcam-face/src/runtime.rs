@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use ort::environment::Environment;
 use ort::session::Session;
+use ort::session::builder::LoadCanceler;
 use ort::value::TensorRef;
+use vfx_core::background::StopToken;
 
 use crate::{
     Body, BodyDetector, Detector, FACE_MESH_MODEL, Face, FaceSegmenter, Image, Landmarker,
@@ -94,12 +96,29 @@ fn cpu_beside_directml(device: Device, times: &[(Device, Duration)]) -> bool {
     device == Device::Cpu && times.iter().any(|(timed, _)| timed.has_d3d12_device())
 }
 
+/// The canceler of the last model load, which may have ended.
+static LAST_LOAD: Mutex<Option<LoadCanceler>> = Mutex::new(None);
+
+fn last_load() -> MutexGuard<'static, Option<LoadCanceler>> {
+    LAST_LOAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Cancels the model load under way, which then fails. For a
+/// [`vfx_core::background::on_stop`] hook: loads that start during the stop fail by themselves.
+pub fn cancel_load() {
+    if let Some(load) = &*last_load() {
+        let _ = load.cancel();
+    }
+}
+
 /// The bundled models on the fastest device, or on DirectML when it comes within
 /// `DIRECTML_MARGIN` of the CPU, with the mesh if `mesh` and bodies if `bodies`, or `None` if
 /// no device loads the detector. The first call times each device. Later calls reuse
-/// its choice until [`forget_cpu_pick`]. `SEGCAM_FACE_DEVICE` skips the trial: `cpu`,
+/// its choice until [`forget_cpu_pick`]. A [`vfx_core::background::stop`] ends it early, with
+/// `None` and no choice made. `SEGCAM_FACE_DEVICE` skips the trial: `cpu`,
 /// or a DXGI adapter's index for DirectML.
 pub fn fastest(mesh: bool, bodies: bool) -> Option<(OrtSegmenter, Device)> {
+    let stop = StopToken::new();
     let settled = chosen_device().or_else(|| {
         let device = device_named(&std::env::var("SEGCAM_FACE_DEVICE").ok()?)?;
         let pick = Pick {
@@ -123,6 +142,10 @@ pub fn fastest(mesh: bool, bodies: bool) -> Option<(OrtSegmenter, Device)> {
                 stride: 640,
             };
             let trials = trials(&image, mesh);
+            // A cut short trial would settle on the devices it got to.
+            if stop.stopped() {
+                return None;
+            }
             let times: Vec<_> = trials
                 .iter()
                 .map(|trial| (trial.device, trial.time))
@@ -140,7 +163,7 @@ pub fn fastest(mesh: bool, bodies: bool) -> Option<(OrtSegmenter, Device)> {
     let bodies = bodies
         .then(|| OrtPicoDet::new(PICODET_MODEL, device).ok())
         .flatten();
-    Some((FaceSegmenter::new(detector, face_mesh, bodies), device))
+    (!stop.stopped()).then(|| (FaceSegmenter::new(detector, face_mesh, bodies), device))
 }
 
 fn device_named(name: &str) -> Option<Device> {
@@ -328,6 +351,7 @@ const FAILING_AFTER_RUNS: u32 = 3;
 fn session(model: &[u8], device: Device) -> ort::Result<Session> {
     // ONNX Runtime allows one environment per process, and threads load models side by side.
     static ENVIRONMENT: OnceLock<Result<Environment, String>> = OnceLock::new();
+    let stop = StopToken::new();
     let environment = ENVIRONMENT
         .get_or_init(|| {
             let built = ort::init().with_name("segcam").build();
@@ -348,6 +372,11 @@ fn session(model: &[u8], device: Device) -> ort::Result<Session> {
                 .build()
                 .error_on_failure()])?,
     };
+    *last_load() = Some(builder.canceler());
+    // A stop from here on finds the canceler.
+    if stop.stopped() {
+        return Err(ort::Error::new("the plugin is being unloaded"));
+    }
     builder.commit_from_memory(model)
 }
 
