@@ -1010,7 +1010,8 @@ mod record_tests {
 
     #[test]
     fn encoder_records_mp4() {
-        let out = std::env::temp_dir().join("vfx-preview-record-test.mp4");
+        let name = format!("vfx-preview-record-test-{}.mp4", std::process::id());
+        let out = std::env::temp_dir().join(name);
         let mut encoder = Encoder::record((64, 48), &out).expect("ffmpeg starts");
         let frame = vec![vfx_core::cpu::Argb::<u8>::default(); 64 * 48];
         let float = vec![0.5f32; 64 * 48 * 4];

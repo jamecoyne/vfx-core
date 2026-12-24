@@ -195,8 +195,8 @@ unsafe fn pixel_buffer(rows: &BgraRows) -> Option<CFRetained<CVPixelBuffer>> {
     }
     let mut buffer = ptr::null_mut();
     // SAFETY: the bytes hold `height` rows, checked above, and the caller keeps them alive
-    // and unwritten, so the pointer may come from a shared slice. With no release callback, CoreVideo leaves
-    // the memory to the caller.
+    // and unwritten, so the pointer may come from a shared slice. With no release callback,
+    // CoreVideo leaves the memory to the caller.
     let status = unsafe {
         CVPixelBufferCreateWithBytes(
             None,

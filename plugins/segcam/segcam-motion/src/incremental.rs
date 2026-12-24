@@ -180,8 +180,8 @@ pub struct IncrementalRenderer {
     /// windows for its mirror, or left out faces whose detection or models weren't ready
     /// ([`Report::incomplete`]).
     incomplete: bool,
-    /// This render may be exported under a fetch budget, so it draws no window of an earlier
-    /// frame whose background isn't all read.
+    /// This render may be exported under a fetch budget, so an earlier frame's windows stay out
+    /// until its background is all read.
     whole_only: bool,
     faces_wanted: bool,
     analyser: Analyser,
