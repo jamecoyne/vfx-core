@@ -86,7 +86,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// themselves, and the answers come in while the main thread's run loop runs.
 pub fn senders() -> Vec<String> {
     watch_servers();
-    labels(&lock(&SERVERS))
+    // One that crashed never said that it retires.
+    let known = lock(&SERVERS).clone();
+    let gone: Vec<Server> = (known.into_iter())
+        .filter(|server| !is_running(server))
+        .collect();
+    let mut servers = lock(&SERVERS);
+    servers.retain(|server| gone.iter().all(|gone| gone.uuid != server.uuid));
+    labels(&servers)
 }
 
 /// The label of each server, with a number after one that others before it have
@@ -358,8 +365,10 @@ fn decode_number(archive: &[u8]) -> Option<u32> {
 pub struct Receiver {
     /// The label asked for or part of it, or empty for the first server.
     wanted: String,
+    /// The server that turned out to be, from then on the only one read.
+    chosen: Option<Chosen>,
     connection: Option<Connection>,
-    /// When a server was last looked for, or last sent a frame.
+    /// When a connection was last tried or checked, or last sent a frame.
     last_contact: Option<Instant>,
     imported: Option<Imported>,
     /// [`Self::next_frame`] took a frame that [`Self::draw`] hasn't drawn.
@@ -373,6 +382,43 @@ pub struct Receiver {
     status: Option<String>,
     /// The status the panel was last given.
     shown_status: Option<String>,
+}
+
+/// A server to connect to, again after it restarts.
+struct Chosen {
+    server: Server,
+    /// The UUIDs of the servers of the same app and name that ran when it
+    /// stopped, none of which is this one restarted.
+    others: Vec<String>,
+}
+
+impl Chosen {
+    fn new(server: Server) -> Self {
+        Self {
+            server,
+            others: Vec::new(),
+        }
+    }
+
+    /// Where it is in `servers`. A restarted server has a new UUID.
+    fn position(&self, servers: &[Server]) -> Option<usize> {
+        let same = |s: &Server| s.uuid == self.server.uuid;
+        let restarted = |s: &Server| self.has_same_name(s) && !self.others.contains(&s.uuid);
+        (servers.iter().position(same)).or_else(|| servers.iter().position(restarted))
+    }
+
+    fn has_same_name(&self, other: &Server) -> bool {
+        (&self.server.app, &self.server.name) == (&other.app, &other.name)
+    }
+
+    /// Takes it out of `servers`, as it stopped.
+    fn stopped(&mut self, servers: &mut Vec<Server>) {
+        servers.retain(|server| server.uuid != self.server.uuid);
+        self.others = (servers.iter())
+            .filter(|server| self.has_same_name(server))
+            .map(|server| server.uuid.clone())
+            .collect();
+    }
 }
 
 struct Imported {
@@ -390,8 +436,16 @@ impl Receiver {
             "" => "Waiting for a Syphon server".to_owned(),
             wanted => format!("Waiting for the Syphon server {wanted}"),
         };
+        // From the menu it is a whole label, whose number holds only for the
+        // servers running now.
+        let servers = lock(&SERVERS);
+        let chosen = (labels(&servers).iter())
+            .position(|label| *label == wanted)
+            .map(|at| Chosen::new(servers[at].clone()));
+        drop(servers);
         Self {
             wanted,
+            chosen,
             connection: None,
             last_contact: None,
             imported: None,
@@ -500,12 +554,14 @@ impl Receiver {
         if (self.last_contact).is_some_and(|last| last.elapsed() < CHECK_INTERVAL) {
             return None;
         }
-        self.last_contact = Some(Instant::now());
         let Some(connection) = &self.connection else {
-            let (server, label) = find(&lock(&SERVERS), &self.wanted)?;
+            let (server, label) = self.find_server()?;
+            self.last_contact = Some(Instant::now());
+            self.chosen = Some(Chosen::new(server.clone()));
             self.connection = Connection::open(server, label);
             return None;
         };
+        self.last_contact = Some(Instant::now());
         // No new frame doesn't mean it stopped: a still picture sends none.
         let running = is_running(&connection.server);
         if running && !lock(&connection.state).unreached {
@@ -516,11 +572,25 @@ impl Receiver {
                 "Waiting for the Syphon server {}, which stopped",
                 connection.label
             ));
-            lock(&SERVERS).retain(|server| *server != connection.server);
+            if let Some(chosen) = &mut self.chosen {
+                chosen.stopped(&mut lock(&SERVERS));
+            }
         }
         self.connection = None;
         self.imported = None;
         None
+    }
+
+    /// The server to connect to, if it runs, and its label.
+    fn find_server(&self) -> Option<(Server, String)> {
+        let servers = lock(&SERVERS);
+        match &self.chosen {
+            Some(chosen) => {
+                let at = chosen.position(&servers)?;
+                Some((servers[at].clone(), labels(&servers).swap_remove(at)))
+            }
+            None => find(&servers, &self.wanted),
+        }
     }
 
     /// Draws the frame [`Self::next_frame`] took into `target`, scaled to its
@@ -866,6 +936,74 @@ mod tests {
         assert_eq!(label("OBS"), None);
         let second = find(&servers, "Arena: Composition (2)").unwrap().0;
         assert_eq!(second, servers[3]);
+    }
+
+    /// While the chosen server is away, no other is read in its place, not even
+    /// one with the same name.
+    #[test]
+    fn waits_for_chosen_server() {
+        let (_turn, gpu) = crate::test_gpu();
+        let first = FakeServer::start("twin");
+        let second = FakeServer::start("twin");
+        let _longer = FakeServer::start("twin of another");
+        let mut receiver = Receiver::start("Test: twin (2)".into(), 1920);
+        eventually("a frame", || receiver.next_frame(&gpu));
+        assert_eq!(receiver.connection.as_ref().unwrap().server, second.server);
+        drop(second);
+        eventually("the disconnect", || {
+            assert_eq!(receiver.next_frame(&gpu), None);
+            receiver.connection.is_none().then_some(())
+        });
+        std::thread::sleep(CHECK_INTERVAL);
+        assert_eq!(receiver.next_frame(&gpu), None);
+        assert!(receiver.connection.is_none(), "another server");
+        let restarted = FakeServer::start("twin");
+        eventually("a new frame", || receiver.next_frame(&gpu));
+        let connected = &receiver.connection.as_ref().unwrap().server;
+        assert_eq!(*connected, restarted.server);
+        assert_ne!(*connected, first.server);
+    }
+
+    /// The number after a label goes when the server before it does.
+    #[test]
+    fn reconnects_after_number_changed() {
+        let (_turn, gpu) = crate::test_gpu();
+        let first = FakeServer::start("pair");
+        let second = FakeServer::start("pair");
+        let mut receiver = Receiver::start("Test: pair (2)".into(), 1920);
+        eventually("a frame", || receiver.next_frame(&gpu));
+        lock(&SERVERS).retain(|server| *server != first.server);
+        drop((first, second));
+        eventually("the disconnect", || {
+            receiver.next_frame(&gpu);
+            receiver.connection.is_none().then_some(())
+        });
+        let restarted = FakeServer::start("pair");
+        eventually("a new frame", || receiver.next_frame(&gpu));
+        assert_eq!(
+            receiver.connection.as_ref().unwrap().server,
+            restarted.server
+        );
+    }
+
+    #[test]
+    fn list_drops_crashed_server() {
+        let fake = FakeServer::start("crashing");
+        let listed = || senders().contains(&"Test: crashing".to_owned());
+        assert!(listed());
+        drop(fake);
+        assert!(!listed());
+    }
+
+    /// A server that announces itself after the first look is read at once.
+    #[test]
+    fn late_server_connects_at_once() {
+        let (_turn, gpu) = crate::test_gpu();
+        let mut receiver = Receiver::start("late".into(), 1920);
+        assert_eq!(receiver.next_frame(&gpu), None);
+        let _fake = FakeServer::start("late");
+        receiver.next_frame(&gpu);
+        assert!(receiver.connection.is_some());
     }
 
     /// A client that leaves while messages come in, many times over.
