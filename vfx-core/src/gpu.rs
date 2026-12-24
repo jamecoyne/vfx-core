@@ -124,15 +124,33 @@ pub enum PollFailure {
     Other(wgpu::PollError),
 }
 
-/// [`wgpu::Device::poll`], for anything that has to go on after the device is lost: wgpu panics
-/// there rather than return an error.
+/// [`wgpu::Device::poll`] that returns a lost device as an error, where wgpu can panic. It also
+/// finds a device D3D12 has removed. Every wait on one succeeds at once, so a readback would
+/// return pixels that were never drawn, and wgpu notices only at its next submit.
 pub fn poll_device(
     device: &wgpu::Device,
     poll: wgpu::PollType,
 ) -> Result<wgpu::PollStatus, PollFailure> {
-    catch_unwind(AssertUnwindSafe(|| device.poll(poll)))
-        .map_err(|_| PollFailure::DeviceLost)?
-        .map_err(PollFailure::Other)
+    let polled = catch_unwind(AssertUnwindSafe(|| device.poll(poll)))
+        .map_err(|_| PollFailure::DeviceLost)?;
+    #[cfg(windows)]
+    if removed_by_d3d12(device) {
+        // Polling a destroyed device runs its loss callback.
+        device.destroy();
+        let _ = catch_unwind(AssertUnwindSafe(|| device.poll(wgpu::PollType::Poll)));
+        return Err(PollFailure::DeviceLost);
+    }
+    polled.map_err(PollFailure::Other)
+}
+
+#[cfg(windows)]
+fn removed_by_d3d12(device: &wgpu::Device) -> bool {
+    // SAFETY: the raw device is only asked for its state, while `device` keeps it alive.
+    unsafe {
+        device
+            .as_hal::<wgpu::hal::api::Dx12>()
+            .is_some_and(|hal| hal.raw_device().GetDeviceRemovedReason().is_err())
+    }
 }
 
 /// The device and queue every effect renders with.
