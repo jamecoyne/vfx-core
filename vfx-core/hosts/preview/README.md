@@ -1,7 +1,7 @@
 # vfx-preview
 
 The repository's preview: one effect at a time, on a test pattern, an image, a video file, a
-webcam or, on Windows, a Spout sender.
+webcam, or another app's Spout (Windows) or Syphon (macOS) output.
 [docs/DEVELOPING.md](../../../docs/DEVELOPING.md#the-preview) describes how it fits in the repository,
 and [DEVELOPING.md](DEVELOPING.md) covers measuring with it.
 
@@ -42,6 +42,16 @@ Everything else goes through ffmpeg:
 To choose for yourself, set the environment variable `VFX_PREVIEW_DECODE` to `ffmpeg`, or to `gpu` to try the
 GPU's decoder on any card.
 
+## Syphon
+
+On macOS the same menu lists the Syphon servers that are running, such as Resolume's Texture sharing.
+Picking one plays its frames through the effect as they arrive, on the GPU. When a server closes, the
+preview waits for it.
+
+A server draws each frame into the same memory, so a frame it draws while the preview reads can
+tear. Frames are 8 bit, and larger ones are scaled down, as with Spout. Detect faces doesn't read a
+Syphon server either.
+
 ## Record
 
 Record saves the live output as a video file. On the desktop it writes an H.264 MP4
@@ -75,7 +85,7 @@ cargo run --release -p vfx-preview -- --effect segcam --mode Swarm clip.mp4
 | `--effect SLUG` | the effect, as `--list` names it |
 | `--mode NAME` | an option of the effect's menu: segcam Motion's Overlay, Motion matte, Box matte or Swarm |
 | `--param NAME=VALUE` | a parameter by its `name`; repeatable. A number, `true` or `false`, an option's name or index, `r,g,b,a`, or `x,y` |
-| `--input SOURCE` | `pattern[:NAME\|N]`, `camera[:NAME\|N]` (part of a webcam's name), `spout[:NAME]` (a Spout sender by its name or part of it, on Windows; one named in full may start later), or a video or image path |
+| `--input SOURCE` | `pattern[:NAME\|N]`, `camera[:NAME\|N]` (part of a webcam's name), `spout[:NAME]` (a Spout sender by its name or part of it, on Windows; one named in full may start later), `syphon[:NAME]` (the same for a Syphon server, on macOS), or a video or image path |
 | `--size WxH` | the frame size; videos, webcams and stills are fitted into it |
 | `--gpu GPU` | `high`, `low`, or part of an adapter's name; the default is `high`. Effects draw on this device too |
 | `--record FILE` | record the output into an MP4 until the run ends |

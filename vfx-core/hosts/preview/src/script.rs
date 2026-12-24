@@ -19,8 +19,8 @@ vfx-preview [FLAGS] [FILE]
   --mode NAME          the effect's mode: an option of its menu (Swarm, \"Motion matte\")
   --param NAME=VALUE   a parameter by its name; repeatable. Numbers, true/false, an
                        option's name or index, r,g,b,a for colours, x,y for points
-  --input SOURCE       pattern[:NAME|N], camera[:NAME|N], spout[:NAME] (Windows), or a video
-                       or image path
+  --input SOURCE       pattern[:NAME|N], camera[:NAME|N], spout[:NAME] (Windows),
+                       syphon[:NAME] (macOS), or a video or image path
   --size WxH           the frame size (patterns, and videos, webcams and stills fitted into it)
   --gpu GPU            high, low, or part of an adapter's name (default high)
   --detect-faces       tick the Expressions panel's Detect faces
@@ -63,6 +63,8 @@ pub enum Source {
     Camera(String),
     /// A Spout sender by its name or part of it; empty for the first running.
     Spout(String),
+    /// The same for a Syphon server.
+    Syphon(String),
     File(PathBuf),
 }
 
@@ -103,7 +105,7 @@ impl Options {
             || self.quiet
             || matches!(
                 self.input,
-                Some(Source::Pattern(_) | Source::Camera(_) | Source::Spout(_))
+                Some(Source::Pattern(_) | Source::Camera(_) | Source::Spout(_) | Source::Syphon(_))
             )
     }
 }
@@ -219,6 +221,7 @@ fn parse_source(text: &str) -> Source {
         "pattern" => Source::Pattern(rest.to_owned()),
         "camera" => Source::Camera(rest.to_owned()),
         "spout" => Source::Spout(rest.to_owned()),
+        "syphon" => Source::Syphon(rest.to_owned()),
         _ => Source::File(text.into()),
     }
 }

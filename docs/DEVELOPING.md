@@ -84,7 +84,7 @@ A `CpuEffect` that keeps work between renders returns `true` from `keeps_state`.
 the preview then keep one per instance (`vfx_host::CpuInstance`). `CpuInstance` also rebuilds the effect
 after a panic.
 
-After Effects keeps one effect for each input layer with its settings (`vfx-ae`'s
+After Effects on Windows keeps one effect for each input layer with its settings (`vfx-ae`'s
 `kept.rs`). Its receipt for the layer (`PF_GetCurrentState`) changes with every edit upstream, and a
 new receipt starts a new effect. Multi-Frame Rendering's threads take turns with it. It is dropped
 after 10 s without a render, and when After Effects unloads the plugin.
@@ -94,7 +94,8 @@ Some renders still get an effect of their own:
 - while one of the effect's parameters is animated;
 - on a layer that plays backwards;
 - for 10 s after a frame came with other pixels as the current one than as an earlier one. A script
-  that starts a render slightly before a frame's time causes that.
+  that starts a render slightly before a frame's time causes that;
+- on macOS, where keeping isn't tested yet.
 
 `VFX_AE_KEEP=1` in After Effects' environment turns keeping on where it is off, and `VFX_AE_KEEP=0`
 turns it off, to compare the two.
@@ -313,8 +314,8 @@ Each plugin writes a line of notes about which render path ran to
 
 ## The preview
 
-The preview runs one effect on a test pattern, image, video, webcam or Windows Spout source. It
-builds the control panel from the effect's parameters. Every float and integer parameter has an
+The preview runs one effect on a test pattern, image, video, webcam, or another app's Spout
+(Windows) or Syphon (macOS) output. It builds the control panel from the effect's parameters. Every float and integer parameter has an
 expression box (`sin(time/4)`, `bass * 2`, face tracking). Record saves the live output as a video.
 
 The preview links the effects it offers, so the same build runs on the desktop and in the browser.
@@ -325,10 +326,10 @@ Its build script lists every effect crate as a dependency. For segcam Motion, th
 Another crate's effect can use the preview as a library:
 `vfx_preview::run(vec![Entry::plugin(&my_effect::VFX_PLUGIN)])`.
 
-[The preview's README](../vfx-core/hosts/preview/README.md) lists its keys, flags and Spout
-details. The browser build uses WebGPU where the browser has it. Otherwise it falls back to WebGL2.
-Record needs WebGPU in the browser. The first browser build downloads ONNX Runtime Web from npm, for
-segcam's faces.
+[The preview's README](../vfx-core/hosts/preview/README.md) lists its keys and flags, and what
+Spout and Syphon input take. The browser build uses WebGPU where the browser has it. Otherwise it
+falls back to WebGL2. Record needs WebGPU in the browser. The first browser build downloads ONNX
+Runtime Web from npm, for segcam's faces.
 
 On the desktop, a lost GPU device is reopened in place. In the browser, the page says to reload.
 
@@ -487,8 +488,7 @@ conversions. Each host also has a harness that runs the effects:
   earlier wrappers, which were one per effect.
 - Premiere Pro 2026 on Windows loads the same `.aex` and plays and exports segcam, but has no
   SmartFX: CPU effects get no earlier frames there, so segcam shows faces only. With `VFX_AE_KEEP=1`
-  in its environment the target asks Premiere Pro for them. That is off by default because
-  it has had little testing. Signing
+  in its environment the target asks Premiere Pro for them. That hasn't run in the app yet. Signing
   and notarization have never run.
 - OpenFX frames cross through RAM. Effects can still draw on the GPU, but taking the host's GPU frames
   (Resolve's Metal extension) isn't done, and neither is an FFGL thumbnail.

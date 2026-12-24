@@ -948,8 +948,8 @@ impl Effects {
     }
 
     /// The source made by [`Effects::start_stream`], for frames copied in on the GPU: the
-    /// browser's video, a Spout sender's.
-    #[cfg(any(target_arch = "wasm32", windows))]
+    /// browser's video, a Spout sender's, a Syphon server's.
+    #[cfg(any(target_arch = "wasm32", target_os = "macos", windows))]
     pub fn source_frame(&self) -> Option<&Frame> {
         self.loaded_source.as_ref().map(|(_, frame)| frame)
     }
