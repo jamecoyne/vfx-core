@@ -1738,6 +1738,8 @@ pub struct SwarmPass {
     /// Draws left until the atlases shrink to what they used since the trail got shorter or
     /// the canvas smaller.
     draws_until_drain: Option<u32>,
+    /// The longest trail the atlases still have room for, or 0 when that isn't known.
+    fitting_trail: u32,
     /// How long a draw waits for the GPU before it fails.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     readback_timeout: Duration,
@@ -1842,6 +1844,7 @@ impl SwarmPass {
             instances: None,
             last_trail: None,
             draws_until_drain: None,
+            fitting_trail: 0,
             readback_timeout: Duration::from_secs(1),
             #[cfg(test)]
             time_out_next_readback: false,
@@ -2201,10 +2204,14 @@ impl SwarmPass {
         (atlases.tiles).widen(&shared.device, &shared.queue, canvas_width);
     }
 
+    /// A minute at 60 fps. Growing back takes a slow render, which would show each time someone
+    /// moves Trail back and forth in a show.
+    const DRAWS_BEFORE_DRAIN: u32 = if cfg!(test) { 120 } else { 3600 };
+
     /// Notes a draw of windows with a trail of `trail_frames` on `canvas`. A longer trail grows
     /// the atlases ahead of its tiles. After a shorter trail or a smaller canvas it watches
-    /// what the atlases use for two trails, then has them drain to that. Tiles coming and
-    /// going on their own never shrink an atlas.
+    /// what the atlases use for two trails and at least [`Self::DRAWS_BEFORE_DRAIN`], then has
+    /// them drain to that. Tiles coming and going on their own never shrink an atlas.
     fn note_trail(&mut self, trail_frames: i32, canvas: (i32, i32)) {
         let frames = trail_frames.max(1) as u32;
         let (last_frames, last_canvas) = self.last_trail.unwrap_or((frames, canvas));
@@ -2213,17 +2220,26 @@ impl SwarmPass {
             |frames, (w, h): (i32, i32)| u64::from(frames) * w.max(0) as u64 * h.max(0) as u64;
         let mut atlases = lock(&self.atlases);
         let Atlases { tiles, bars, .. } = &mut *atlases;
-        if texels(frames, canvas) < texels(last_frames, last_canvas) {
-            self.draws_until_drain = Some(2 * frames);
+        let fitting = self.fitting_trail.max(last_frames);
+        let longer = frames > last_frames && canvas == last_canvas;
+        let smaller = texels(frames, canvas) < texels(last_frames, last_canvas);
+        if smaller || longer && frames < fitting {
+            self.fitting_trail = fitting;
+            self.draws_until_drain = Some((2 * frames).max(Self::DRAWS_BEFORE_DRAIN));
             for atlas in [&mut *tiles, &mut *bars] {
                 atlas.expected_layers = None;
                 atlas.reset_peak();
             }
-        } else if frames > last_frames && canvas == last_canvas {
+        } else if longer {
+            self.fitting_trail = frames;
             self.draws_until_drain = None;
-            for atlas in [&mut *tiles, &mut *bars] {
-                atlas.expect_growth(f64::from(frames) / f64::from(last_frames));
+            if frames > fitting {
+                for atlas in [&mut *tiles, &mut *bars] {
+                    atlas.expect_growth(f64::from(frames) / f64::from(fitting));
+                }
             }
+        } else if canvas != last_canvas {
+            self.fitting_trail = 0;
         }
         let Some(draws) = &mut self.draws_until_drain else {
             return;
@@ -2233,6 +2249,7 @@ impl SwarmPass {
         *draws -= 1;
         if *draws == 0 {
             self.draws_until_drain = None;
+            self.fitting_trail = frames;
             tiles.drain_to_peak();
             bars.drain_to_peak();
         }
@@ -4820,7 +4837,7 @@ mod tests {
             let held = [0; 3].map(|_| {
                 swarm.play(130, 120);
                 assert!(swarm.texels_held()[0] > start[0], "the atlas never grew");
-                swarm.play(100, 24);
+                swarm.play(200, 24);
                 swarm.texels_held()
             });
             let one_layer = [1024 * 1024, 1024 * 256];
@@ -4831,6 +4848,31 @@ mod tests {
             assert_eq!(held, [held[0]; 3]);
         }
 
+        #[test]
+        fn restored_trail_keeps_atlas() {
+            let context = gpu::test_context();
+            let mut swarm = Swarm::new(&context.swarm);
+            swarm.play(130, 120);
+            let texture = |swarm: &Swarm| lock(&swarm.pass.atlases).tiles.texture.clone();
+            let before = texture(&swarm);
+            for _ in 0..3 {
+                swarm.play(100, 24);
+                swarm.play(130, 120);
+                assert_eq!(texture(&swarm), before);
+            }
+        }
+
+        #[test]
+        fn partly_restored_trail_returns_layers() {
+            let context = gpu::test_context();
+            let mut swarm = Swarm::new(&context.swarm);
+            swarm.play(130, 120);
+            let long = swarm.texels_held()[0];
+            swarm.play(30, 12);
+            swarm.play(200, 24);
+            assert!(swarm.texels_held()[0] < long);
+        }
+
         /// Every frame while the atlas moves to a larger texture and to a smaller one, against
         /// an atlas that grows only when a tile needs it and never shrinks.
         #[test]
@@ -4839,7 +4881,7 @@ mod tests {
             let mut moving = Swarm::new(&context.swarm);
             let mut still = Swarm::new(&context.swarm);
             let mut moves = 0;
-            for (draws, trail_frames) in [(30, 12), (90, 60), (60, 12), (90, 60)] {
+            for (draws, trail_frames) in [(30, 12), (90, 60), (180, 12), (90, 60)] {
                 for n in 0..draws {
                     still.pass.last_trail = None;
                     let expected = still.play(1, trail_frames);
