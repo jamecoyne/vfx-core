@@ -629,13 +629,16 @@ static int log_path(char *name, size_t size) {
 /* The log's length before the plugin loads: this process's entries all come after it. */
 static long log_start = 0;
 
-static void mark_log_start(void) {
+static long log_length(void) {
     char name[LOG_PATH_MAX];
     FILE *log = log_path(name, sizeof name) ? fopen(name, "rb") : NULL;
-    if (!log) return;
-    if (!fseek(log, 0, SEEK_END)) log_start = ftell(log);
+    if (!log) return 0;
+    long length = fseek(log, 0, SEEK_END) ? 0 : ftell(log);
     fclose(log);
+    return length;
 }
+
+static void mark_log_start(void) { log_start = log_length(); }
 
 /* Check only this process's log entries, never a successful path from an earlier run. With
  * `number`, it takes the number right after `message` in the latest entry that has one. */
@@ -660,6 +663,29 @@ static int logged_entry(const char *message, double *number) {
 }
 
 static int logged_message(const char *message) { return logged_entry(message, NULL); }
+
+#ifdef SEGCAM_CHECKS
+/* Checks the counts of repeats an instance deleted since the log was `since` long: some showed the
+ * kept output, and `expected` in all. The plugin writes the same line once per process, so without a
+ * new line an earlier one has to hold these counts. */
+static void check_logged_repeats(long since, int expected) {
+    char name[LOG_PATH_MAX], prefix[64], line[2048];
+    int newer = 0, newer_right = 0, earlier_right = 0;
+    FILE *log = log_path(name, sizeof name) ? fopen(name, "rb") : NULL;
+    snprintf(prefix, sizeof prefix, "[pid %lu] repeats shown from the kept output: ", process_id());
+    if (log && log_start > 0) fseek(log, log_start, SEEK_SET);
+    for (long at = log_start; log && fgets(line, sizeof line, log); at = ftell(log)) {
+        int kept, again;
+        if (strncmp(line, prefix, strlen(prefix))
+            || sscanf(line + strlen(prefix), "%d, rendered again: %d", &kept, &again) != 2) continue;
+        int right = kept > 0 && kept + again == expected;
+        if (at >= since) { newer = 1; newer_right = right; }
+        else earlier_right |= right;
+    }
+    if (log) fclose(log);
+    CHECK(newer ? newer_right : earlier_right, "the log's repeats aren't %d in all, some of them from the kept output", expected);
+}
+#endif
 
 #ifdef _WIN32
 
@@ -1270,6 +1296,11 @@ int main(int argc, char **argv) {
     int segcam = info && !memcmp(info->id, "SGCM", 4);
     if (segcam && !strcmp(only, "segcam-stream")) {
         int result = segcam_stream(argc, argv);
+        call(DEINITIALISE, u(0), NULL);
+        return result;
+    }
+    if (segcam && !strcmp(only, "segcam-streams")) {
+        int result = segcam_streams();
         call(DEINITIALISE, u(0), NULL);
         return result;
     }

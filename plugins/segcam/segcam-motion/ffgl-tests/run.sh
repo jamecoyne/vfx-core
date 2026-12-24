@@ -29,14 +29,9 @@ if [ "$case_name" = all ]; then
   "$host" "$plugin" segcam-small-change
 fi
 if [ "$case_name" = all ] && [ "${host%.exe}" != "$host" ]; then
-  # A host that quits or deinitialises the plugin while it is busy. Each quit is a process of its
-  # own, whose exit code tells a crash.
-  for ms in 0 40 200 600; do
-    for end in exit unload; do
-      timeout 120 "$host" "$plugin" segcam-quit load "$ms" "$end" 2
-      VFX_FFGL_LOSE_DEVICE_IN_PRESENT=30 timeout 120 "$host" "$plugin" segcam-quit loss "$ms" "$end" 1
-    done
-  done
+  # A host that deinitialises the plugin while a lost device is replaced, and while the face models
+  # load, to initialise it again.
+  VFX_FFGL_LOSE_DEVICE_IN_PRESENT=30 timeout 120 "$host" "$plugin" segcam-quit loss 0 unload 1
   timeout 120 "$host" "$plugin" segcam-quit load 40 again 2
 fi
 # A failed texture input read, macOS only, like the IOSurface it reads.

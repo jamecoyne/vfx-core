@@ -11,6 +11,7 @@
 //! Options and defaults match segcam's own `segcam-motion`, so the two can be compared.
 
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{self, Read, Write};
 
 use segcam_motion::pixel::Depth;
@@ -39,7 +40,9 @@ const USAGE: &str = "usage: segcam-motion WIDTH HEIGHT [options] < argb-frames >
   --swarm-overlay                      (overlay's boxes and labels over the swarm)
   --mirror  --no-boxes  --no-labels
   --float                              (render in float, still raw 8-bit I/O)
-  --straight-alpha                     (input and output use straight alpha)";
+  --straight-alpha                     (input and output use straight alpha)
+or: segcam-motion --cases, for test harnesses: runs a case for each line of stdin, tab
+separated: INPUT OUTPUT WIDTH HEIGHT [options]. Prints `case done CODE` after each.";
 
 /// The last few frames, oldest first: ffmpeg's argb is `Argb<u8>` byte for byte.
 struct Ring<C> {
@@ -139,7 +142,40 @@ fn main() {
 
 /// Runs the command line and returns its exit code.
 fn command() -> i32 {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--cases"] {
+        return cases();
+    }
+    render(args, io::stdin().lock(), io::stdout().lock())
+}
+
+/// Runs the cases stdin names in this one process, so they share its GPU device.
+fn cases() -> i32 {
+    for line in io::stdin().lines() {
+        let Ok(line) = line else { return 1 };
+        let fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
+        let [input, output, args @ ..] = &fields[..] else {
+            eprintln!("{USAGE}");
+            return 2;
+        };
+        let code = match (File::open(input), File::create(output)) {
+            (Ok(input), Ok(output)) => render(args.to_vec(), input, output),
+            (Err(e), _) => {
+                eprintln!("segcam-motion: {input}: {e}");
+                1
+            }
+            (_, Err(e)) => {
+                eprintln!("segcam-motion: {output}: {e}");
+                1
+            }
+        };
+        println!("case done {code}");
+    }
+    0
+}
+
+/// Renders `input` into `output` with the options in `args`, and returns the exit code.
+fn render(mut args: Vec<String>, input: impl Read, output: impl Write) -> i32 {
     let float = args.iter().any(|a| a == "--float");
     args.retain(|a| a != "--float");
     let Some((width, height, settings)) = parse(&args) else {
@@ -155,17 +191,18 @@ fn command() -> i32 {
     }
     let state = IncrementalRenderer::default();
     if float {
-        run::<f32>(width, height, settings, state)
+        run::<f32>((width, height), settings, state, input, output)
     } else {
-        run::<u8>(width, height, settings, state)
+        run::<u8>((width, height), settings, state, input, output)
     }
 }
 
 fn run<C: Depth>(
-    width: i32,
-    height: i32,
+    (width, height): (i32, i32),
     settings: RenderSettings,
     mut state: IncrementalRenderer,
+    mut input: impl Read,
+    mut output: impl Write,
 ) -> i32 {
     let pixels = width as usize * height as usize;
     let keep = segcam_motion::previous_frames_needed(&settings) as usize + 1;
@@ -176,13 +213,12 @@ fn run<C: Depth>(
         fixed: true,
     };
     let mut out = vec![Argb::<C>::default(); pixels];
-    let (mut stdin, mut stdout) = (io::stdin().lock(), io::stdout().lock());
     let mut bytes = vec![0u8; pixels * 4];
     let mut frame = 0i64;
     let (mut on_gpu, mut adapter) = (0u64, String::new());
     let levels: [C; 256] = std::array::from_fn(|b| C::from_unit(b as f32 / 255.0));
 
-    while stdin.read_exact(&mut bytes).is_ok() {
+    while input.read_exact(&mut bytes).is_ok() {
         let argb = bytes
             .as_chunks::<4>()
             .0
@@ -219,7 +255,7 @@ fn run<C: Depth>(
             *dst = [p.alpha, p.red, p.green, p.blue]
                 .map(|c| (c.to_unit().clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
-        if stdout.write_all(&bytes).is_err() {
+        if output.write_all(&bytes).is_err() {
             return 1;
         }
         frame += 1;

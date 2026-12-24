@@ -13,6 +13,8 @@ static Img history[32], output;
 static OfxPropertySetHandle history_props[32], output_props;
 static int reads;
 static OfxHost host;
+static int stream(char **argv);
+static int stream_cases(void);
 /* Resolve turns temporal clip access off, and is the host earlier frames are trusted in. */
 static int as_resolve;
 /* The plugin keeps what it computed between renders, so it may read frames in any order and
@@ -332,6 +334,7 @@ int main(int argc, char **argv) {
     OfxPlugin *(*getp)(int) = plugin_symbol(lib,"OfxGetPlugin");
     plugin = getp(0);
     CHECK(!strcmp(plugin->pluginIdentifier,"com.lofiscifi.segcam"),"wrong identity");
+    if (argc == 3 && !strcmp(argv[2],"cases")) return stream_cases();
     host.host=props_new(); host.fetchSuite=fetch_suite; plugin->setHost(&host);
     CHECK(action(kOfxActionLoad,NULL,NULL,NULL)==kOfxStatOK,"load failed");
     if (argc == 3) return export_after_edit();
@@ -339,6 +342,20 @@ int main(int argc, char **argv) {
     if (argc == 7) return quit(argv);
 #endif
     if (argc != 9) return 2;
+    int status=stream(argv);
+    action(kOfxActionUnload,NULL,NULL,NULL);
+    return status;
+}
+/* Destroys an instance and frees what the host holds for it. */
+static void instance_free(OfxImageEffectHandle e) {
+    CHECK(action(kOfxActionDestroyInstance,e,NULL,NULL)==kOfxStatOK,"destroy failed");
+    for(int i=0;i<e->params.count;i++) free(e->params.params[i].props);
+    for(int i=0;i<e->clip_count;i++) free(e->clips[i].props);
+    free(e->params.props); free(e->props); free(e);
+}
+/* One sequence, with main's arguments. Returns 1 if a check of its own failed. */
+static int stream(char **argv) {
+    int failed_before=failures;
     int mode=atoi(argv[4]), top=atoi(argv[6]), premult=atoi(argv[7]), order=atoi(argv[8]);
     const char *depth=atoi(argv[5])==8?kOfxBitDepthByte:atoi(argv[5])==16?kOfxBitDepthShort:kOfxBitDepthFloat;
     FILE *in=fopen(argv[2],"rb"), *out=fopen(argv[3],"wb");
@@ -390,7 +407,7 @@ int main(int argc, char **argv) {
             int window[4]={0,0,320,180}; setIntN(args,kOfxImageEffectPropRenderWindow,4,window);
             CHECK(action(kOfxImageEffectActionRender,idle,args,NULL)==kOfxStatOK,"the idle instance's render failed");
         }
-        if(order==3) e=instance(mode,premult);
+        if(order==3 && i) { instance_free(e); e=instance(mode,premult); }
         OfxPropertySetHandle args=props_new(), needed=props_new();
         setDouble(args,kOfxPropTime,0,t);
         int window[4]={0,0,320,180}; setIntN(args,kOfxImageEffectPropRenderWindow,4,window);
@@ -416,7 +433,12 @@ int main(int argc, char **argv) {
             float *p=at(&output,x,y); int order4[4]={3,0,1,2};
             for(int c=0;c<4;c++) *frame++=(unsigned char)(fminf(1,fmaxf(0,p[order4[c]]))*255+0.5f);
         }
+        free(args); free(needed);
     }
+    instance_free(e);
+    if(idle) instance_free(idle);
+    for(int t=0;t<32;t++) { free(history[t].pixels); free(history[t].data); free(history_props[t]); }
+    free(output.pixels); free(output.data); free(output_props);
     if(order==4 && getenv("VFX_OFX_REMOVE_DEVICE_AFTER")) {
         CHECK(retries==0,"%d renders failed after the device was removed",retries);
         CHECK(errors_shown==0,"the removal showed an error: %s",last_error);
@@ -427,7 +449,24 @@ int main(int argc, char **argv) {
         if(!failures) printf("playback removal: no render failed, no error shown\n");
     }
     fwrite(rendered,1,sizeof rendered,out);
-    fclose(out); action(kOfxActionUnload,NULL,NULL,NULL);
-    printf("mode %d depth %s top %d premult %d order %d: %d failures\n",mode,depth,top,premult,order,failures);
+    fclose(out);
+    printf("mode %d depth %s top %d premult %d order %d: %d failures\n",mode,depth,top,premult,order,failures-failed_before);
+    return failures>failed_before;
+}
+/* Runs the sequences stdin names, a line each with main's arguments from the input on, separated
+   by tabs, all in this process and so on one device. Prints `case done CODE` after each. */
+static int stream_cases(void) {
+    host.host=props_new(); host.fetchSuite=fetch_suite; plugin->setHost(&host);
+    CHECK(action(kOfxActionLoad,NULL,NULL,NULL)==kOfxStatOK,"load failed");
+    char line[4096];
+    while(fgets(line,sizeof line,stdin)) {
+        line[strcspn(line,"\r\n")]=0;
+        char *argv[9]={"host","plugin"};
+        int argc=2;
+        for(char *field=strtok(line,"\t");field && argc<9;field=strtok(NULL,"\t")) argv[argc++]=field;
+        printf("case done %d\n",argc==9?stream(argv):2);
+        fflush(stdout);
+    }
+    CHECK(action(kOfxActionUnload,NULL,NULL,NULL)==kOfxStatOK,"unload failed");
     return failures?1:0;
 }
