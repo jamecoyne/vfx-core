@@ -21,6 +21,8 @@ mod audio;
 pub mod catalog;
 mod controls;
 mod cpu_stage;
+#[cfg(windows)]
+mod d3d11;
 mod effects;
 #[cfg(not(target_arch = "wasm32"))]
 mod face;

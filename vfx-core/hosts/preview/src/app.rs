@@ -10,11 +10,11 @@ use crate::effects::Effects;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::effects::{self, Output};
 use crate::modulation::{self, Expressions, VariableValues};
-#[cfg(windows)]
-use crate::spout;
 use crate::stats;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{audio, face, script, video};
+#[cfg(windows)]
+use crate::{d3d11::AdapterId, spout};
 #[cfg(target_arch = "wasm32")]
 use crate::{web_media, web_record};
 use vfx_core::Gpu;
@@ -758,7 +758,7 @@ impl Preview {
     fn open_spout(&mut self, name: String) {
         self.media = None;
         let size = spout::sender_size(&name, effects::MAX_IMAGE_SIDE);
-        let adapter = spout::AdapterId::of(&self.gpu.device.adapter_info());
+        let adapter = AdapterId::of(&self.gpu.device.adapter_info());
         let receiver = spout::Receiver::start(name, adapter, effects::MAX_IMAGE_SIDE);
         let size = size.unwrap_or(effects::PATTERN_SIZE);
         self.effects
@@ -2583,7 +2583,7 @@ impl Preview {
         self.gpu = DeviceBound::new(gpu);
         #[cfg(windows)]
         if let Some(receiver) = &mut self.spout {
-            receiver.use_device(spout::AdapterId::of(&info));
+            receiver.use_device(AdapterId::of(&info));
         }
         // Later readers, as a CPU effect that looks for its next device, find this one.
         self.gpu.share();
