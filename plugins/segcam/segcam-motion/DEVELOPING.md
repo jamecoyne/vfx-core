@@ -115,7 +115,10 @@ The web build can't wait, so its Overlay and mattes sit a frame or two behind, a
 windows trail the backdrop. In the other builds the swarm's windows trail the backdrop only when
 the wait runs out.
 
-Faces still need the pixels on macOS, in the web build and on a software adapter. With faces on,
+The web build finds faces from the texture too. The page reads the models' small inputs back
+without blocking, and a Web Worker runs the models (`web_faces.rs`, and segcam-face's `web.rs`).
+
+Faces still need the pixels on macOS and on a software adapter. With faces on,
 once the face models are loaded, segcam reads the frame's pixels from the texture and analyses
 them as pixel input. Until then a live render draws without faces, on the texture input above.
 

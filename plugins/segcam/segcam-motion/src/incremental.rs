@@ -13,8 +13,9 @@
 //! and tiles the pile no longer draws release their pixels.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{RangeBounds, RangeInclusive};
+use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
@@ -446,7 +447,7 @@ impl IncrementalRenderer {
     /// [`Self::render_frame`], with the current frame also as `texture` on the host's device.
     /// A live render into an 8-bit texture on the drawer's device draws from it and doesn't
     /// ask `source` for pixels. Overlay and the mattes then show the newest finished analysis
-    /// over this frame. Faces still need the pixels in the web build and on a software adapter.
+    /// over this frame. Faces still need the pixels on a software adapter.
     pub(crate) fn render<C: Depth>(
         &mut self,
         s: &RenderSettings,
@@ -534,9 +535,9 @@ impl IncrementalRenderer {
         if !plan.live || !s.faces.any() {
             self.analyser.live_faces.forget();
         }
-        // Faces read pixels in the web build and on a software adapter.
-        let faces_on_gpu = cfg!(not(target_arch = "wasm32"))
-            && self.drawer.as_deref().is_some_and(|drawer| {
+        // Faces read pixels on a software adapter, except in a browser, which has no pixels.
+        let faces_on_gpu = cfg!(target_arch = "wasm32")
+            || self.drawer.as_deref().is_some_and(|drawer| {
                 drawer.adapter().device_type != vfx_core::wgpu::DeviceType::Cpu
             });
         let from_texture = (!s.faces.any() || faces_on_gpu)
@@ -919,14 +920,12 @@ impl IncrementalRenderer {
             let complete = KeptProducts::of(&self.kept, analysed.number, &key, s.mirror)
                 .complete(s.mode, in_atlas);
             if analysis_plan.to_analyse.contains(&analysed.number) && (!complete || faces_due) {
-                #[cfg(not(target_arch = "wasm32"))]
                 let face_inputs = s
                     .faces
                     .any()
                     .then(|| Arc::clone(analysed_frames.face_inputs()));
                 let image = AnalysedImage::Texture {
                     copy: &analysed.copy,
-                    #[cfg(not(target_arch = "wasm32"))]
                     face_inputs: face_inputs.as_ref(),
                 };
                 let parts = self.analyser.analyse::<C>(
@@ -1554,9 +1553,10 @@ impl IncrementalRenderer {
             }
             _ => "CPU".to_owned(),
         });
-        report.faces = crate::faces::runs_on()
-            .filter(|_| self.faces_wanted)
-            .map(str::to_owned);
+        let faces = crate::faces::runs_on();
+        #[cfg(target_arch = "wasm32")]
+        let faces = faces.or_else(crate::web_faces::failure);
+        report.faces = faces.filter(|_| self.faces_wanted).map(str::to_owned);
         report.readings = self.readings.clone();
         report.gpu_fault = self.last_reported_fault.clone();
         report.atlas_full = self.atlas.evicted_before.is_some();

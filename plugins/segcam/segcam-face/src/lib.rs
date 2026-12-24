@@ -13,6 +13,8 @@ pub mod picodet;
 pub mod runtime;
 #[cfg(target_os = "macos")]
 pub mod vision;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 pub mod yunet;
 
 use std::time::{Duration, Instant};
@@ -23,6 +25,7 @@ pub use yunet::Face;
 /// Every caller that makes or drops a D3D12 device takes this lock. This crate takes the
 /// lock around each DirectML session. Do not hold it while calling into this crate: it is
 /// not reentrant.
+#[cfg(not(target_arch = "wasm32"))]
 pub use vfx_core::d3d12_device_lock;
 
 /// Forgets the device the ONNX Runtime models were picked for, as

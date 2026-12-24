@@ -159,7 +159,7 @@ pub fn fastest(mesh: bool, bodies: bool) -> Option<(OrtSegmenter, Device)> {
             (best.detector, best.mesh, device)
         }
     };
-    detector.score_threshold = SEGMENTER_FACE_SCORE;
+    detector.score_threshold = yunet::SEGMENTER_SCORE;
     let bodies = bodies
         .then(|| OrtPicoDet::new(PICODET_MODEL, device).ok())
         .flatten();
@@ -175,11 +175,6 @@ fn device_named(name: &str) -> Option<Device> {
     #[cfg(not(windows))]
     None
 }
-
-/// The lowest YuNet score that becomes a face window. YuNet's usual 0.6 finds half faces and far
-/// faces that Vision, and so segcam 1.1, leave out; this cut agrees best with Vision on which
-/// frames have a face.
-const SEGMENTER_FACE_SCORE: f32 = 0.85;
 
 /// The face models loaded on one device, and how long they took there.
 pub struct Trial {
@@ -431,17 +426,12 @@ pub struct OrtYuNet {
     failed_runs: u32,
 }
 
-const YUNET_MAPS: [&str; 12] = [
-    "cls_8", "cls_16", "cls_32", "obj_8", "obj_16", "obj_32", "bbox_8", "bbox_16", "bbox_32",
-    "kps_8", "kps_16", "kps_32",
-];
-
 impl OrtYuNet {
     /// Loads `model` and runs it once to warm up the device.
     pub fn new(model: &[u8], device: Device) -> ort::Result<Self> {
         let session = ModelSession::new(model, device)?;
         let mut maps = [0; 12];
-        for (index, name) in maps.iter_mut().zip(YUNET_MAPS) {
+        for (index, name) in maps.iter_mut().zip(yunet::OUTPUTS) {
             *index = session
                 .outputs()
                 .iter()
@@ -453,8 +443,8 @@ impl OrtYuNet {
             input: vec![0.0; 3 * yunet::INPUT * yunet::INPUT],
             maps,
             score_threshold: 0.6,
-            nms_threshold: 0.3,
-            max_faces: 4,
+            nms_threshold: yunet::NMS_THRESHOLD,
+            max_faces: yunet::MAX_FACES,
             failed_runs: 0,
         };
         detector.run()?;
@@ -510,9 +500,9 @@ impl OrtPicoDet {
         let mut detector = Self {
             session: ModelSession::new(model, device)?,
             input: vec![0.0; 3 * picodet::INPUT * picodet::INPUT],
-            score_threshold: 0.4,
-            nms_threshold: 0.5,
-            max_area: 0.6,
+            score_threshold: picodet::SCORE_THRESHOLD,
+            nms_threshold: picodet::NMS_THRESHOLD,
+            max_area: picodet::MAX_AREA,
             failed_runs: 0,
         };
         detector.run()?;

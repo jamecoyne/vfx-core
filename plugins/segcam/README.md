@@ -121,7 +121,8 @@ without one draws in software, which is much slower.
 
 - After Effects renders every frame from scratch, which makes segcam slower there than in Resolve
   or Resolume.
-- The browser build has no faces yet, and Detect starts on Motion there.
+- Detect starts on Motion in the browser build. Its faces run on the CPU, so on a slow machine
+  their windows appear less often. The picture keeps its frame rate.
 - Record doesn't work in the browser build on WebGL2 yet. It works on WebGPU.
 - We recommend a DXV copy of a clip for a show in Resolume. Resolume decodes DXV on the GPU and
   H.264 on the CPU, and H.264 with few keyframes can drop frames after a trigger and at each loop

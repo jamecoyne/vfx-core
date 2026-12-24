@@ -2847,6 +2847,7 @@ dependencies = [
 name = "segcam-face"
 version = "1.0.0"
 dependencies = [
+ "js-sys",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-video",
@@ -2854,6 +2855,9 @@ dependencies = [
  "ort",
  "rayon",
  "vfx-core",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "windows",
 ]
 
@@ -2870,6 +2874,8 @@ dependencies = [
  "vfx-core",
  "vfx-host",
  "vfx-plugin",
+ "wasm-bindgen-futures",
+ "web-sys",
  "web-time",
  "wgpu",
 ]

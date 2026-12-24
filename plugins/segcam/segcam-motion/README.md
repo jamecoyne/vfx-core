@@ -37,11 +37,14 @@ than a second segcam layer.
 **Face**, **Eyes**, **Mouth** and **Body** turn on detection of those. Apple's Vision does the work on
 macOS. Windows and Linux use ONNX Runtime models.
 
-Resolume and the preview never wait for faces. They draw without them until the models are up. Each
+Resolume, the preview and the browser never wait for faces. They draw without them until the models are up. Each
 render then uses the newest faces. In After Effects and Resolve a render may be part of an export,
 so it waits for the models and finds that frame's own faces.
 
-The browser has no faces yet.
+The browser finds faces with the same models as Windows. The page downloads them the first time
+segcam looks for a face in a video or the webcam: about 7 MB, and 4 MB more for bodies. On a test
+pattern, or with all four parts off, it downloads nothing. A browser that can't run the models draws without faces and says why in its
+console.
 
 On a slow GPU, live playback finds faces and bodies less often, to leave the GPU more time for the
 picture. Exports still find every frame's faces.

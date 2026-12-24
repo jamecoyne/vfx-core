@@ -4,13 +4,10 @@
 //! analysis. Each grid's readback owns its frame's copy until the grid comes back or can't
 //! be returned.
 
-use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use vfx_core::wgpu;
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::face_inputs::{FaceInputPass, FaceInputReadback};
 use crate::grid_pass::{GridError, GridReadback};
 use crate::motion::LumaGrid;
@@ -212,7 +209,6 @@ pub(crate) struct AnalysedFrames {
     #[cfg(test)]
     grids_started: usize,
     /// Made on the first detection that asks for it.
-    #[cfg(not(target_arch = "wasm32"))]
     face_inputs: Option<Arc<Mutex<FaceInputReadback>>>,
 }
 
@@ -229,13 +225,11 @@ impl AnalysedFrames {
             last_grid: None,
             #[cfg(test)]
             grids_started: 0,
-            #[cfg(not(target_arch = "wasm32"))]
             face_inputs: None,
         }
     }
 
     /// The readback that makes face model inputs from these frames' copies, on their device.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn face_inputs(&mut self) -> &Arc<Mutex<FaceInputReadback>> {
         let pool = &self.pool;
         self.face_inputs.get_or_insert_with(|| {

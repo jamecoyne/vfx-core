@@ -12,8 +12,8 @@ use crate::{
     RenderSettings, SwarmBackground, ThresholdSettings,
 };
 
-/// Detect starts as segcam 1.1 does, on faces. Browsers have no face models, where that would
-/// show nothing at all.
+/// Detect starts as segcam 1.1 does, on faces. The web preview opens on a test pattern, where
+/// faces alone would show nothing at all.
 const DETECT_DEFAULT: i32 = if cfg!(target_arch = "wasm32") { 0 } else { 2 };
 
 /// The output starts as Swarm, the look segcam 1.1 has (index 3 of [`OutputMode::NAMES`]).

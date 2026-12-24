@@ -44,6 +44,20 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-vision = { version = "0.3.2", default-features = false, features = ["std"] }
 
+# In a browser the models run on ONNX Runtime Web, in a worker (web/worker.js).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "ErrorEvent",
+    "MessageEvent",
+    "Window",
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
+] }
+
 # DirectML runs the models on any Direct3D 12 GPU.
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["directml"] }

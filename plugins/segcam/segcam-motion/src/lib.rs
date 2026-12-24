@@ -11,7 +11,6 @@ mod analysed_frame;
 #[rustfmt::skip]
 mod chrome;
 pub mod effect;
-#[cfg(not(target_arch = "wasm32"))]
 mod face_inputs;
 pub mod faces;
 pub mod font;
@@ -27,6 +26,8 @@ pub mod render;
 pub mod swarm;
 pub mod swarm_pass;
 mod tile_cut;
+#[cfg(target_arch = "wasm32")]
+mod web_faces;
 
 pub use effect::SegcamMotion;
 #[doc(hidden)]

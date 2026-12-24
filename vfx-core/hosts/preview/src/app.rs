@@ -808,12 +808,14 @@ impl Preview {
             }
         }
         let Some(video) = &mut self.web_video else {
+            segcam_motion::faces::hold_load(true);
             self.variables =
                 modulation::variable_values(self.time, None, [0.0; 5], modulation::FACE_NONE);
             return self.time;
         };
         // Until the browser knows its size the previous source stays up.
         if let Some(size) = video.size() {
+            segcam_motion::faces::hold_load(false);
             let current = self.effects.source_name() == Some(video.name.as_str())
                 && self.effects.size() == size;
             if !current {

@@ -328,7 +328,8 @@ Another crate's effect can use the preview as a library:
 
 [The preview's README](../vfx-core/hosts/preview/README.md) lists its keys, flags and Spout
 details. The browser build uses WebGPU where the browser has it. Otherwise it falls back to WebGL2.
-Record needs WebGPU in the browser.
+Record needs WebGPU in the browser. The first browser build downloads ONNX Runtime Web from npm, for
+segcam's faces.
 
 On the desktop, a lost GPU device is reopened in place. In the browser, the page says to reload.
 

@@ -6,6 +6,19 @@ use crate::{Image, Rect};
 pub const INPUT: usize = 640;
 const STRIDES: [usize; 3] = [8, 16, 32];
 
+/// YuNet's outputs in the order [`faces`] takes them.
+pub const OUTPUTS: [&str; 12] = [
+    "cls_8", "cls_16", "cls_32", "obj_8", "obj_16", "obj_32", "bbox_8", "bbox_16", "bbox_32",
+    "kps_8", "kps_16", "kps_32",
+];
+
+/// The lowest YuNet score that becomes a face window. YuNet's usual 0.6 finds half faces and far
+/// faces that Vision, and so segcam 1.1, leave out; this cut agrees best with Vision on which
+/// frames have a face.
+pub const SEGMENTER_SCORE: f32 = 0.85;
+pub const NMS_THRESHOLD: f32 = 0.3;
+pub const MAX_FACES: usize = 4;
+
 /// A detected face, normalized to the frame: origin top-left, y down.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Face {
