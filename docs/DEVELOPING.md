@@ -93,8 +93,8 @@ Some renders still get an effect of their own:
 - on an adjustment layer, because the receipt leaves out the layers below;
 - while one of the effect's parameters is animated;
 - on a layer that plays backwards;
-- for 10 s after After Effects handed out other pixels for a frame as the current one than as an
-  earlier one, as when a script starts a render slightly before a frame's time;
+- for 10 s after a frame came with other pixels as the current one than as an earlier one. A script
+  that starts a render slightly before a frame's time causes that;
 - on macOS, where keeping isn't tested yet.
 
 `VFX_AE_KEEP=1` in After Effects' environment turns keeping on where it is off, and `VFX_AE_KEEP=0`
@@ -486,8 +486,9 @@ conversions. Each host also has a harness that runs the effects:
   and the render queue; the VFX Preview harness is macOS only. Natron was last checked with the
   earlier wrappers, which were one per effect.
 - Premiere Pro 2026 on Windows loads the same `.aex` and plays and exports segcam, but has no
-  SmartFX: CPU effects get no earlier frames there, so segcam shows faces only. Signing and
-  notarization have never run.
+  SmartFX: CPU effects get no earlier frames there, so segcam shows faces only. With `VFX_AE_KEEP=1`
+  in its environment the target asks Premiere Pro for them. That hasn't run in the app yet. Signing
+  and notarization have never run.
 - OpenFX frames cross through RAM. Effects can still draw on the GPU, but taking the host's GPU frames
   (Resolve's Metal extension) isn't done, and neither is an FFGL thumbnail.
 - Hosts with no target yet: TouchDesigner (a Custom TOP), and EffectCraft, whose only plugin API

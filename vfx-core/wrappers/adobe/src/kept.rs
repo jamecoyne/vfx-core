@@ -4,7 +4,7 @@
 //! serves every render of an input in turn: a second one would have to read
 //! every earlier frame itself, which takes longer than the wait.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -76,17 +76,83 @@ impl InputKey {
         if params_at((now - step).max(0))? != params {
             return None;
         }
-        let mut hasher = DefaultHasher::new();
-        format!("{values:?}").hash(&mut hasher);
         Some(Self {
             layer: receipt(crate::EFFECT_LAYER_PARAM_INDEX, None, None)?,
             params,
-            values: hasher.finish(),
+            values: values_hash(values),
             frame_times: (now % step, step, scale),
             downsample: [in_data.downsample_x(), in_data.downsample_y()],
             quality: in_data.quality(),
             request: (request.field, request.channel_mask),
         })
+    }
+}
+
+impl InputKey {
+    /// The key of a render in Premiere Pro, which doesn't have receipts. It tells
+    /// clips apart, but edits upstream only while renders [stream](Stream).
+    pub(crate) fn premiere(in_data: &ae::InData, values: &ParamValues) -> Option<Self> {
+        let (effect, step) = (in_data.effect_ref(), in_data.time_step());
+        let clip = ae::pf::suites::Utility::new().ok()?;
+        // Older hosts lack it. The frames then come as the current one does or
+        // not at all.
+        let _ = clip.effect_wants_checked_out_frames_to_match_render_pixel_format(effect);
+        if step <= 0 {
+            return None;
+        }
+        Some(Self {
+            layer: [
+                clip.filter_instance_id(effect).ok()?,
+                clip.containing_timeline_id(effect).ok()?,
+                clip.clip_start(effect).ok()?,
+                clip.track_item_start(effect).ok()?,
+            ],
+            params: [0; 4],
+            values: values_hash(values),
+            frame_times: (in_data.current_time() % step, step, in_data.time_scale()),
+            downsample: [in_data.downsample_x(), in_data.downsample_y()],
+            quality: in_data.quality(),
+            request: (in_data.field() as i32, 0),
+        })
+    }
+}
+
+fn values_hash(values: &ParamValues) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    format!("{values:?}").hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The renders of a kept effect in a host that doesn't tell when an earlier
+/// frame changed. While they follow each other closely nobody can have edited
+/// one, so the work on them stays good.
+#[derive(Default)]
+pub(crate) struct Stream {
+    frames: BTreeSet<i64>,
+    last_render: Option<Instant>,
+}
+
+impl Stream {
+    /// How far apart the frames of renders on several threads come.
+    const REACH: i64 = 16;
+    const LONGEST_GAP: Duration = Duration::from_secs(1);
+
+    /// Whether a render of `frame` at `now` goes on with the stream. A frame
+    /// asked for again starts over, since an edit is why a host asks again.
+    pub(crate) fn continues(&self, frame: i64, now: Instant) -> bool {
+        let (Some(last_render), Some(&newest)) = (self.last_render, self.frames.last()) else {
+            return true;
+        };
+        now.saturating_duration_since(last_render) < Self::LONGEST_GAP
+            && (newest - Self::REACH..=newest + Self::REACH).contains(&frame)
+            && !self.frames.contains(&frame)
+    }
+
+    pub(crate) fn note(&mut self, frame: i64, now: Instant) {
+        self.frames.insert(frame);
+        self.last_render = Some(now);
+        let newest = self.frames.last().copied().unwrap_or(frame);
+        self.frames.retain(|&f| f >= newest - Self::REACH);
     }
 }
 
@@ -429,7 +495,45 @@ mod tests {
 
     type Effects = KeptEffects<char, u32>;
 
-    mod current_reads {
+    mod stream {
+        use super::*;
+
+        fn stream(frames: &[i64], now: Instant) -> Stream {
+            let mut stream = Stream::default();
+            frames.iter().for_each(|&frame| stream.note(frame, now));
+            stream
+        }
+
+        #[test]
+        fn continues_out_of_order() {
+            let now = Instant::now();
+            let stream = stream(&[10, 13, 11], now);
+            assert!(stream.continues(12, now));
+            assert!(stream.continues(14, now));
+        }
+
+        #[test]
+        fn ends_at_repeated_frame() {
+            let now = Instant::now();
+            assert!(!stream(&[10, 11], now).continues(10, now));
+        }
+
+        #[test]
+        fn ends_at_jump() {
+            let now = Instant::now();
+            let stream = stream(&[100], now);
+            assert!(!stream.continues(117, now));
+            assert!(!stream.continues(83, now));
+        }
+
+        #[test]
+        fn ends_at_pause() {
+            let now = Instant::now();
+            assert!(!stream(&[10], now).continues(11, now + Stream::LONGEST_GAP));
+        }
+    }
+
+    mod confirm {
         use super::*;
 
         /// Confirms a render of `frame` that reaches 9 frames back, where an
@@ -445,7 +549,7 @@ mod tests {
         }
 
         #[test]
-        fn confirm_reads_each_frame_once() {
+        fn reads_each_frame_once() {
             let mut reads = CurrentReads::default();
             reads.note(20, 20);
             assert_eq!(confirm(&mut reads, 21), (true, vec![20]));
@@ -453,7 +557,7 @@ mod tests {
         }
 
         #[test]
-        fn confirm_finds_mismatch_out_of_order() {
+        fn finds_mismatch_out_of_order() {
             let mut reads = CurrentReads::default();
             reads.note(22, 0);
             assert_eq!(confirm(&mut reads, 20), (true, vec![]));
@@ -464,7 +568,7 @@ mod tests {
         }
 
         #[test]
-        fn confirm_keeps_frames_out_of_reach() {
+        fn keeps_frames_out_of_reach() {
             let mut reads = CurrentReads::default();
             reads.note(20, 0);
             assert_eq!(confirm(&mut reads, 30), (true, vec![]));

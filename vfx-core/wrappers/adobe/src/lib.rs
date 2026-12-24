@@ -18,9 +18,10 @@ mod pixel;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Once, OnceLock};
+use std::time::Instant;
 
 use after_effects as ae;
-use kept::{CurrentReads, InputKey, KeptEffects};
+use kept::{CurrentReads, InputKey, KeptEffects, Stream};
 use pixel::{Depth, Placement};
 use vfx_core::cpu::{Depth as CpuDepth, FrameSource, Image, View, ViewMut};
 use vfx_core::{Context, CpuEffect, FrameOut, ParamSpec, ParamValues, Processor, Region};
@@ -758,7 +759,7 @@ fn cpu_pre_render(
         time_scale,
     )?;
 
-    let key = (keeps_state && keeps_effects())
+    let key = (keeps_state && keeps_effects(in_data))
         .then(|| InputKey::new(in_data, &request, &values))
         .flatten();
 
@@ -801,11 +802,16 @@ fn cpu_pre_render(
     Ok(())
 }
 
-/// The frames before the current one, as pre-render checked them out.
-struct EarlierFrames {
-    callbacks: ae::SmartRenderCallbacks,
-    /// How often each frame has been read, by how far back it is.
-    reads: Vec<i32>,
+/// The frames before the current one.
+enum EarlierFrames {
+    /// As pre-render checked them out.
+    CheckedOut {
+        callbacks: ae::SmartRenderCallbacks,
+        /// How often each frame has been read, by how far back it is.
+        reads: Vec<i32>,
+    },
+    /// Checked out as they are read, as Premiere Pro has it.
+    OnRequest(ae::InData),
 }
 
 impl EarlierFrames {
@@ -816,11 +822,33 @@ impl EarlierFrames {
         back: usize,
         f: &mut dyn FnMut(Option<&ae::Layer>),
     ) -> Result<(), ae::Error> {
-        let id = (back as i32 + self.reads[back] * READ_AGAIN) as u32;
-        self.reads[back] += 1;
-        let layer = self.callbacks.checkout_layer_pixels(id)?;
-        f(layer.as_ref());
-        self.callbacks.checkin_layer_pixels(id)
+        match self {
+            Self::CheckedOut { callbacks, reads } => {
+                let id = (back as i32 + reads[back] * READ_AGAIN) as u32;
+                reads[back] += 1;
+                let layer = callbacks.checkout_layer_pixels(id)?;
+                f(layer.as_ref());
+                callbacks.checkin_layer_pixels(id)
+            }
+            Self::OnRequest(in_data) => {
+                let step = in_data.time_step();
+                let time = in_data.current_time() - back as i32 * step;
+                let scale = in_data.time_scale();
+                let param = ae::ParamDef::checkout(
+                    *in_data,
+                    EFFECT_LAYER_PARAM_INDEX,
+                    time,
+                    step,
+                    scale,
+                    None,
+                )?;
+                let ae::Param::Layer(layer) = param.as_param()? else {
+                    return Err(ae::Error::BadCallbackParameter);
+                };
+                f(layer.value().as_ref());
+                Ok(())
+            }
+        }
     }
 }
 
@@ -872,14 +900,14 @@ fn view<C: CpuDepth>(layer: &ae::Layer) -> Option<View<'_, C>> {
     })
 }
 
-/// Whether renders keep their effects. Off on macOS, where it hasn't run in After Effects.
+/// Whether renders keep their effects. Off on macOS and in Premiere Pro, where it hasn't run.
 /// `VFX_AE_KEEP=1` turns it on and `VFX_AE_KEEP=0` off.
-fn keeps_effects() -> bool {
+fn keeps_effects(in_data: &ae::InData) -> bool {
     static KEEPS: OnceLock<bool> = OnceLock::new();
     *KEEPS.get_or_init(|| match std::env::var("VFX_AE_KEEP").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => cfg!(windows),
+        _ => cfg!(windows) && !in_data.is_premiere(),
     })
 }
 
@@ -892,6 +920,8 @@ fn cpu_instance(kept: bool) -> Result<vfx_host::CpuInstance, ae::Error> {
 struct KeptEffect {
     instance: vfx_host::CpuInstance,
     current_reads: CurrentReads,
+    /// Only used in Premiere Pro.
+    stream: Stream,
 }
 
 impl KeptEffect {
@@ -899,6 +929,7 @@ impl KeptEffect {
         Ok(Self {
             instance: cpu_instance(true)?,
             current_reads: CurrentReads::default(),
+            stream: Stream::default(),
         })
     }
 }
@@ -906,7 +937,7 @@ impl KeptEffect {
 /// A hash of a layer's pixels, without the padding of its rows.
 fn pixel_hash(layer: Option<&ae::Layer>) -> u64 {
     let mut hasher = DefaultHasher::new();
-    if let Some(layer) = layer {
+    if let Some(layer) = layer.filter(|layer| layer.row_bytes() > 0) {
         let row_bytes = layer.width() * 4 * layer.bit_depth() as usize / 8;
         let (pixels, stride) = (layer.buffer(), layer.row_bytes().unsigned_abs());
         let mut rows = vec![0u64; layer.height()];
@@ -935,7 +966,7 @@ fn cpu_render(extra: &ae::SmartRenderExtra) -> Result<(), ae::Error> {
             output.bit_depth(),
             plan.frame_count
         ));
-        let mut earlier = EarlierFrames {
+        let mut earlier = EarlierFrames::CheckedOut {
             callbacks,
             reads: vec![0; plan.frame_count],
         };
@@ -964,6 +995,10 @@ fn render_kept(
     // Before the wait for the effect, which other renders wait for too.
     let current_hash = pixel_hash(current);
     let mut effect = KEPT_EFFECTS.take(key, frame, KeptEffect::new)?;
+    let streams = matches!(earlier, EarlierFrames::OnRequest(_));
+    if streams && !effect.stream.continues(frame, Instant::now()) {
+        *effect = KeptEffect::new()?;
+    }
     let consistent = effect
         .current_reads
         .confirm(frame, plan.frame_count, |back| {
@@ -973,6 +1008,8 @@ fn render_kept(
         });
     match consistent {
         Ok(true) => {}
+        // An edit upstream, which Premiere Pro doesn't tell.
+        Ok(false) if streams => *effect = KeptEffect::new()?,
         Ok(false) => {
             effect.refuse_key();
             effect = KEPT_EFFECTS.take(key, frame, KeptEffect::new)?;
@@ -998,6 +1035,7 @@ fn render_kept(
     let report = effect.instance.report();
     if usable && !report.atlas_full {
         effect.current_reads.note(frame, current_hash);
+        effect.stream.note(frame, Instant::now());
         effect.keep(report.atlas_bytes);
     }
     rendered
@@ -1088,9 +1126,50 @@ fn cpu_render_failure(error: vfx_host::CpuRenderError) -> ae::Error {
 
 // ---------------------------------------------------------------------------------------
 
+/// Renders a CPU effect in Premiere Pro with the earlier frames it asks for.
+/// Returns `None` where that isn't on or Premiere Pro doesn't name the clip.
+fn premiere_render(
+    in_data: &ae::InData,
+    values: &ParamValues,
+    in_layer: &ae::Layer,
+    out_layer: &mut ae::Layer,
+) -> Option<Result<(), ae::Error>> {
+    if !in_data.is_premiere() || !keeps_effects(in_data) {
+        return None;
+    }
+    let ctx = context(in_data);
+    let (wanted, keeps_state) = cpu_instance(false).ok()?.with(|effect| {
+        effect.values_known(values);
+        let wanted = effect.frames_before(values, ctx.frame_rate);
+        (wanted, effect.keeps_state())
+    });
+    if !keeps_state || ctx.frame < 0 {
+        return None;
+    }
+    let Some(key) = InputKey::premiere(in_data, values) else {
+        LOG.note("warning: Premiere Pro doesn't name the clip, rendering the current frame alone");
+        return None;
+    };
+    LOG.note("render path: Premiere Pro, earlier frames on request");
+    let plan = CpuPreRenderPlan {
+        values: values.clone(),
+        frame_count: wanted.min(ctx.frame as usize) + 1,
+        ctx,
+        key: Some(key),
+    };
+    let mut earlier = EarlierFrames::OnRequest(*in_data);
+    Some(render_kept(
+        key,
+        &plan,
+        Some(in_layer),
+        &mut earlier,
+        out_layer,
+    ))
+}
+
 /// After Effects renders through SmartFX; this path is for hosts that don't. The output
-/// is the input's size, so nothing grows, and CPU effects get no earlier frames: they
-/// render the current frame alone, as the first frame of a layer.
+/// is the input's size, so nothing grows. CPU effects render the current frame alone, as
+/// the first frame of a layer, unless [`premiere_render`] gets them earlier ones.
 #[doc(hidden)]
 pub fn render_legacy(
     params: &ae::Parameters<Key>,
@@ -1110,6 +1189,9 @@ pub fn render_legacy(
             render_frame(values, in_layer, layer.as_ref(), out_layer, ctx)
         }
         Processor::Cpu(_) => {
+            if let Some(rendered) = premiere_render(in_data, &values, in_layer, out_layer) {
+                return rendered;
+            }
             let instance = cpu_instance(false)?;
             struct SingleFrame<'a, C>(&'a ae::Layer, std::marker::PhantomData<C>);
             impl<C: CpuDepth> FrameSource for SingleFrame<'_, C> {
