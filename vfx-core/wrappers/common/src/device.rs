@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use vfx_core::device::{self, Device, NoDevice};
-use vfx_core::wgpu;
+use vfx_core::{background, wgpu};
 
 use crate::diag::Log;
 use crate::pipeline;
@@ -32,6 +32,15 @@ pub fn pool_key(device: &Device) -> usize {
 pub fn release_own_device() {
     forget_slot_devices();
     let _ = device::slot().try_wait();
+}
+
+/// Stops the plugin's background threads when the host unloads it, so none runs on: a device
+/// opening or being dropped, face models loading. Waits at most [`background::STOP_LIMIT`]. The
+/// plugin works again if the host goes on to use it.
+pub fn unload(log: &Log) {
+    if !background::stop(background::STOP_LIMIT) {
+        log.note("warning: a background thread is still running at the unload, left to finish");
+    }
 }
 
 fn forget_slot_devices() {

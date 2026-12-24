@@ -161,6 +161,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | Native only: `ReadbackRing::wait_for` waits up to a timeout for the result of one submission, named by the index `submit` returned. Older results are freed | vfx-core |
 | `CpuEffect::prepare`: gets ready what the first render would otherwise wait for, such as a device. A host calls it off the render path, on an instance that doesn't render. Default does nothing | vfx-core |
 | `FrameSource`: `with_frame`; `History` | vfx-core |
+| Native only: `background::spawn` runs work on a thread that `background::stop` waits for. Long work checks a `StopToken`, and an `on_stop` hook cancels what can't. An app that links an effect ends with `background::exit`, since returning from `main` can crash while models load | vfx-core |
 | `FrameSource::held`; `History::push_slot(before, held)` | vfx-core |
 | `FrameSource::live` (true for `History`) | vfx-core |
 | `FrameSource::fetch_budget` (the distinct earlier frames one render may ask for, at least 2, plus up to as many again that one analysis of the current frame needs and nothing was kept from, for a host that holds every frame it hands out until the render returns; default `None`, as many as it needs) | vfx-core |
@@ -191,6 +192,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `CpuInstance::frames_held` | vfx-host |
 | `CpuInstance::values_known` | vfx-host |
 | `CpuInstance::report` | vfx-host |
+| `unload`: a target calls it when the host unloads the plugin. It stops the background threads and waits for them, at most 2 s (`background::STOP_LIMIT`). The plugin works again if the host goes on to use it | vfx-host |
 | `pin_module`: keeps the plugin binary loaded for the life of the process, so a thread an effect started never returns into unloaded code. Repeat calls do nothing | vfx-host |
 | `plugin::register`, `plugin`, `gpu` | vfx-host |
 | `controls::layout` | vfx-host |

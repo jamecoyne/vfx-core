@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 
 use super::{Device, DeviceSlot, LossSubscription, NoDevice, panic_message};
-use crate::wgpu;
+use crate::{background, wgpu};
 
 type Build<T> = dyn Fn(&Arc<Device>) -> Result<T, NoDevice> + Send + Sync;
 
@@ -218,9 +218,7 @@ impl<T: Send + Sync + 'static> DeviceBuild<T> {
         let gone = std::mem::replace(&mut *state, building);
         drop(state);
         drop(gone);
-        let spawned = std::thread::Builder::new()
-            .name("vfx device build".into())
-            .spawn(move || self.build_on(device));
+        let spawned = background::spawn("vfx device build", move || self.build_on(device));
         if let Err(e) = spawned {
             // The next call tries again.
             self.replace(State::Empty);

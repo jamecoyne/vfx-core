@@ -24,6 +24,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use crate::background::{self, StopToken};
 use crate::{Gpu, ReopenBackoff};
 
 pub use build::{BuildUser, DeviceBuild};
@@ -603,20 +604,19 @@ impl Drop for Device {
         // in a `ManuallyDrop`, so `gpu` is forgotten, not dropped, and that's what leaks.
         let alive = std::mem::take(&mut self.alive);
         let parts = std::mem::ManuallyDrop::new((gpu, alive, self.slot, self.id));
-        let _ = std::thread::Builder::new()
-            .name("vfx GPU retire".into())
-            .spawn(move || {
-                let (gpu, alive, slot, id) = std::mem::ManuallyDrop::into_inner(parts);
-                let _ = catch_unwind(AssertUnwindSafe(move || drop(gpu)));
-                drop(alive);
-                if let Some(slot) = slot {
-                    // Under the state lock, so a waiter can't miss it.
-                    let state = slot.state();
-                    slot.open_done.notify_all();
-                    drop(state);
-                    slot.reopen_after_loss(id);
-                }
-            });
+        let stop = StopToken::new();
+        let _ = background::spawn("vfx GPU retire", move || {
+            let (gpu, alive, slot, id) = std::mem::ManuallyDrop::into_inner(parts);
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(gpu)));
+            drop(alive);
+            if let Some(slot) = slot {
+                // Under the state lock, so a waiter can't miss it.
+                let state = slot.state();
+                slot.open_done.notify_all();
+                drop(state);
+                slot.reopen_after_loss(id, stop);
+            }
+        });
     }
 }
 
@@ -626,17 +626,18 @@ impl Drop for Device {
 #[cfg(windows)]
 fn release(held: impl Send + 'static) {
     let held = std::mem::ManuallyDrop::new(held);
-    let _ = std::thread::Builder::new()
-        .name("vfx GPU release".into())
-        .spawn(move || {
-            let held = std::mem::ManuallyDrop::into_inner(held);
-            let _ = catch_unwind(AssertUnwindSafe(move || drop(held)));
-        });
+    let _ = background::spawn("vfx GPU release", move || {
+        let held = std::mem::ManuallyDrop::into_inner(held);
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(held)));
+    });
 }
 
 /// The process's slot, opening [`DeviceRequest::from_env`].
 pub fn slot() -> &'static DeviceSlot {
-    static SLOT: LazyLock<DeviceSlot> = LazyLock::new(|| DeviceSlot::new(open));
+    static SLOT: LazyLock<DeviceSlot> = LazyLock::new(|| {
+        background::on_stop(|| slot().wake());
+        DeviceSlot::new(open)
+    });
     &SLOT
 }
 
@@ -905,9 +906,7 @@ impl DeviceSlot {
     /// callback. If the thread can't start, no listener is called and the next caller
     /// sees the loss.
     fn report_loss(&'static self, device_id: u64) {
-        let _ = std::thread::Builder::new()
-            .name("vfx GPU loss".into())
-            .spawn(move || self.tell_listeners(device_id));
+        let _ = background::spawn("vfx GPU loss", move || self.tell_listeners(device_id));
     }
 
     fn tell_listeners(&'static self, device_id: u64) {
@@ -941,8 +940,8 @@ impl DeviceSlot {
     /// Reopens after device `lost_id` is dropped, without waiting for a caller. It opens
     /// on the lost adapter after [`REOPEN_AFTER_LOSS`], then retries after the backoff's
     /// delays until an open gives a device. Callers that ask in the meantime share these
-    /// opens. Runs on the retire thread.
-    fn reopen_after_loss(&'static self, lost_id: u64) {
+    /// opens. Runs on the retire thread, until `stop`.
+    fn reopen_after_loss(&'static self, lost_id: u64, stop: StopToken) {
         let mut state = self.state();
         let lost =
             |phase: &Phase| matches!(phase, Phase::Lost { device_id, .. } if *device_id == lost_id);
@@ -950,7 +949,7 @@ impl DeviceSlot {
             return;
         }
         loop {
-            if Gpu::shared().is_some() {
+            if stop.stopped() || Gpu::shared().is_some() {
                 return;
             }
             let due = match &state.phase {
@@ -1013,15 +1012,13 @@ impl DeviceSlot {
             previous: previous.clone(),
             since: now,
         };
-        let spawned = std::thread::Builder::new()
-            .name("vfx GPU open".into())
-            .spawn(move || {
-                let opened = catch_unwind(AssertUnwindSafe(|| (self.open)(&request)))
-                    .unwrap_or_else(|panic| Err(NoDevice::Panicked(panic_message(&*panic))));
-                self.publish(opened);
-            });
+        let spawned = background::spawn("vfx GPU open", move || {
+            let opened = catch_unwind(AssertUnwindSafe(|| (self.open)(&request)))
+                .unwrap_or_else(|panic| Err(NoDevice::Panicked(panic_message(&*panic))));
+            self.publish(opened);
+        });
         match spawned {
-            Ok(_) => previous,
+            Ok(()) => previous,
             // Opening here would stall the caller.
             Err(e) => Self::set_failed(state, NoDevice::NoThread(Arc::new(e)), now),
         }

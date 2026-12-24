@@ -5,6 +5,8 @@
 //! [`ParamSpec`]s. Host crates (After Effects, OpenFX, FFGL, the preview app) turn any
 //! such effect into a plugin, mapping their parameters and pixel buffers onto these types.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod background;
 mod chain;
 pub mod cpu;
 #[cfg(not(target_arch = "wasm32"))]

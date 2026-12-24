@@ -122,6 +122,7 @@ fn dispatch(
             kOfxStatErrMissingHostFeature
         }
     } else if action == kOfxActionUnload {
+        vfx_host::unload(&LOG);
         kOfxStatOK
     } else if action == kOfxActionCreateInstance {
         if cpu {

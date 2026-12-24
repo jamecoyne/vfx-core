@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use ash::vk::Handle;
 use ash::{khr, vk};
 use vfx_core::wgpu::{self, hal};
-use vfx_core::{Context, ParamValues};
+use vfx_core::{Context, ParamValues, background};
 use vfx_core::{DeviceFaults, Frame, Gpu, PollFailure, ReopenBackoff};
 use vfx_host::pipeline::{self, FRAME_FORMAT, Lease, Spec};
 
@@ -312,17 +312,14 @@ impl SharedDevice {
 /// when it drops and panics on anything but a loss from that wait. If it panics, what's left of the
 /// device leaks.
 fn retire(device: Arc<SharedDevice>) {
-    let spawned = std::thread::Builder::new()
-        .name("FFGL GPU retire".into())
-        .spawn(move || {
-            while Arc::strong_count(&device) > 1 {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if catch_unwind(AssertUnwindSafe(move || drop(device))).is_err() {
-                LOG.note("warning: dropping a lost device panicked; it stays allocated");
-            }
-        });
-    drop(spawned);
+    let _ = background::spawn("FFGL GPU retire", move || {
+        while Arc::strong_count(&device) > 1 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if catch_unwind(AssertUnwindSafe(move || drop(device))).is_err() {
+            LOG.note("warning: dropping a lost device panicked; it stays allocated");
+        }
+    });
 }
 
 /// Opens the device that shares frames with the current context and shares it with CPU
@@ -807,10 +804,9 @@ impl SetupOnThread {
         input_format: ImageFormat,
     ) -> Result<Self, InteropError> {
         let (send, answer) = channel();
-        std::thread::Builder::new()
-            .name("FFGL GPU open".into())
-            // Nobody may be waiting by the end, which drops what it made.
-            .spawn(move || drop(send.send(VulkanParts::open_and_make(luid, size, input_format))))
+        // Nobody may be waiting by the end, which drops what it made.
+        let open = move || drop(send.send(VulkanParts::open_and_make(luid, size, input_format)));
+        background::spawn("FFGL GPU open", open)
             .map_err(|e| InteropError::Failed(format!("no thread to open a device on: {e}")))?;
         Ok(Self {
             size,

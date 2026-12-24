@@ -448,6 +448,7 @@ unsafe fn dispatch(code: u32, input: FFMixed, instance_ptr: *mut Instance) -> FF
         FF_DEINITIALISE => {
             #[cfg(target_os = "macos")]
             finish_preparing();
+            vfx_host::unload(&LOG);
             FFMixed::success()
         }
         FF_GET_EXTENDED_INFO => FFMixed::ptr(&descriptors().extended),
