@@ -1356,7 +1356,8 @@ unsafe fn process_gpu(
     };
     LOG.note("render path: GPU through RAM (texture readback)");
     Instance::inject_own_device_loss(&mut instance.renders_until_own_device_loss, &device);
-    let result = match pipeline::run(device.gpu(), vfx_host::pool_key(&device), &job) {
+    let key = vfx_host::pool_key(&device);
+    let result = match pipeline::run(device.gpu(), key, &job, pipeline::LIVE_LOCK_TIMEOUT) {
         Ok(result) => result,
         Err(error) => {
             LOG.note(&format!(

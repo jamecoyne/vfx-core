@@ -1129,24 +1129,32 @@ impl Interop {
             height: h,
             has_layer: false,
         };
-        let mut lease = Lease::new(gpu, self.device.raw.handle().as_raw() as usize, &spec);
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_texture(
-            self.input.texture.as_image_copy(),
-            lease.input().texture.as_image_copy(),
-            self.extent(),
-        );
-        gpu.queue.submit([encoder.finish()]);
-        lease.render(gpu);
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_texture(
-            lease.output().texture.as_image_copy(),
-            self.output.texture.as_image_copy(),
-            self.extent(),
-        );
-        gpu.queue.submit([encoder.finish()]);
+        let rendered = pipeline::checked(gpu, || {
+            let mut lease = Lease::new(gpu, self.device.raw.handle().as_raw() as usize, &spec);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(
+                self.input.texture.as_image_copy(),
+                lease.input().texture.as_image_copy(),
+                self.extent(),
+            );
+            gpu.queue.submit([encoder.finish()]);
+            lease.render(gpu);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(
+                lease.output().texture.as_image_copy(),
+                self.output.texture.as_image_copy(),
+                self.extent(),
+            );
+            gpu.queue.submit([encoder.finish()]);
+            lease
+        });
+        // Also after an error, because GL needs both images back.
         // SAFETY: the copies are submitted, and the caller has the context current.
-        unsafe { self.draw_output_to_host() }
+        unsafe { self.draw_output_to_host() }?;
+        rendered
+            .map_err(|e| InteropError::Failed(e.to_string()))?
+            .keep();
+        Ok(())
     }
 
     /// GL releases both images and signals `gl_finished`; the queue waits for that and acquires

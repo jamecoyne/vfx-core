@@ -17,6 +17,7 @@ mod pixel;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::Instant;
 
@@ -344,6 +345,10 @@ fn region(values: &ParamValues, scale: [f32; 2]) -> Region {
 // ---------------------------------------------------------------------------------------
 // GPU effects
 
+/// A device opened on After Effects' Metal device was lost. Renders go through RAM, on the core
+/// slot's device, until After Effects sets a device up again.
+static METAL_DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+
 /// Called once per GPU After Effects might render on. Only Metal devices are taken. If
 /// opening one fails, GPU support isn't advertised for it, so After Effects stays on
 /// the CPU path for that device.
@@ -369,6 +374,7 @@ fn gpu_device_setup(
             LOG.note(&format!(
                 "Metal device {index} opened for GPU-native rendering"
             ));
+            METAL_DEVICE_LOST.store(false, Ordering::Release);
             extra.set_gpu_data(device);
             out_data.set_out_flag2(ae::OutFlags2::SupportsGpuRenderF32, true);
         }
@@ -448,23 +454,19 @@ fn gpu_render_native(
             (output.width as usize, output.height as usize),
         );
         LOG.note("render path: GPU-native (After Effects' Metal buffers, 32 bpc float)");
-        catch_unwind(AssertUnwindSafe(|| {
-            metal::render(
-                device,
-                &values,
-                context(in_data),
-                &input,
-                layer.as_ref(),
-                &output,
-            )
-        }))
-        .unwrap_or_else(|_| {
-            Err(vfx_core::RenderError::Internal(
-                "the render panicked".into(),
-            ))
-        })
+        metal::render(
+            device,
+            &values,
+            context(in_data),
+            &input,
+            layer.as_ref(),
+            &output,
+        )
         .map_err(|e| {
             warn_once(&format!("GPU-native render failed: {e}"));
+            if matches!(e, vfx_core::RenderError::DeviceLost) {
+                METAL_DEVICE_LOST.store(true, Ordering::Release);
+            }
             render_failure(&e)
         })
     })();
@@ -524,7 +526,10 @@ fn gpu_pre_render(
     extra.set_max_result_rect(max);
     // GPU-native render is possible on any Metal device opened in GPU device setup.
     // After Effects only offers Metal here if that setup advertised support.
-    if cfg!(target_os = "macos") && extra.what_gpu() == ae::GpuFramework::Metal {
+    if cfg!(target_os = "macos")
+        && extra.what_gpu() == ae::GpuFramework::Metal
+        && !METAL_DEVICE_LOST.load(Ordering::Acquire)
+    {
         extra.set_gpu_render_possible(true);
     }
     Ok(())

@@ -5,6 +5,7 @@
 //! and from the chain's textures.
 
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -126,6 +127,7 @@ impl AeDevice {
                 ..Default::default()
             }))?;
         let gpu = Gpu::from_parts(device, queue);
+        gpu.watch_faults();
         Ok(Self::with_pipelines(gpu, device_index + 1))
     }
 
@@ -296,23 +298,6 @@ pub fn render(
     layer: Option<&World>,
     output: &World,
 ) -> Result<(), RenderError> {
-    pipeline::checked(&device.gpu, || {
-        submit(device, values, ctx, input, layer, output);
-    })?;
-    // After Effects reads the output as soon as the render returns.
-    vfx_core::poll_device(&device.gpu.device, wgpu::PollType::wait_indefinitely())
-        .map_err(ReadbackError::from)?;
-    Ok(())
-}
-
-fn submit(
-    device: &AeDevice,
-    values: &ParamValues,
-    ctx: Context,
-    input: &World,
-    layer: Option<&World>,
-    output: &World,
-) {
     let gpu = &device.gpu;
     let spec = Spec {
         values,
@@ -321,7 +306,31 @@ fn submit(
         height: output.height,
         has_layer: layer.is_some(),
     };
-    let mut lease = Lease::new(gpu, device.pool_key, &spec);
+    let submitted = catch_unwind(AssertUnwindSafe(|| {
+        pipeline::checked(gpu, || submit(device, &spec, input, layer, output))
+    }));
+    // Also after an error: After Effects reuses the buffers as soon as the render returns, and
+    // part of the work may have been submitted.
+    let waited = vfx_core::poll_device(&gpu.device, wgpu::PollType::wait_indefinitely());
+    // wgpu refuses work on a lost device without an error.
+    if gpu.faults().lost().is_some() {
+        return Err(RenderError::DeviceLost);
+    }
+    let lease = submitted.map_err(|_| RenderError::Internal("the render panicked".into()))??;
+    waited.map_err(ReadbackError::from)?;
+    lease.keep();
+    Ok(())
+}
+
+fn submit<'a>(
+    device: &AeDevice,
+    spec: &'a Spec,
+    input: &World,
+    layer: Option<&World>,
+    output: &World,
+) -> Lease<'a> {
+    let gpu = &device.gpu;
+    let mut lease = Lease::new(gpu, device.pool_key, spec);
 
     let mut encoder = gpu
         .device
@@ -412,6 +421,7 @@ fn submit(
         pass.dispatch_workgroups(output.width.div_ceil(8), output.height.div_ceil(8), 1);
     }
     gpu.queue.submit(Some(encoder.finish()));
+    lease
 }
 
 fn new_uniform_buffer(gpu: &Gpu, bytes: &[u8]) -> wgpu::Buffer {
@@ -510,6 +520,35 @@ mod tests {
         let values = vfx_host::plugin().defaults();
         let rendered = render(&device, &values, Context::at(0.0), &world(), None, &world());
         assert!(matches!(rendered, Err(RenderError::Gpu(_))), "{rendered:?}");
+    }
+
+    #[test]
+    fn render_reports_lost_device() {
+        let mtl = objc2_metal::MTLCreateSystemDefaultDevice().expect("a Metal device");
+        // SAFETY: `mtl` is a live `id<MTLDevice>` for the whole test.
+        let device = unsafe { AeDevice::open(Retained::as_ptr(&mtl) as *mut c_void, 1002) }
+            .expect("open on that device");
+        let world = || World {
+            buffer: device.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            width: 1,
+            height: 1,
+            pitch: 1,
+            origin: [0, 0],
+        };
+        let (input, output) = (world(), world());
+        device.gpu.device.destroy();
+        crate::tests::register_test_plugin();
+        let values = vfx_host::plugin().defaults();
+        let rendered = render(&device, &values, Context::at(0.0), &input, None, &output);
+        assert!(
+            matches!(rendered, Err(RenderError::DeviceLost)),
+            "{rendered:?}"
+        );
     }
 
     fn read_back(device: &AeDevice, buffer: &wgpu::Buffer) -> Vec<f32> {
