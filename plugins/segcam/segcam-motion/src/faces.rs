@@ -13,7 +13,7 @@ use crate::render::FaceParts;
 mod models {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use segcam_face::{Image, Parts, Pixels, Segmenter};
     use vfx_core::ReopenBackoff;
@@ -80,10 +80,20 @@ mod models {
         *phase() == Phase::Loaded
     }
 
-    /// Waits for the models to load, or fail to.
+    /// Waits for the models to load, or fail to. If a [`background::stop`] cancels the load, it
+    /// loads them again once the stop is over.
     pub fn wait() {
-        start();
-        drop(settled_phase());
+        loop {
+            // A load started now would be cancelled too.
+            if StopToken::new().stopped() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            start();
+            if *settled_phase() == Phase::Loaded {
+                return;
+            }
+        }
     }
 
     /// A panic in a broken runtime counts as no models, so [`wait`] and [`ready`] still get an answer.
