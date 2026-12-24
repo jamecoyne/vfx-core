@@ -12,7 +12,6 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::process::ExitCode;
 
 use segcam_motion::pixel::Depth;
 use segcam_motion::{
@@ -134,20 +133,25 @@ fn parse(args: &[String]) -> Option<(i32, i32, RenderSettings)> {
     Some((width, height, s))
 }
 
-fn main() -> ExitCode {
+fn main() {
+    vfx_core::background::exit(command())
+}
+
+/// Runs the command line and returns its exit code.
+fn command() -> i32 {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let float = args.iter().any(|a| a == "--float");
     args.retain(|a| a != "--float");
     let Some((width, height, settings)) = parse(&args) else {
         eprintln!("{USAGE}");
-        return ExitCode::from(2);
+        return 2;
     };
 
     // Every render fails until segcam's device is open, so the CLI waits for it before the
     // first frame.
     if let Err(why) = segcam_motion::gpu::status() {
         eprintln!("segcam-motion: no GPU: {why}");
-        return ExitCode::FAILURE;
+        return 1;
     }
     let state = IncrementalRenderer::default();
     if float {
@@ -162,7 +166,7 @@ fn run<C: Depth>(
     height: i32,
     settings: RenderSettings,
     mut state: IncrementalRenderer,
-) -> ExitCode {
+) -> i32 {
     let pixels = width as usize * height as usize;
     let keep = segcam_motion::previous_frames_needed(&settings) as usize + 1;
     let mut ring = Ring {
@@ -200,7 +204,7 @@ fn run<C: Depth>(
         let rendered = state.render_frame(&settings, &mut ring, count, frame, &mut view);
         if let Err(e) = rendered {
             eprintln!("segcam-motion: frame {frame}: {e}");
-            return ExitCode::FAILURE;
+            return 1;
         }
 
         if state.last_draw_on_gpu() {
@@ -216,7 +220,7 @@ fn run<C: Depth>(
                 .map(|c| (c.to_unit().clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
         if stdout.write_all(&bytes).is_err() {
-            return ExitCode::FAILURE;
+            return 1;
         }
         frame += 1;
     }
@@ -227,5 +231,5 @@ fn run<C: Depth>(
         String::new()
     };
     eprintln!("segcam-motion: {frame} frames, kept, {on_gpu} on the GPU{adapter}");
-    ExitCode::SUCCESS
+    0
 }

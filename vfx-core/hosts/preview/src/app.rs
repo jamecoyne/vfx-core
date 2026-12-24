@@ -1923,7 +1923,8 @@ impl ApplicationHandler<GpuSetup> for App {
     }
 }
 
-/// Opens the preview on `entries`: a window on the desktop, the page's canvas on the web.
+/// Opens the preview on `entries`: a window on the desktop, the page's canvas on the web. Ends the
+/// process when the window closes, and returns only without having opened one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(entries: Vec<catalog::Entry>) -> Result<(), Box<dyn std::error::Error>> {
     catalog::set(entries);
@@ -1945,20 +1946,24 @@ pub fn run(entries: Vec<catalog::Entry>) -> Result<(), Box<dyn std::error::Error
     video::kill_children_on_exit();
     let event_loop = EventLoop::with_user_event().build()?;
     let mut app = App::new(event_loop.create_proxy(), start);
-    event_loop.run_app(&mut app)?;
-    if let Some(e) = app.failed.take() {
-        // Dropped first, so its ffmpeg children stop.
-        drop(app);
+    let ran = event_loop.run_app(&mut app);
+    let failed = app.failed.take();
+    // Dropped first, so its ffmpeg children stop.
+    drop(app);
+    if let Some(e) = failed {
         fail(&e);
     }
-    Ok(())
+    if let Err(e) = ran {
+        fail(&e.to_string());
+    }
+    vfx_core::background::exit(0)
 }
 
 /// Ends a scripted run that can't go on, with its reason and exit code 2.
 #[cfg(not(target_arch = "wasm32"))]
 fn fail(why: &str) -> ! {
     eprintln!("vfx-preview: {why}");
-    std::process::exit(2)
+    vfx_core::background::exit(2)
 }
 
 /// Opens the preview on `entries` in the page's canvas; called from the web entry point.
