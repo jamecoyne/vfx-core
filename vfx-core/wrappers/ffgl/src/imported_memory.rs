@@ -59,7 +59,11 @@ impl MemoryPool {
     }
 
     /// The smallest free memory that fits `request`, or a new allocation.
-    pub fn allocate(
+    ///
+    /// # Safety
+    /// `request.context` must be the current context, with the interop functions loaded, or
+    /// `None`.
+    pub unsafe fn allocate(
         &self,
         request: &Request,
         types: &vk::PhysicalDeviceMemoryProperties,
@@ -67,7 +71,9 @@ impl MemoryPool {
         device: &ash::Device,
         faults: DeviceFaults,
     ) -> Result<ImageMemory, SetupError> {
-        let allocation = match self.take(request) {
+        // SAFETY: the caller has the request's context current.
+        let is_object = |name| unsafe { gl::glIsMemoryObjectEXT(name) } != 0;
+        let allocation = match self.take(request, is_object) {
             Some(allocation) => allocation,
             None => export(request, types, instance, device)?,
         };
@@ -78,9 +84,17 @@ impl MemoryPool {
         })
     }
 
-    fn take(&self, request: &Request) -> Option<Allocation> {
+    /// `is_object` tells whether the request's context has a memory object of a name. A context
+    /// can get the address of one that was deleted, and then has none of its objects.
+    fn take(&self, request: &Request, is_object: impl Fn(u32) -> bool) -> Option<Allocation> {
         let context = request.context.filter(|_| !request.dedicated)?;
         let mut free = self.lock();
+        let gone = |a: &Allocation| {
+            (a.import).is_some_and(|(name, imported_in)| imported_in == context && !is_object(name))
+        };
+        if free.iter().any(gone) {
+            free.retain(|a| (a.import).is_none_or(|(_, imported_in)| imported_in != context));
+        }
         let fits = |a: &Allocation| {
             a.bytes >= request.requirements.size
                 && request.requirements.memory_type_bits & (1 << a.memory_type) != 0
@@ -174,16 +188,13 @@ impl ImageMemory {
     /// The OpenGL memory object, imported on the first call.
     ///
     /// # Safety
-    /// The context must be current, with the optional interop functions loaded. Memory from the
-    /// pool must have been requested with this context.
+    /// The context must be current, with the optional interop functions loaded, and the one the
+    /// memory was requested with.
     pub unsafe fn import_to_gl(&mut self) -> Result<u32, gl::Error> {
         let allocation = self.allocation.as_mut().expect("held until the drop");
         // SAFETY: the caller has the context current, and the handle stays open with the memory.
         unsafe {
-            // A context made at a deleted one's address doesn't know the deleted one's objects.
-            if let Some((object, _)) = allocation.import
-                && gl::glIsMemoryObjectEXT(object) != 0
-            {
+            if let Some((object, _)) = allocation.import {
                 return Ok(object);
             }
             let mut object = 0;
@@ -243,6 +254,58 @@ impl Drop for ImageMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CONTEXT: usize = 1;
+
+    /// Memory of `bytes` that no device made, imported as object `name`.
+    fn imported(name: u32, bytes: u64) -> Allocation {
+        extern "system" fn do_nothing() {}
+        // SAFETY: only `free_memory` is called on it, whose result and arguments are ignored.
+        let device =
+            unsafe { ash::Device::load_with(|_| do_nothing as *const _, vk::Device::null()) };
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        Allocation {
+            raw: vk::DeviceMemory::null(),
+            bytes,
+            memory_type: 0,
+            dedicated: false,
+            handle: file.into(),
+            import: Some((name, CONTEXT)),
+            device,
+        }
+    }
+
+    fn request(bytes: u64) -> Request {
+        Request {
+            image: vk::Image::null(),
+            requirements: vk::MemoryRequirements {
+                size: bytes,
+                memory_type_bits: 1,
+                ..Default::default()
+            },
+            dedicated: false,
+            context: Some(CONTEXT),
+        }
+    }
+
+    #[test]
+    fn take_picks_smallest_fit() {
+        let pool = MemoryPool::default();
+        pool.lock()
+            .extend([imported(1, 40), imported(2, 10), imported(3, 20)]);
+        let taken = pool.take(&request(15), |_| true).expect("two fit");
+        assert_eq!(taken.bytes, 20);
+        assert_eq!(pool.lock().len(), 2);
+    }
+
+    /// A new context got the address of a deleted one and has an object 1 of its own.
+    #[test]
+    fn take_drops_memory_of_replaced_context() {
+        let pool = MemoryPool::default();
+        pool.lock().extend([imported(1, 10), imported(2, 40)]);
+        assert!(pool.take(&request(10), |name| name == 1).is_none());
+        assert!(pool.lock().is_empty());
+    }
 
     #[test]
     fn pooled_size_wastes_under_quarter() {
