@@ -168,6 +168,11 @@ impl FreeRuns {
         Self(vec![(0, len)])
     }
 
+    /// Whether `len` cells in a row are free.
+    fn fits(&self, len: u32) -> bool {
+        self.0.iter().any(|&(_, n)| n >= len)
+    }
+
     /// The start of `len` free cells in a row, which stop being free.
     fn allocate(&mut self, len: u32) -> Option<u32> {
         let i = self.0.iter().position(|&(_, n)| n >= len)?;
@@ -403,8 +408,8 @@ impl Drop for Reservation {
     }
 }
 
-/// A texture array filled in shelves: rows of one height that rects of that
-/// height share. It grows wider layers or more of them as rects need.
+/// A texture array filled in shelves: rows that rects of about one height
+/// share. It grows wider layers or more of them as rects need.
 struct Atlas {
     label: &'static str,
     format: wgpu::TextureFormat,
@@ -525,8 +530,8 @@ fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
 }
 
 impl Atlas {
-    /// Shelf heights are multiples of this, so tiles of about one height
-    /// share shelves.
+    /// Shelf heights are multiples of this, and of an eighth of the power of two
+    /// below them where there is room.
     const SHELF_STEP: u32 = 16;
     /// A full atlas doubles its layers up to this many more, so a large one
     /// doesn't hold twice what its tiles need.
@@ -609,8 +614,11 @@ impl Atlas {
             .next_multiple_of(Self::SHELF_STEP)
             .min(self.limits.side)
             .max(height);
+        // More rects share the higher shelf, where the free rows allow one.
+        let shared = rows.next_multiple_of(((1 << rows.ilog2()) / 8).max(1));
         loop {
-            if let Some(at) = self.place_in_shelves(width, rows) {
+            let at = self.place_in_shelves(width, shared);
+            if let Some(at) = at.or_else(|| self.place_in_shelves(width, rows)) {
                 if let Some(next) = &mut self.pending_growth {
                     next.uncopied.insert(at[2]);
                 }
@@ -633,10 +641,19 @@ impl Atlas {
         // Layers past the count of a pending texture or a drain are dropped when it lands.
         let pending = self.pending_growth.as_ref().map(|next| next.layers);
         let layers = (pending.into_iter().chain(self.drain_to)).fold(self.layers, u32::min);
-        for shelf in (self.shelves.iter_mut()).filter(|s| s.height == rows && s.layer < layers) {
-            if let Some(x) = shelf.columns.allocate(width) {
-                return Some([x, shelf.y, shelf.layer]);
-            }
+        // The lowest shelf up to a quarter higher takes the rect. With shelves for one
+        // height each, most of a wide layer stays empty.
+        let fits = |s: &&mut Shelf| {
+            (rows..=rows + rows / 4).contains(&s.height)
+                && s.layer < layers
+                && s.columns.fits(width)
+        };
+        if let Some(shelf) = (self.shelves.iter_mut())
+            .filter(fits)
+            .min_by_key(|s| s.height)
+        {
+            let x = shelf.columns.allocate(width)?;
+            return Some([x, shelf.y, shelf.layer]);
         }
         if width > self.size.0 {
             return None;
@@ -779,8 +796,14 @@ impl Atlas {
         filling && self.request_layers(device, self.size, needed, needed.max(self.next_step()))
     }
 
+    /// The layers to grow to. A live render takes larger steps, so that few of
+    /// them copy the atlas.
     fn next_step(&self) -> u32 {
-        self.layers + self.layers.min(Self::MOST_LAYERS_ADDED)
+        let added = match self.exact {
+            true => self.layers.div_ceil(4),
+            false => self.layers,
+        };
+        self.layers + added.min(Self::MOST_LAYERS_ADDED)
     }
 
     /// Asks the GPU for the texture that replaces this one, `reserved` bytes larger.
@@ -4845,6 +4868,26 @@ mod tests {
         assert!(atlas.rows.iter().all(|rows| rows.is_whole(1024)));
     }
 
+    /// The windows of a trail differ in height. The atlas holds at most twice their texels.
+    #[test]
+    fn mixed_heights_share_shelves() {
+        let limits = AtlasLimits {
+            side: 4096,
+            layers: 256,
+            bytes: u64::MAX,
+        };
+        let (device, queue, mut atlas) = test_atlas((4096, 1024), limits);
+        atlas.exact = true;
+        let mut texels = 0;
+        for n in 0..480 {
+            let (w, h) = (80 + n * 73 % 420, 60 + n * 37 % 440);
+            atlas.place(&device, &queue, w, h).expect("room");
+            texels += u64::from(w) * u64::from(h);
+        }
+        let held = atlas.bytes(atlas.size, atlas.layers) / 4;
+        assert!(held <= texels * 2, "{held} texels for {texels}");
+    }
+
     /// A trail's churn: each frame's tiles go in and the oldest frame's come
     /// out, for 20,000 frames.
     #[test]
@@ -4993,7 +5036,7 @@ mod tests {
             assert_eq!(tall, Some([0, 0, 20]));
             assert_eq!((atlas.size, atlas.layers), ((1024, 2000), 32));
             assert_eq!(atlas.rows.len(), 32);
-            let below = atlas.place(&device, &queue, 1024, 976);
+            let below = atlas.place(&device, &queue, 1024, 960);
             assert_eq!(below, Some([0, 1024, 0]), "the kept layers gained rows");
         }
 
