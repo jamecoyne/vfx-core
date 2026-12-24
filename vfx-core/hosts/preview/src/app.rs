@@ -1828,6 +1828,10 @@ impl ApplicationHandler<GpuSetup> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(preview) = self.preview.as_mut() else {
+            // The window is up before its device is open.
+            if matches!(event, WindowEvent::CloseRequested) {
+                event_loop.exit();
+            }
             return;
         };
         #[cfg(windows)]
