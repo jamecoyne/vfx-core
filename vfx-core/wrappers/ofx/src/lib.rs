@@ -622,6 +622,7 @@ struct ClipFrames<'a, C> {
     /// The index of the frame being rendered, which [`timing`] times apart from earlier ones.
     current_index: usize,
     fetch_budget: Option<usize>,
+    may_be_exported: bool,
     /// `Some` only when timing is enabled.
     times: Option<timing::RenderTimes>,
 }
@@ -746,6 +747,10 @@ impl<C: CpuDepth> FrameSource for ClipFrames<'_, C> {
     fn fetch_budget(&self) -> Option<usize> {
         self.fetch_budget
     }
+
+    fn may_be_exported(&self) -> bool {
+        self.may_be_exported
+    }
 }
 
 /// Removes the core slot's device when the render after `VFX_OFX_REMOVE_DEVICE_AFTER` CPU
@@ -779,37 +784,50 @@ fn remove_device_when_due() {
 /// Resolve holds every image a render fetches until the render returns.
 const FETCH_BUDGET_BYTES: usize = 1 << 30;
 
-/// [`FETCH_BUDGET_BYTES`], or `VFX_OFX_FETCH_BUDGET_MB` MiB where that is a
-/// whole number, read for each render so the mini host can change it between
-/// renders. Any other value is logged and ignored.
+/// [`FETCH_BUDGET_BYTES`], or `VFX_OFX_FETCH_BUDGET_MB`.
 fn fetch_budget_bytes() -> usize {
-    let Ok(mb) = std::env::var("VFX_OFX_FETCH_BUDGET_MB") else {
-        return FETCH_BUDGET_BYTES;
-    };
+    budget_from_env("VFX_OFX_FETCH_BUDGET_MB").unwrap_or(FETCH_BUDGET_BYTES)
+}
+
+/// The variable `name` in MiB where that is a whole number, read for each render so the mini
+/// host can change it between renders. Any other value is logged and ignored.
+fn budget_from_env(name: &str) -> Option<usize> {
+    let mb = std::env::var(name).ok()?;
     match mb.trim().parse::<usize>() {
-        Ok(mb) => mb.saturating_mul(1 << 20),
+        Ok(mb) => Some(mb.saturating_mul(1 << 20)),
         Err(e) => {
-            LOG.note(&format!(
-                "warning: VFX_OFX_FETCH_BUDGET_MB {mb:?} ignored ({e}), budget {FETCH_BUDGET_BYTES} bytes"
-            ));
-            FETCH_BUDGET_BYTES
+            LOG.note(&format!("warning: {name} {mb:?} ignored ({e})"));
+            None
         }
     }
 }
 
-/// The most bytes of earlier frames a render that could start an export fetches, counted as
-/// [`FETCH_BUDGET_BYTES`] is. Resolve keeps every image until the render returns, so what doesn't
-/// fit is drawn from what was kept, and the export's first frames miss some of the trail.
+/// The most bytes of earlier frames a render that may be exported fetches, of the `needed` it
+/// would take to be exact, counted as [`FETCH_BUDGET_BYTES`] is. Resolve keeps every image until
+/// the render returns. Past the limit the first frames of an export that starts mid clip have a
+/// shorter trail.
 ///
-/// On macOS a fetched frame takes 75 MB at 1080p in float, 2.3 times its pixels, and 60% of the
-/// machine's memory may go to them. That is 192 frames on 24 GB and 64 on 8 GB; the defaults
-/// read 41.
-fn start_budget_bytes() -> usize {
+/// On macOS a fetched frame takes 75 MB at 1080p in float, 2.3 times its pixels. Frames may take
+/// 60% of the machine's memory if that is enough for all of them: 192 at 1080p in float on
+/// 24 GB, 128 on 16 GB and 64 on 8 GB. The defaults, which look for faces only, read 61; with
+/// motion they read 125. If it isn't enough they take half of that. At 4K, 48 frames had a 24 GB
+/// Mac swap for 3 to 10 seconds a seek, and 24 took 1.2.
+///
+/// `VFX_OFX_START_BUDGET_MB` replaces the limit for the mini host's tests.
+fn start_budget_bytes(needed: usize) -> usize {
+    if let Some(bytes) = budget_from_env("VFX_OFX_START_BUDGET_MB") {
+        return bytes;
+    }
     #[cfg(target_os = "macos")]
     if let Some(memory) = physical_memory() {
-        return (memory as f64 * 0.6 / 2.3) as usize;
+        return start_limit((memory as f64 * 0.6 / 2.3) as usize, needed);
     }
-    4 << 30
+    start_limit(4 << 30, needed)
+}
+
+/// `most` where `needed` fits in it, or half.
+fn start_limit(most: usize, needed: usize) -> usize {
+    if needed <= most { most } else { most / 2 }
 }
 
 /// The machine's memory in bytes.
@@ -834,8 +852,12 @@ fn physical_memory() -> Option<u64> {
 /// under a budget reads `budget - 1` new frames a render, so 1 would never
 /// catch up. Above 8K in float 2 frames are more than 1 GiB.
 fn frames_within(bytes: usize, canvas: Rect, depth: Depth) -> usize {
-    let frame = canvas.width() * canvas.height() * 4 * depth.bytes_per_channel();
-    (bytes / frame.max(1)).max(2)
+    (bytes / frame_bytes(canvas, depth).max(1)).max(2)
+}
+
+/// The bytes of a frame of `canvas` at `depth`, unpadded.
+fn frame_bytes(canvas: Rect, depth: Depth) -> usize {
+    canvas.width() * canvas.height() * 4 * depth.bytes_per_channel()
 }
 
 /// Whether to declare temporal clip access. Resolve hands over earlier frames without it and
@@ -949,11 +971,10 @@ impl StreamPosition {
         self.continues || self.after_check
     }
 
-    /// Whether the render keeps to playback's small fetch budget and draws what it kept until
-    /// later ones have read the rest. An export looks like a play from a pause, so every render
-    /// that could start one reads all it needs, as far as [`start_budget_bytes`] goes.
-    fn may_catch_up(self) -> bool {
-        self.continues || self.possible_stop
+    /// Whether an export may write this render. An export looks like a play from a pause, so only
+    /// playback that dropped frames, or that just jumped, surely isn't one.
+    fn may_be_exported(self) -> bool {
+        !(self.frames_dropped || self.possible_stop)
     }
 }
 
@@ -1013,7 +1034,10 @@ fn stream_position(
         possible_stop: soon
             && step.abs() > MAX_STREAM_STEP
             && last.stream.single_steps >= RUN_BEFORE_DROPS,
-        after_check: !last.stream.may_catch_up() && gap < MAX_RESUME_GAP && step != 0,
+        after_check: !last.stream.continues
+            && last.stream.may_be_exported()
+            && gap < MAX_RESUME_GAP
+            && step != 0,
     }
 }
 
@@ -1285,11 +1309,15 @@ impl CpuRender<'_> {
                 // A fresh effect has nothing kept to draw while it catches up.
                 // Holding fetched images is measured in Resolve only.
                 fetch_budget: (self.effect.is_kept() && host::is_resolve())
-                    .then(|| match self.stream.may_catch_up() {
-                        true => fetch_budget_bytes(),
-                        false => start_budget_bytes(),
+                    .then(|| match self.stream.may_be_exported() {
+                        true => {
+                            let earlier = self.frame_count - 1;
+                            start_budget_bytes(earlier * frame_bytes(canvas, self.output.depth))
+                        }
+                        false => fetch_budget_bytes(),
                     })
                     .map(|bytes| frames_within(bytes, canvas, self.output.depth)),
+                may_be_exported: self.stream.may_be_exported(),
                 times: timing::enabled().then(timing::RenderTimes::default),
             };
             let started = timing::start(&frames.times);
@@ -1350,6 +1378,12 @@ impl CpuRender<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_limit_halves_when_short() {
+        assert_eq!(start_limit(100, 100), 100);
+        assert_eq!(start_limit(100, 101), 50);
+    }
 
     #[test]
     fn frames_within_budget_per_canvas() {

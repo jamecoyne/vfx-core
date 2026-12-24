@@ -180,6 +180,9 @@ pub struct IncrementalRenderer {
     /// windows for its mirror, or left out faces whose detection or models weren't ready
     /// ([`Report::incomplete`]).
     incomplete: bool,
+    /// This render may be exported under a fetch budget, so it draws no window of an earlier
+    /// frame whose background isn't all read.
+    whole_only: bool,
     faces_wanted: bool,
     analyser: Analyser,
     readings: Vec<Reading>,
@@ -230,6 +233,8 @@ struct RenderPlan<'a> {
     live: bool,
     /// The earlier frames this render may read ([`FrameSource::fetch_budget`]).
     fetch_budget: Option<usize>,
+    /// The host may write this render to a file ([`FrameSource::may_be_exported`]).
+    may_be_exported: bool,
     /// A live source numbers each frame once, so a number says which frame it is.
     numbers_identify_frames: bool,
     /// The current frame is analysed again to take what detection found in it, rather than an
@@ -260,6 +265,7 @@ impl<'a> RenderPlan<'a> {
             fixed: source.fixed(),
             live: source.live(),
             fetch_budget: source.fetch_budget(),
+            may_be_exported: source.may_be_exported(),
             numbers_identify_frames: source.fixed() && source.live(),
             takes_faces_on_held_picture: false,
         }
@@ -523,6 +529,7 @@ impl IncrementalRenderer {
         }
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));
+        self.whole_only = plan.may_be_exported && plan.fetch_budget.is_some();
         let current_hash = self.check_for_restart(&plan, source);
         if !plan.live || !s.faces.any() {
             self.analyser.live_faces.forget();
@@ -581,7 +588,7 @@ impl IncrementalRenderer {
             // A frame whose room went while hidden and that shows again, as on a step back,
             // is read and cut again before this render draws it.
             let (w, h) = plan.canvas;
-            let pile = build_pile(&self.kept, s, count, number, w, h);
+            let pile = build_pile(&self.kept, s, count, number, (w, h), self.whole_only);
             let visible: Vec<PileEntry> = pile.visible_entries().collect();
             self.atlas.note_shown(number, &visible);
             self.atlas.forget_returning(&visible);
@@ -593,6 +600,11 @@ impl IncrementalRenderer {
                 self.frames_to_read(s, plan.window_start, number, oldest_held_frame)
             }
             None => plan.frames_feeding_analysis(),
+            Some(budget) if plan.may_be_exported && !plan.fixed => {
+                let reads = self.start_over_within(budget, &plan, oldest_held_frame);
+                (checks, deferred) = (reads.checks, reads.deferred);
+                reads.read
+            }
             Some(budget) => {
                 self.budgeted_render_count += 1;
                 if !plan.fixed {
@@ -656,6 +668,12 @@ impl IncrementalRenderer {
                     })
                     .collect();
                 let unverified = BTreeSet::from_iter(unverified);
+                // Playback analyses its frame from all its background at once. The limit of a
+                // render that may be exported is what memory holds, so it keeps to that.
+                let most_inputs = match plan.may_be_exported {
+                    true => budget,
+                    false => budget.saturating_mul(2),
+                };
                 let reads = Self::budgeted_reads(
                     rebuild,
                     &unverified,
@@ -663,7 +681,7 @@ impl IncrementalRenderer {
                     &analysis_inputs,
                     &ahead,
                     number,
-                    budget,
+                    (budget, most_inputs),
                 );
                 (checks, deferred) = (reads.checks, reads.deferred);
                 reads.read
@@ -953,7 +971,7 @@ impl IncrementalRenderer {
         let readings = face_readings(s, motion);
         let mut visible: Vec<PileEntry> = Vec::new();
         if swarm {
-            let mut pile = build_pile(&self.kept, s, count, number, w, h);
+            let mut pile = build_pile(&self.kept, s, count, number, (w, h), self.whole_only);
             // A held frame this render analyses off the cadence draws its windows on top.
             let window_start = plan.window_start;
             if plan.to_analyse.contains(&number)
@@ -1289,11 +1307,17 @@ impl IncrementalRenderer {
         if !older.any(|(_, kept)| kept.record.tiles.is_some()) {
             return;
         }
-        let visible: BTreeSet<(i64, usize)> =
-            build_pile(&self.kept, s, count, number, width, height)
-                .visible_entries()
-                .map(|p| (p.frame, p.index))
-                .collect();
+        let visible: BTreeSet<(i64, usize)> = build_pile(
+            &self.kept,
+            s,
+            count,
+            number,
+            (width, height),
+            self.whole_only,
+        )
+        .visible_entries()
+        .map(|p| (p.frame, p.index))
+        .collect();
         for (&frame, kept) in self.kept.range_mut(..oldest_held_frame) {
             let tiles = kept
                 .record
@@ -1611,7 +1635,7 @@ impl IncrementalRenderer {
         let window_start = number - count as i64 + 1;
         let mut visible: Vec<PileEntry> = Vec::new();
         if s.mode == OutputMode::Swarm {
-            let pile = build_pile(&self.kept, s, count, number, w, h);
+            let pile = build_pile(&self.kept, s, count, number, (w, h), self.whole_only);
             visible = self.atlas.drawn_windows(number, &pile);
             self.atlas
                 .retain_analysed(&frames_to_analyse(s, number, window_start));
@@ -1720,8 +1744,47 @@ impl IncrementalRenderer {
         }
     }
 
+    /// The reads of a render that may start an export: the newest `budget` of the earlier frames
+    /// it needs, all of them checked. What was kept of any other frame goes, because an edit may
+    /// have changed it and this render can't tell. The renders after it read the rest.
+    fn start_over_within(
+        &mut self,
+        budget: usize,
+        plan: &RenderPlan<'_>,
+        oldest_held_frame: i64,
+    ) -> BudgetedReads {
+        self.budgeted_render_count += 1;
+        self.last_unfixed_render = self.budgeted_render_count;
+        self.changes_found_at = self.budgeted_render_count;
+        let mut wanted = plan.frames_feeding_analysis();
+        wanted.retain(|&f| f >= oldest_held_frame && f != plan.number);
+        let mut read: BTreeSet<i64> = wanted.iter().rev().take(budget).copied().collect();
+        let checks = read.clone();
+        let deferred: Vec<i64> = wanted.difference(&read).copied().collect();
+        read.insert(plan.number);
+        self.kept.retain(|f, _| read.contains(f));
+        self.atlas.frames.retain(|f, _| read.contains(f));
+        self.atlas.cut.retain(|f| read.contains(f));
+        self.atlas.freed.retain(|f| read.contains(f));
+        // What was worked out from a frame this render doesn't read goes too, the current
+        // frame's own included.
+        if let Some(newest) = deferred.last() {
+            for (frame, kept) in self.kept.range_mut(..=newest + plan.invalidation_reach) {
+                kept.record.analysis = None;
+                kept.record.tiles = None;
+                self.atlas.frames.remove(frame);
+                self.atlas.cut.remove(frame);
+            }
+        }
+        BudgetedReads {
+            read,
+            checks,
+            deferred,
+        }
+    }
+
     /// The frames a render of `number` reads under a budget of `budget` earlier
-    /// frames: the newest of `analysis_inputs`, up to twice the budget, then `ahead`,
+    /// frames: the newest of `analysis_inputs`, up to `most_inputs`, then `ahead`,
     /// then the oldest of `rebuild` and `unverified`, then the first of `verified`.
     fn budgeted_reads(
         rebuild: BTreeSet<i64>,
@@ -1730,12 +1793,12 @@ impl IncrementalRenderer {
         analysis_inputs: &BTreeSet<i64>,
         ahead: &BTreeSet<i64>,
         number: i64,
-        budget: usize,
+        (budget, most_inputs): (usize, usize),
     ) -> BudgetedReads {
         let analysis_inputs: BTreeSet<i64> = analysis_inputs
             .iter()
             .rev()
-            .take(budget.saturating_mul(2))
+            .take(most_inputs)
             .copied()
             .collect();
         let budget = budget.max(analysis_inputs.len());
@@ -2176,22 +2239,26 @@ fn kept_grid(kept: &BTreeMap<i64, KeptFrame>, frame: i64) -> Option<&LumaGrid> {
 }
 
 /// The pile of the `kept` tiles a swarm render of frame `number`, the last of `count`, draws
-/// from on a `width` x `height` canvas; empty for other outputs.
+/// from on a `width` x `height` canvas; empty for other outputs. With `whole_only`, an earlier
+/// frame whose background isn't all read yet has no windows in it.
 fn build_pile<'a>(
     kept: &'a BTreeMap<i64, KeptFrame>,
     s: &RenderSettings,
     count: usize,
     number: i64,
-    width: i32,
-    height: i32,
+    (width, height): (i32, i32),
+    whole_only: bool,
 ) -> Pile<'a> {
     let window_start = number - count as i64 + 1;
     let mut pile = Pile::new(width, height, s.max_tiles);
     if s.mode == OutputMode::Swarm {
         for frame in analysis_frames_used(s, number, window_start) {
             let key = analysis_key(s, frame, window_start);
-            let tiles = KeptProducts::of(kept, frame, &key, s.mirror).tiles;
-            for (index, tile) in tiles.into_iter().flatten().enumerate() {
+            let products = KeptProducts::of(kept, frame, &key, s.mirror);
+            if whole_only && products.stale && frame != number {
+                continue;
+            }
+            for (index, tile) in products.tiles.into_iter().flatten().enumerate() {
                 pile.push(PileEntry { tile, frame, index });
             }
         }

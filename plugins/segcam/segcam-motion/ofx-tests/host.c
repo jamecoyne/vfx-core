@@ -105,13 +105,17 @@ static void replay_order(int mode, const char *name, const int *order, int n, in
 }
 /* 1 MB is four of these 320x180 8 bit frames. NULL takes the budget away again. */
 #define BUDGET_FRAMES 4
-static void set_budget(const char *mb) {
+static void set_variable(const char *name, const char *mb) {
 #ifdef _WIN32
-    _putenv_s("VFX_OFX_FETCH_BUDGET_MB", mb ? mb : "");
+    _putenv_s(name, mb ? mb : "");
 #else
-    if (mb) setenv("VFX_OFX_FETCH_BUDGET_MB", mb, 1); else unsetenv("VFX_OFX_FETCH_BUDGET_MB");
+    if (mb) setenv(name, mb, 1); else unsetenv(name);
 #endif
 }
+/* Playback's budget. */
+static void set_budget(const char *mb) { set_variable("VFX_OFX_FETCH_BUDGET_MB", mb); }
+/* The memory limit of a render that may be exported. */
+static void set_start_budget(const char *mb) { set_variable("VFX_OFX_START_BUDGET_MB", mb); }
 /* Under a fetch budget a stream stays exact. The budget is for playback only: a held frame after an
    edit and a jump, as an export from an In point, read all they need and equal a fresh render at
    once. The fresh renders go without a budget. */
@@ -173,6 +177,30 @@ static void export_is_fresh(int mode, const char *name, const int *order, int n,
         if(!again) CHECK(same_as_fresh(mode,t,rendered[i]),"%s, mode %d, edit %d to %d, budget %s: frame %d differs from a fresh render",name,mode,from,to,mb?mb:"none",t);
     }
     edit_frames(from,to);
+}
+/* Past the memory limit an export's first frames have a shorter trail, never an old one: an
+   instance that kept frames from before an edit draws what one that kept nothing does. */
+static void export_past_limit(int mode, const char *name, const int *order, int n, int from, int to) {
+    static unsigned char rendered[2][16][320*180*4];
+    for(int kept=0;kept<2;kept++) {
+        OfxImageEffectHandle e=instance(mode,0);
+        if(kept) {
+            for(int t=0;t<=23;t++) render_frame(e,t);
+            render_frame(e,23);
+        }
+        edit_frames(from,to);
+        wait_ms(EDIT_MS);
+        set_start_budget("1");
+        for(int i=0;i<n;i++) {
+            begin_sequence(e,order[i],order[i]);
+            render_frame(e,order[i]);
+            CHECK(reads<=BUDGET_FRAMES+2,"%s, mode %d, edit %d to %d: past the limit a render read %d frames at %d",name,mode,from,to,reads,order[i]);
+            memcpy(rendered[kept][i],output.data,sizeof rendered[kept][i]);
+        }
+        set_start_budget(NULL);
+        edit_frames(from,to);
+    }
+    for(int i=0;i<n;i++) CHECK(!memcmp(rendered[0][i],rendered[1][i],sizeof rendered[0][i]),"%s, mode %d, edit %d to %d: past the limit frame %d shows what was kept",name,mode,from,to,order[i]);
 }
 static int export_after_edit(void) {
     as_resolve=1;
@@ -257,6 +285,11 @@ static int export_after_edit(void) {
         EXPORT(in_after_pause);
         EXPORT(in_after_pause_alone);
         EXPORT(from_start);
+#define PAST_LIMIT(order) for(int i=0;i<4;i++) export_past_limit(mode,#order,order,sizeof order/sizeof *order,edits[i][0],edits[i][1])
+        PAST_LIMIT(forward_start);
+        PAST_LIMIT(in_at_pause);
+        PAST_LIMIT(in_after_pause);
+        PAST_LIMIT(in_after_pause_alone);
     }
     printf("export after edit: %d failures\n",failures);
     return failures?1:0;

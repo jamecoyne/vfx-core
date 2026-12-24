@@ -411,6 +411,13 @@ pub trait FrameSource {
     fn fetch_budget(&self) -> Option<usize> {
         None
     }
+
+    /// Under a [fetch budget](Self::fetch_budget): whether the host may write this render to a
+    /// file. Then an effect draws nothing it kept from frames it hasn't checked, and leaves out
+    /// what the budget doesn't reach. In playback it may draw what it kept instead.
+    fn may_be_exported(&self) -> bool {
+        false
+    }
 }
 
 /// For hosts that hand over one frame at a time (Resolume, the preview): the last few
