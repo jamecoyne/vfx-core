@@ -1158,14 +1158,21 @@ fn premiere_render(
         ctx,
         key: Some(key),
     };
-    let mut earlier = EarlierFrames::OnRequest(*in_data);
-    Some(render_kept(
-        key,
-        &plan,
-        Some(in_layer),
-        &mut earlier,
-        out_layer,
-    ))
+    // Premiere Pro rounds `in_layer` differently than the same frame in a later render, by one
+    // level in a few pixels, which would look like an edit. So the current frame is read as the
+    // earlier ones are.
+    let mut rendered = Err(ae::Error::BadCallbackParameter);
+    let read = EarlierFrames::OnRequest(*in_data).with_layer(0, &mut |current| {
+        let mut earlier = EarlierFrames::OnRequest(*in_data);
+        rendered = render_kept(
+            key,
+            &plan,
+            current.or(Some(in_layer)),
+            &mut earlier,
+            out_layer,
+        );
+    });
+    Some(read.and(rendered))
 }
 
 /// After Effects renders through SmartFX; this path is for hosts that don't. The output
