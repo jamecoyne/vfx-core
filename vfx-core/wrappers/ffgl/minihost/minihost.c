@@ -1295,6 +1295,12 @@ int main(int argc, char **argv) {
         call(DEINITIALISE, u(0), NULL);
         return failures ? 1 : 0;
     }
+    if (segcam && !strcmp(only, "segcam-size-cycles")) {
+        segcam_size_cycles();
+        printf("segcam-size-cycles: %d failure(s)\n", failures);
+        call(DEINITIALISE, u(0), NULL);
+        return failures ? 1 : 0;
+    }
     if (segcam && !strcmp(only, "segcam-ram-fallback")) {
         segcam_ram_fallback();
         printf("segcam-ram-fallback: %d failure(s)\n", failures);

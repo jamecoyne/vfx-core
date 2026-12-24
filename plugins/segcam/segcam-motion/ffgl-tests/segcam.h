@@ -257,6 +257,36 @@ static GLuint segcam_texture(int w, int h, int side) {
     return tex;
 }
 
+#ifdef _WIN32
+/* The frame size going back and forth, on one instance and then on new ones. NVIDIA's driver keeps
+   what OpenGL imported, so there the memory imported for a size has to serve it again. */
+static void segcam_size_cycles(void) {
+    int reuses = strstr((const char *)glGetString(GL_VENDOR), "NVIDIA") != NULL;
+    int sizes[][2] = {{640, 360}, {320, 180}, {480, 270}};
+    void *ready = segcam_ready(64, 48);
+    double first_cycle = -1, imports = -1;
+    for (int cycle = 0; cycle < 6; cycle++) {
+        void *inst = instantiate(640, 360);
+        segcam_options(inst, 3, 0);
+        for (int n = 0; n < 12; n++) {
+            int *size = sizes[n / 4];
+            Frame f = frame(size[0], size[1], size[0], size[1]);
+            double time = n / 60.0;
+            CHECK(call(SET_TIME, ptr(&time), inst).u == 0, "set time failed");
+            CHECK(render(inst, &f), "render %d of cycle %d failed", n, cycle);
+            free_frame(&f);
+        }
+        CHECK(call(DEINSTANTIATE_GL, u(0), inst).u == 0, "delete of cycle %d failed", cycle);
+        CHECK(logged_entry("OpenGL imports of shared memory: ", &imports), "no import was logged");
+        if (cycle == 0) first_cycle = imports;
+    }
+    CHECK(!reuses || imports == first_cycle, "%.0f imports after 6 size cycles, %.0f after the first",
+          imports, first_cycle);
+    CHECK(call(DEINSTANTIATE_GL, u(0), ready).u == 0, "delete warm up instance");
+    CHECK(glGetError() == GL_NO_ERROR, "GL error after the size cycles");
+}
+#endif
+
 static void segcam_timing(void) {
     const char *names[] = {"Overlay", "Motion matte", "Box matte", "Swarm"};
     int sizes[][2] = {{1280, 720}, {1920, 1080}};

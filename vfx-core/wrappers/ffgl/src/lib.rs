@@ -18,6 +18,8 @@
 
 mod argb_transfer;
 #[cfg(target_os = "windows")]
+mod imported_memory;
+#[cfg(target_os = "windows")]
 mod input_compare;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod live_input;

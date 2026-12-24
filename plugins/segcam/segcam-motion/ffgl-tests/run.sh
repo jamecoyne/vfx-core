@@ -22,6 +22,7 @@ esac
 if [ "$case_name" = all ] && [ "${host%.exe}" != "$host" ]; then
   "$host" "$plugin" segcam-device-reopen
   "$host" "$plugin" segcam-ram-fallback
+  "$host" "$plugin" segcam-size-cycles
 fi
 # A change between the rows a sample would read, in a process of its own for the same reason.
 if [ "$case_name" = all ]; then

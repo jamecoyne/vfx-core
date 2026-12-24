@@ -21,6 +21,7 @@ use vfx_core::{Context, ParamValues, background};
 use vfx_core::{DeviceFaults, Frame, Gpu, PollFailure, ReopenBackoff};
 use vfx_host::pipeline::{self, FRAME_FORMAT, Lease, Spec};
 
+use crate::imported_memory::{ImageMemory, MemoryPool, Request};
 use crate::input_compare::InputCompare;
 use crate::{LOG, float_transfer, gl};
 
@@ -68,7 +69,7 @@ pub enum SetupError {
 
 impl SetupError {
     /// For `map_err`: the failed Vulkan call named `operation`.
-    fn vulkan(operation: &'static str) -> impl FnOnce(vk::Result) -> Self {
+    pub(crate) fn vulkan(operation: &'static str) -> impl FnOnce(vk::Result) -> Self {
         move |source| Self::Vulkan { operation, source }
     }
 }
@@ -101,11 +102,12 @@ static OPEN_DEVICES: Mutex<Vec<Arc<SharedDevice>>> = Mutex::new(Vec::new());
 /// Held for a whole open, which can take seconds while a driver comes back from a reset, so that
 /// instances waiting for the same device get one between them.
 static OPENING: Mutex<()> = Mutex::new(());
-const GL_HANDLE_TYPE_OPAQUE_WIN32_EXT: u32 = 0x9587;
 /// `GL_LAYOUT_TRANSFER_SRC_EXT` for the input image, `GL_LAYOUT_TRANSFER_DST_EXT` for the output.
 const GL_TRANSFER_LAYOUTS: [u32; 2] = [0x9592, 0x9593];
 
 struct SharedDevice {
+    /// First, so its memory is freed before the device goes.
+    memory: MemoryPool,
     gpu: Gpu,
     luid: [u8; 8],
     raw: ash::Device,
@@ -114,6 +116,8 @@ struct SharedDevice {
     queue_family: u32,
     /// See [`supports_texture_input`].
     texture_input: bool,
+    /// See [`keeps_imported_memory`].
+    reuses_memory: bool,
     /// Held from adding a semaphore to the queue until the submission that carries it, because
     /// instances share this queue and its semaphore lists.
     queue_lock: Mutex<()>,
@@ -123,6 +127,12 @@ struct SharedDevice {
 /// may. On any other the effect's input goes through RAM, and its output can still stay on the
 /// GPU.
 fn supports_texture_input(vendor: u32) -> bool {
+    vendor == hal::auxil::db::nvidia::VENDOR
+}
+
+/// Whether the OpenGL driver of this PCI vendor keeps imported memory after its memory object is
+/// deleted, so shared images reuse it.
+fn keeps_imported_memory(vendor: u32) -> bool {
     vendor == hal::auxil::db::nvidia::VENDOR
 }
 
@@ -255,6 +265,7 @@ impl SharedDevice {
             )
         };
         Ok(Arc::new(Self {
+            memory: MemoryPool::default(),
             gpu,
             luid,
             raw,
@@ -262,6 +273,7 @@ impl SharedDevice {
             physical_device,
             queue_family,
             texture_input: supports_texture_input(adapter.get_info().vendor),
+            reuses_memory: keeps_imported_memory(adapter.get_info().vendor),
             queue_lock: Mutex::new(()),
         }))
     }
@@ -378,19 +390,19 @@ struct SharedImage {
     image: vk::Image,
     format: ImageFormat,
     gl_texture: u32,
-    gl_memory: u32,
-    // A driver's GL import may keep using the NT handle, so it stays open until GL deletion.
-    handle: OwnedHandle,
-    bytes: u64,
+    /// Dropped after the texture bound to it.
+    memory: ImageMemory,
 }
 
 impl SharedImage {
     /// The Vulkan image and its memory, on any thread. [`Self::import_to_gl`] finishes it.
+    /// `context` is the current OpenGL context, whose freed memory it may reuse.
     fn new(
         device: &SharedDevice,
         size: (u32, u32),
         format: ImageFormat,
         input: bool,
+        context: Option<usize>,
     ) -> Result<Self, SetupError> {
         let d = &device.raw;
         let usage = vk::ImageUsageFlags::TRANSFER_SRC
@@ -415,7 +427,7 @@ impl SharedImage {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: all handles belong to the matching device; allocations are dedicated.
+        // SAFETY: all handles belong to the matching device.
         // Every error before ownership moves to wgpu releases the image and memory.
         unsafe {
             let mut external_format = vk::PhysicalDeviceExternalImageFormatInfo::default()
@@ -438,11 +450,9 @@ impl SharedImage {
                     &mut properties,
                 )
                 .map_err(SetupError::vulkan("external image format"))?;
-            if !external_properties
-                .external_memory_properties
-                .external_memory_features
-                .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
-            {
+            let external_features =
+                (external_properties.external_memory_properties).external_memory_features;
+            if !external_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
                 return Err(SetupError::Unavailable(
                     "OPAQUE_WIN32 image memory isn't exportable",
                 ));
@@ -454,44 +464,18 @@ impl SharedImage {
             let types = device
                 .instance
                 .get_physical_device_memory_properties(device.physical_device);
-            let Some(memory_type) = types
-                .memory_types_as_slice()
-                .iter()
-                .enumerate()
-                .find(|(i, ty)| {
-                    requirements.memory_type_bits & (1 << i) != 0
-                        && ty
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
-                .map(|(i, _)| i as u32)
-            else {
-                d.destroy_image(image, None);
-                return Err(SetupError::Unavailable(
-                    "no device-local memory for shared image",
-                ));
+            let request = Request {
+                image,
+                requirements,
+                dedicated: !device.reuses_memory
+                    || external_features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY),
+                context,
             };
-            let mut export = vk::ExportMemoryAllocateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            let allocation = vk::MemoryAllocateInfo::default()
-                .push_next(&mut export)
-                .push_next(&mut dedicated)
-                .allocation_size(requirements.size)
-                .memory_type_index(memory_type);
-            let memory = match d.allocate_memory(&allocation, None) {
-                Ok(memory) => memory,
-                Err(e) => {
-                    d.destroy_image(image, None);
-                    return Err(SetupError::Vulkan {
-                        operation: "vkAllocateMemory",
-                        source: e,
-                    });
-                }
-            };
-            if let Err(e) = d.bind_image_memory(image, memory, 0) {
+            let memory = (device.memory)
+                .allocate(&request, &types, &device.instance, d, device.gpu.faults())
+                .inspect_err(|_| d.destroy_image(image, None))?;
+            if let Err(e) = d.bind_image_memory(image, memory.raw(), 0) {
                 d.destroy_image(image, None);
-                d.free_memory(memory, None);
                 return Err(SetupError::Vulkan {
                     operation: "vkBindImageMemory",
                     source: e,
@@ -535,9 +519,9 @@ impl SharedImage {
                     view_formats: vec![],
                 },
                 None,
-                hal::vulkan::TextureMemory::Dedicated(memory),
+                hal::vulkan::TextureMemory::External,
             );
-            // Ownership of the image and memory moves to wgpu. Their copy layout is set by the first
+            // Ownership of the image moves to wgpu. Its copy layout is set by the first
             // ownership transfer, before GL or wgpu touches a pixel, so wgpu starts from it.
             let copy_state = if input {
                 wgpu::TextureUses::COPY_SRC
@@ -548,23 +532,12 @@ impl SharedImage {
                 .gpu
                 .device
                 .create_texture_from_hal::<hal::api::Vulkan>(texture, &desc, copy_state);
-            let export = khr::external_memory_win32::Device::new(&device.instance, d);
-            let handle = export
-                .get_memory_win32_handle(
-                    &vk::MemoryGetWin32HandleInfoKHR::default()
-                        .memory(memory)
-                        .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32),
-                )
-                .map_err(SetupError::vulkan("vkGetMemoryWin32HandleKHR"))?;
-            let handle = OwnedHandle::from_raw_handle(handle as *mut _);
             Ok(Self {
                 texture,
                 image,
                 format,
                 gl_texture: 0,
-                gl_memory: 0,
-                handle,
-                bytes: requirements.size,
+                memory,
             })
         }
     }
@@ -576,15 +549,7 @@ impl SharedImage {
     unsafe fn import_to_gl(&mut self, size: (u32, u32)) -> Result<(), gl::Error> {
         // SAFETY: the caller has the context current, and the handle stays open until deletion.
         unsafe {
-            gl::glCreateMemoryObjectsEXT(1, &mut self.gl_memory);
-            gl::glMemoryObjectParameterivEXT(self.gl_memory, 0x9581, &1); // DEDICATED_MEMORY_OBJECT_EXT
-            gl::glImportMemoryWin32HandleEXT(
-                self.gl_memory,
-                self.bytes,
-                GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
-                self.handle.as_raw_handle(),
-            );
-            let imported = gl::check_error("import Vulkan memory").and_then(|_| {
+            let imported = self.memory.import_to_gl().and_then(|gl_memory| {
                 self.gl_texture = gl::gen_texture();
                 gl::bind_2d(self.gl_texture);
                 gl::glTexStorageMem2DEXT(
@@ -593,7 +558,7 @@ impl SharedImage {
                     self.format.gl(),
                     size.0 as i32,
                     size.1 as i32,
-                    self.gl_memory,
+                    gl_memory,
                     0,
                 );
                 gl::nearest_2d(self.gl_texture);
@@ -615,7 +580,7 @@ impl SharedImage {
         // SAFETY: the owning context is current; GPU accesses have finished.
         unsafe {
             gl::delete_texture(self.gl_texture);
-            gl::glDeleteMemoryObjectsEXT(1, &self.gl_memory);
+            self.memory.delete_from_gl();
         }
     }
 }
@@ -689,7 +654,7 @@ impl SharedSemaphore {
             gl::glGenSemaphoresEXT(1, &mut self.gl);
             gl::glImportSemaphoreWin32HandleEXT(
                 self.gl,
-                GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
+                gl::HANDLE_TYPE_OPAQUE_WIN32_EXT,
                 handle.as_raw_handle(),
             );
             let imported = gl::check_error("import Vulkan semaphore");
@@ -744,6 +709,7 @@ impl VulkanParts {
         device: Arc<SharedDevice>,
         size: (u32, u32),
         input_format: ImageFormat,
+        context: Option<usize>,
     ) -> Result<Self, InteropError> {
         let limit = device.gpu.device.limits().max_texture_dimension_2d;
         if size.0 > limit || size.1 > limit {
@@ -753,8 +719,8 @@ impl VulkanParts {
         }
         Ok(Self {
             size,
-            input: SharedImage::new(&device, size, input_format, true)?,
-            output: SharedImage::new(&device, size, ImageFormat::Rgba32Float, false)?,
+            input: SharedImage::new(&device, size, input_format, true, context)?,
+            output: SharedImage::new(&device, size, ImageFormat::Rgba32Float, false, context)?,
             vulkan_finished: SharedSemaphore::new(&device)?,
             gl_finished: SharedSemaphore::new(&device)?,
             device,
@@ -771,7 +737,7 @@ impl VulkanParts {
             .map_err(|e| InteropError::Unsupported(e.to_string()))?;
         let device =
             SharedDevice::open(luid).map_err(|e| InteropError::Unsupported(e.to_string()))?;
-        Self::new(device, size, input_format)
+        Self::new(device, size, input_format, Some(gl::current_context()))
     }
 
     /// All of a reopen's work that can leave the render thread. A panic is a failed try.
@@ -784,7 +750,7 @@ impl VulkanParts {
             let device =
                 SharedDevice::open(luid).map_err(|e| InteropError::Unsupported(e.to_string()))?;
             device.answers()?;
-            Self::new(device, size, input_format)
+            Self::new(device, size, input_format, None)
         })
         .unwrap_or_else(|_| Err(InteropError::Failed("opening the device panicked".into())))
     }
