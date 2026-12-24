@@ -748,6 +748,9 @@ impl IncrementalRenderer {
                     cut_frames.push(frame);
                 }
                 if frame == number {
+                    // The newest frame, so every other one is analysed. Marked before the draw,
+                    // or it would show windows found against part of a background.
+                    self.mark_deferred_stale(&plan, &deferred);
                     drawn = self.draw(s, count, number, view, out);
                 }
             };
@@ -779,16 +782,6 @@ impl IncrementalRenderer {
             for &frame in &missing {
                 self.invalidate_frame(&plan, frame);
             }
-        }
-        // Frames that use a deferred frame without a grid go stale, and so does
-        // the current frame if its face source is deferred. A deferred frame can
-        // be older than frames this render analysed, which its range covers.
-        if deferred.contains(&face_source_frame(s, number, plan.window_start)) {
-            self.mark_stale(number..=number);
-        }
-        deferred.retain(|&f| kept_grid(&self.kept, f).is_none());
-        for frame in deferred {
-            self.mark_stale(frame..=frame + plan.invalidation_reach);
         }
         let retention_radius = plan.background + plan.trail_len + 2 * AnalysisStep::MAX_EVERY;
         // Later frames are read when they come up. Keeping them from a seek would only compare
@@ -1755,6 +1748,21 @@ impl IncrementalRenderer {
     fn mark_stale(&mut self, frames: impl RangeBounds<i64>) {
         for (_, kept) in self.kept.range_mut(frames) {
             kept.stale |= kept.record.analysis.is_some() || kept.record.tiles.is_some();
+        }
+    }
+
+    /// Makes the frames that use a deferred frame without a grid stale, and the current frame if
+    /// its face source is deferred. A deferred frame can be older than frames this render analysed,
+    /// which its range covers.
+    fn mark_deferred_stale(&mut self, plan: &RenderPlan<'_>, deferred: &[i64]) {
+        let number = plan.number;
+        if deferred.contains(&face_source_frame(plan.s, number, plan.window_start)) {
+            self.mark_stale(number..=number);
+        }
+        for &frame in deferred {
+            if kept_grid(&self.kept, frame).is_none() {
+                self.mark_stale(frame..=frame + plan.invalidation_reach);
+            }
         }
     }
 
@@ -4819,9 +4827,14 @@ mod tests {
         frames: &'a [Vec<Argb<u8>>],
         fixed: bool,
         budget: Option<usize>,
+        exported: bool,
     }
 
     impl FrameSource for Steps<'_> {
+        fn may_be_exported(&self) -> bool {
+            self.exported
+        }
+
         fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
             f(Some(Image::U8(View::from_pixels(
                 &self.frames[index],
@@ -4855,6 +4868,7 @@ mod tests {
                 frames: clip,
                 fixed,
                 budget,
+                exported: false,
             };
             let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
             let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
@@ -4900,6 +4914,7 @@ mod tests {
                 frames: clip,
                 fixed,
                 budget,
+                exported: false,
             };
             let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
             let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
@@ -5722,6 +5737,42 @@ mod tests {
                     .is_some_and(|kept| kept.record.analysis.is_some()),
                 "the seek's own frame is analysed"
             );
+        }
+
+        /// Windows found against part of a background would show in the first pictures of an
+        /// export and be gone from the next.
+        #[test]
+        fn export_hides_windows_of_partial_backgrounds() {
+            let s = RenderSettings {
+                background_frames: 16,
+                trail_frames: 12,
+                ..swarm_settings()
+            };
+            let alone = RenderSettings {
+                trail_frames: 1,
+                ..s
+            };
+            let frames: Vec<_> = (0..80).map(|f| crossing()[f % 14].clone()).collect();
+            let exported = |s: &RenderSettings, budget| {
+                let needed = crate::previous_frames_needed(s) as usize;
+                let clip = &frames[60 - needed..=60];
+                let mut source = Steps {
+                    frames: clip,
+                    fixed: false,
+                    budget: Some(budget),
+                    exported: true,
+                };
+                let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+                let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+                renderer()
+                    .render_frame(s, &mut source, clip.len(), 60, out)
+                    .unwrap();
+                pixels
+            };
+            let own_windows = exported(&alone, usize::MAX);
+            assert!(own_windows != exported(&s, usize::MAX), "an empty trail");
+            // Enough for the background of frame 60 and of no frame before it.
+            assert!(exported(&s, 16) == own_windows, "windows of earlier frames");
         }
 
         /// A background over twice the budget, as Background 64 at 4K: the seek keeps
