@@ -320,6 +320,12 @@ pub struct Segmentation {
     pub height: i32,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The [`detect_motion`] calls on this thread.
+    pub(crate) static DETECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// segcam's segmenter adapts its background frame by frame forever, which a renderer that can
 /// be asked for any frame in any order cannot do. Here the background is rebuilt for every
 /// frame from the `history` grids before it (oldest first): seeded with the oldest, then
@@ -333,6 +339,8 @@ pub fn detect_motion<'a>(
     current: &LumaGrid,
     settings: &MotionSettings,
 ) -> Segmentation {
+    #[cfg(test)]
+    DETECTIONS.set(DETECTIONS.get() + 1);
     let count = current.count();
     let mut result = Segmentation {
         blobs: Vec::new(),

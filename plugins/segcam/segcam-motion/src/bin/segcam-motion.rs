@@ -37,6 +37,7 @@ const USAGE: &str = "usage: segcam-motion WIDTH HEIGHT [options] < argb-frames >
   --level 0..255  --auto-level  --invert   (170; threshold)
   --swarm-background transparent|source|black (transparent)
   --live-windows                       (swarm windows show the current frame)
+  --swarm-overlay                      (overlay's boxes and labels over the swarm)
   --mirror  --no-boxes  --no-labels
   --float                              (render in float, still raw 8-bit I/O)
   --straight-alpha                     (input and output use straight alpha)";
@@ -124,6 +125,7 @@ fn parse(args: &[String]) -> Option<(i32, i32, RenderSettings)> {
             "--straight-alpha" => s.straight_alpha = true,
             "--mirror" => s.mirror = true,
             "--live-windows" => s.live_windows = true,
+            "--swarm-overlay" => s.swarm_overlay = true,
             "--no-boxes" => s.boxes = false,
             "--no-labels" => s.labels = false,
             _ => return None,

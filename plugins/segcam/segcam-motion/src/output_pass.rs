@@ -9,7 +9,8 @@ use crate::font;
 use crate::motion::{Blob, Segmentation};
 use crate::pixel::{Channel, Color, make_pixel};
 use crate::render::{
-    OutputMode, OverlayLayout, PixelRect, RenderSettings, blob_label, norm_rect_to_pixels,
+    OutputMode, OverlayLayout, PileEntry, PixelRect, RenderSettings, blob_label,
+    norm_rect_to_pixels, window_title,
 };
 
 /// What a mark's fragments show. Must match the `MARK_` constants in output_pass.wgsl.
@@ -29,8 +30,8 @@ pub(crate) struct MarkInstance {
     rect: [i32; 4],
     /// The fill as the host stores it, red, green, blue and alpha, each from 0 to 1.
     color: [f32; 4],
-    /// The [`Shape`], the glyph's first column in [`font::atlas`], and the output pixels a
-    /// font pixel takes.
+    /// The [`Shape`], the glyph's first column in [`font::atlas`], the output pixels a font
+    /// pixel takes, and how many of the swarm's windows the mark lies over.
     shape: [u32; 4],
 }
 
@@ -85,7 +86,8 @@ impl MaskGrid {
     }
 }
 
-/// What Overlay, Motion matte or Box matte draws on one frame, in output pixels.
+/// What Overlay, Motion matte or Box matte draws on one frame, or Overlay's boxes and
+/// labels over the swarm, in output pixels.
 pub struct Marks {
     pub(crate) backdrop: Backdrop,
     pub(crate) instances: Vec<MarkInstance>,
@@ -104,7 +106,13 @@ impl Marks {
         let marks = match s.mode {
             OutputMode::Overlay => Self {
                 backdrop: Backdrop::Frame,
-                instances: overlay::<C>(&motion.blobs, number, s, (w, h)),
+                instances: overlay::<C>(
+                    &motion.blobs,
+                    (0..motion.blobs.len()).map(|i| (0, i)),
+                    number,
+                    s,
+                    (w, h),
+                ),
                 mask: None,
             },
             OutputMode::Matte => {
@@ -129,6 +137,51 @@ impl Marks {
         };
         Some(marks)
     }
+
+    /// Overlay's boxes and labels for a swarm of frame `number` that draws `windows`, oldest
+    /// first, from `motion`, the analysis of frame `analysed`. `None` unless `s` asks for
+    /// them.
+    ///
+    /// Also `None` when `analysed` is older than the trail. The swarm doesn't analyse such a
+    /// frame, so a kept render could draw boxes that a fresh render doesn't have.
+    pub fn over_swarm<C: Channel>(
+        s: &RenderSettings,
+        motion: &Segmentation,
+        analysed: i64,
+        number: i64,
+        windows: &[PileEntry],
+        size: (i32, i32),
+    ) -> Option<Self> {
+        let in_trail = number - analysed < i64::from(s.trail_frames.max(1));
+        let shown = s.mode == OutputMode::Swarm && s.swarm_overlay && in_trail;
+        shown.then(|| Self {
+            backdrop: Backdrop::Clear,
+            instances: overlay::<C>(
+                &motion.blobs,
+                stacked(&motion.blobs, analysed, windows),
+                analysed,
+                s,
+                size,
+            ),
+            mask: None,
+        })
+    }
+}
+
+/// The index of each blob of frame `analysed`, after how many of `windows` its marks lie
+/// over, lowest first. That is its own window and those under it. Without a window of its
+/// own, it is the windows of earlier frames.
+fn stacked(blobs: &[Blob], analysed: i64, windows: &[PileEntry]) -> Vec<(u32, usize)> {
+    let earlier = windows.iter().take_while(|p| p.frame < analysed).count();
+    let mut stacked: Vec<(u32, usize)> = (blobs.iter().enumerate())
+        .map(|(i, blob)| {
+            let title = window_title(blob, analysed, i);
+            let own = windows.iter().rposition(|p| p.tile.title == title);
+            (own.map_or(earlier, |at| at + 1) as u32, i)
+        })
+        .collect();
+    stacked.sort_unstable();
+    stacked
 }
 
 /// `c` at full alpha as a host at depth `C` stores it, as fractions of white.
@@ -147,21 +200,23 @@ fn push(marks: &mut Vec<MarkInstance>, r: PixelRect, color: [f32; 4], shape: [u3
     }
 }
 
-/// Each blob's box stroke, then its ID chip and label, in blob order: a later blob's
-/// marks cover an earlier one's.
+/// Each blob's box stroke, then its ID chip and label. `order` gives how many windows a
+/// blob's marks lie over, then its index: a later blob's marks cover an earlier one's.
 fn overlay<C: Channel>(
     blobs: &[Blob],
+    order: impl IntoIterator<Item = (u32, usize)>,
     number: i64,
     s: &RenderSettings,
     (w, h): (i32, i32),
 ) -> Vec<MarkInstance> {
     let box_color = stored::<C>(s.box_color);
     let black = stored::<C>(Color::default());
-    let fill = [Shape::Fill as u32, 0, 0, 0];
     let layout = OverlayLayout::new(h);
     let (line, scale, pad) = (layout.line, layout.text_scale, layout.chip_padding());
     let mut marks = Vec::new();
-    for (i, blob) in blobs.iter().enumerate() {
+    for (windows_under, i) in order {
+        let blob = &blobs[i];
+        let fill = [Shape::Fill as u32, 0, 0, windows_under];
         let r = norm_rect_to_pixels(&blob.bounds, w, h, s.mirror);
         if s.boxes {
             for edge in [
@@ -187,7 +242,7 @@ fn overlay<C: Channel>(
                 Shape::Glyph as u32,
                 font::atlas_x(c) as u32,
                 scale as u32,
-                0,
+                windows_under,
             ];
             push(&mut marks, at, black, glyph);
         }
@@ -268,6 +323,101 @@ mod tests {
                     assert_eq!(inside, (first..end).contains(&i), "{n} {start} {len} {i}");
                 }
             }
+        }
+    }
+
+    mod over_swarm {
+        use super::*;
+        use crate::pixel::{Argb, View, ViewMut};
+        use crate::swarm::Tile;
+        use vfx_core::cpu::{FrameSource, Image};
+
+        const SIZE: (i32, i32) = (160, 90);
+
+        struct Frames<'a>(&'a [Vec<Argb<u8>>]);
+
+        impl FrameSource for Frames<'_> {
+            fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
+                f(Some(Image::U8(View::from_pixels(
+                    &self.0[index],
+                    SIZE.0,
+                    SIZE.1,
+                ))));
+            }
+        }
+
+        fn marked_swarm() -> RenderSettings {
+            RenderSettings {
+                mode: OutputMode::Swarm,
+                background_frames: 4,
+                trail_frames: 2,
+                swarm_overlay: true,
+                ..RenderSettings::default()
+            }
+        }
+
+        /// How often motion detection runs over 8 frames, rendered in order by one renderer.
+        fn detections(s: &RenderSettings) -> usize {
+            crate::gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
+            let frames = vec![vec![Argb::<u8>::default(); (SIZE.0 * SIZE.1) as usize]; 8];
+            let mut renderer = crate::IncrementalRenderer::default();
+            let mut out = frames[0].clone();
+            let before = crate::motion::DETECTIONS.get();
+            for n in 0..frames.len() {
+                let view = &mut ViewMut::from_pixels(&mut out, SIZE.0, SIZE.1);
+                renderer
+                    .render_frame(s, &mut Frames(&frames[..=n]), n + 1, n as i64, view)
+                    .expect("a render");
+            }
+            crate::motion::DETECTIONS.get() - before
+        }
+
+        #[test]
+        fn detects_once_per_frame() {
+            let alone = RenderSettings {
+                swarm_overlay: false,
+                ..marked_swarm()
+            };
+            assert_eq!(detections(&marked_swarm()), 8);
+            assert_eq!(detections(&alone), 8);
+        }
+
+        #[test]
+        fn analysis_before_trail_draws_nothing() {
+            let motion = Segmentation {
+                blobs: vec![blob(0.1, 0.2, 0.3, 0.4)],
+                ..Segmentation::default()
+            };
+            let s = marked_swarm();
+            let marks = |analysed| Marks::over_swarm::<u8>(&s, &motion, analysed, 9, &[], SIZE);
+            assert!(marks(8).is_some());
+            assert!(marks(7).is_none());
+        }
+
+        /// An eye's window lies under those of motion, though its blob comes last. A face
+        /// whose window an earlier frame made keeps that window's place.
+        #[test]
+        fn marks_follow_windows() {
+            let eye = Blob {
+                kind: SegmentKind::EyeLeft,
+                ..blob(0.1, 0.1, 0.1, 0.1)
+            };
+            let reused = Blob {
+                reused_from: Some((4, 0)),
+                ..eye
+            };
+            let blobs = [blob(0.1, 0.2, 0.3, 0.4), eye, reused];
+            let tiles = [(reused, 4, 0), (eye, 5, 1), (blobs[0], 5, 0)].map(|(blob, frame, i)| {
+                let title = window_title(&blob, frame, i);
+                (frame, Tile::new(&blob, None, title, SIZE.0, SIZE.1, false))
+            });
+            let windows = tiles.each_ref().map(|(frame, tile)| PileEntry {
+                tile,
+                frame: *frame,
+                index: 0,
+            });
+            assert_eq!(stacked(&blobs, 5, &windows), [(1, 2), (2, 1), (3, 0)]);
+            assert_eq!(stacked(&blobs[..1], 5, &windows[..2]), [(1, 0)]);
         }
     }
 

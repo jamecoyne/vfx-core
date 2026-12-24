@@ -29,6 +29,11 @@ matte comes out empty, and Box matte cuts by the face boxes.
 **Swarm backdrop** puts the windows on a transparent canvas (the default), the source frame, or
 black.
 
+**Swarm overlay** draws Overlay's boxes and labels on the newest windows. A window on top of another
+covers its box and label. **Boxes**, **Labels** and
+**Box color** set how they look. It uses the analysis the swarm already made, so it costs much less
+than a second segcam layer.
+
 **Face**, **Eyes**, **Mouth** and **Body** turn on detection of those. Apple's Vision does the work on
 macOS. Windows and Linux use ONNX Runtime models.
 
@@ -66,5 +71,6 @@ picture. Exports still find every frame's faces.
 | Swarm max tiles (Swarm) | 1 to 1000 | 100 |
 | Swarm backdrop (Swarm) | Transparent, Source, Black | Transparent |
 | Live windows (Swarm) | on or off | off |
+| Swarm overlay (Swarm) | on or off | off |
 
 The group is in brackets. Some sliders show a narrower range than the limit.

@@ -97,3 +97,23 @@ fn swarm_holds_contract() {
         check(make, &clip, &[swarm(false), swarm(true)]).unwrap();
     }
 }
+
+/// At 240 frames a second a trail of 2 is shorter than the way back to the last analysis.
+#[test]
+fn swarm_overlay_holds_contract() {
+    let swarm = |marked| {
+        with(&[
+            ("output", ParamValue::Int(3)),
+            ("background", ParamValue::Int(4)),
+            ("trail", ParamValue::Int(2)),
+            ("swarm_overlay", ParamValue::Bool(marked)),
+        ])
+    };
+    for frame_rate in [None, Some(120.0), Some(240.0)] {
+        let clip = Clip {
+            frame_rate,
+            ..crossing()
+        };
+        check(make, &clip, &[swarm(true), swarm(false)]).unwrap();
+    }
+}

@@ -99,6 +99,9 @@ pub const PARAMS: &[ParamSpec] = &[
     ParamSpec::toggle("live_windows", false)
         .label("Live windows")
         .group("Swarm"),
+    ParamSpec::toggle("swarm_overlay", false)
+        .label("Swarm overlay")
+        .group("Swarm"),
 ];
 
 /// One frame's settings, analysing every frame. `premultiplied` says how the host's frames
@@ -144,6 +147,7 @@ pub fn settings_from_params(p: &ParamValues, premultiplied: bool) -> RenderSetti
             _ => SwarmBackground::Transparent,
         },
         live_windows: p.bool("live_windows"),
+        swarm_overlay: p.bool("swarm_overlay"),
         analysis_step: AnalysisStep::EVERY_FRAME,
     }
 }
@@ -366,6 +370,7 @@ mod tests {
             ("max_tiles", "int"),
             ("swarm_background", "choice 3"),
             ("live_windows", "bool"),
+            ("swarm_overlay", "bool"),
         ];
         let current: Vec<(&str, String)> = PARAMS
             .iter()

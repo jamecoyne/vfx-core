@@ -36,7 +36,7 @@ use crate::render::{
     SwarmBackground, downsample, frame_tiles, history_frames, previous_frames_needed,
 };
 use crate::swarm::{self, SwarmMetrics, Tile};
-use crate::swarm_pass::{DrawError, DrawFrame, Layers, Occlusion};
+use crate::swarm_pass::{DrawError, DrawFrame, Layers};
 
 /// The render error for a grid that couldn't be made or read back.
 fn grid_failure(error: GridError) -> RenderError {
@@ -951,8 +951,6 @@ impl IncrementalRenderer {
         self.incomplete |=
             self.awaits_own_grid(plan) || own_faces_pending(&self.analyser.live_faces, plan);
         let readings = face_readings(s, motion);
-        let marks = Marks::new::<C>(s, motion, analysed, (w, h));
-        self.show_readings(s, readings);
         let mut visible: Vec<PileEntry> = Vec::new();
         if swarm {
             let mut pile = build_pile(&self.kept, s, count, number, w, h);
@@ -974,6 +972,8 @@ impl IncrementalRenderer {
             visible = self.atlas.drawn_windows(number, &pile);
             self.atlas.retain_analysed(&plan.to_analyse);
         }
+        let marks = Marks::new::<C>(s, motion, analysed, (w, h))
+            .or_else(|| Marks::over_swarm::<C>(s, motion, analysed, number, &visible, (w, h)));
         let windows = visible.iter().filter_map(|p| {
             let allocation = self.atlas.frames.get(&p.frame)?;
             Some((p.tile, allocation.slots[p.index]))
@@ -982,16 +982,14 @@ impl IncrementalRenderer {
             .texture
             .as_mut()
             .expect("from_texture checked the offer");
-        let layers = match &marks {
-            Some(marks) => Layers::Marks(marks),
-            None => Layers::Windows(windows, Occlusion::Depth),
-        };
+        let layers = Layers::of_mode(s.mode, windows, marks.as_ref());
         let size = (frame.width as i32, frame.height as i32);
         let shown = match &current {
             Some(view) => DrawFrame::<C>::Texture(view, size),
             None => DrawFrame::None,
         };
         let drawn = drawer.draw_into(&offer.frame, layers, shown, s, &shadow);
+        self.show_readings(s, readings);
         // Trimmed whether or not the draw worked, so failed draws don't keep their records.
         let retention_radius = plan.background + plan.trail_len + 2 * AnalysisStep::MAX_EVERY;
         self.retain_frames(number - retention_radius..=number);
@@ -1611,23 +1609,22 @@ impl IncrementalRenderer {
         let m = SwarmMetrics::new(h);
         let shadow = swarm::shadow_kernel(m.scale);
         let window_start = number - count as i64 + 1;
-        let (analysis_frame, motion) = self.displayed_analysis(s, number, window_start);
-        let marks = Marks::new::<C>(s, motion, analysis_frame, (w, h));
         let mut visible: Vec<PileEntry> = Vec::new();
-        if marks.is_none() {
+        if s.mode == OutputMode::Swarm {
             let pile = build_pile(&self.kept, s, count, number, w, h);
             visible = self.atlas.drawn_windows(number, &pile);
             self.atlas
                 .retain_analysed(&frames_to_analyse(s, number, window_start));
         }
+        let (analysis_frame, motion) = self.displayed_analysis(s, number, window_start);
+        let marks = Marks::new::<C>(s, motion, analysis_frame, (w, h)).or_else(|| {
+            Marks::over_swarm::<C>(s, motion, analysis_frame, number, &visible, (w, h))
+        });
         let windows = visible.iter().filter_map(|p| {
             let allocation = self.atlas.frames.get(&p.frame)?;
             Some((p.tile, allocation.slots[p.index]))
         });
-        let layers = match &marks {
-            Some(marks) => Layers::Marks(marks),
-            None => Layers::Windows(windows, Occlusion::Depth),
-        };
+        let layers = Layers::of_mode(s.mode, windows, marks.as_ref());
         if into_texture && let Some(offer) = self.texture.as_mut() {
             drawer.draw_into(&offer.frame, layers, frame.as_ref().into(), s, &shadow)?;
             offer.drawn_into = true;
@@ -1988,12 +1985,14 @@ impl AtlasPlacements {
         })
     }
 
-    /// The windows of `pile` that render `number` draws: its visible tiles less those of
-    /// evicted frames. Notes them for [`Self::hidden_to_free`].
+    /// The windows of `pile` that render `number` draws: its visible tiles that have room in
+    /// the atlas. Notes the visible tiles of frames not evicted for [`Self::hidden_to_free`].
     fn drawn_windows<'a>(&mut self, number: i64, pile: &Pile<'a>) -> Vec<PileEntry<'a>> {
         let mut visible = pile.visible_entries().collect();
         self.remove_evicted(&mut visible);
         self.note_shown(number, &visible);
+        // The marks over the swarm take their depth from a window's place in this list.
+        visible.retain(|p| self.frames.contains_key(&p.frame));
         visible
     }
 
@@ -5386,6 +5385,32 @@ mod tests {
                 frames[1] = bright(&[]);
                 assert!(matches_roomy(&mut state, &frames), "frame 0 is missing");
             }
+
+            /// Frame 0 gave its room up, and the marks still match a roomy atlas's, before the
+            /// edit that uncovers it and after.
+            #[test]
+            fn swarm_overlay_matches_roomy() {
+                let _lock = gpu_test_lock();
+                let (slot_context, dev) = test_device();
+                let mut state = small_atlas(slot_context, &dev, 2);
+                let s = RenderSettings {
+                    swarm_overlay: true,
+                    ..bright_windows()
+                };
+                let mut matches_roomy = |frames: &[Vec<Argb<u8>>]| {
+                    let n = frames.len() - 1;
+                    let drawn = render_budgeted(&mut state, &s, frames, n, n).pixels;
+                    let roomy = render_budgeted(&mut renderer(), &s, frames, n, n).pixels;
+                    let freed = state.atlas.freed.contains(&0);
+                    (within_gpu_bound(&drawn, &roomy), freed)
+                };
+                let mut frames = [bright(&[COVERED]), bright(&[COVER]), bright(&BESIDE[1..])];
+                assert!(matches_roomy(&frames[..1]).0);
+                assert!(matches_roomy(&frames[..2]).0);
+                assert_eq!(matches_roomy(&frames), (true, true), "frame 0 freed");
+                frames[1] = bright(&[]);
+                assert!(matches_roomy(&frames).0, "frame 0 shown again");
+            }
         }
     }
 
@@ -6237,6 +6262,57 @@ mod tests {
             "the render of 15"
         );
         assert_eq!(newest_analysis(&kept, &plan(16)).0, 16, "the render of 16");
+    }
+
+    /// A frame that lost its atlas room is noted as shown, so it is cut again, and not drawn.
+    #[test]
+    fn drawn_windows_need_atlas_room() {
+        let title = "LO.FI.SCI.FI motion#3.1".to_owned();
+        let tile = Tile::new(&motion::Blob::default(), Some((W, H)), title, W, H, false);
+        let mut pile = Pile::new(W, H, 20);
+        pile.push(PileEntry {
+            tile: &tile,
+            frame: 3,
+            index: 0,
+        });
+        let mut atlas = AtlasPlacements::default();
+        assert!(atlas.drawn_windows(3, &pile).is_empty());
+        let shown = atlas.shown.expect("the render is noted");
+        assert!(shown.visible.contains(&3));
+    }
+
+    /// After a device loss a live source can't hand over the trail's frames again, so only the
+    /// newest frame has windows to draw. Its marks still show.
+    #[test]
+    fn swarm_overlay_survives_new_drawer() {
+        let _lock = gpu_test_lock();
+        let (slot_context, dev) = test_device();
+        let mut state = on_device(slot_context, &dev);
+        let frames = crossing();
+        let s = RenderSettings {
+            swarm_overlay: true,
+            ..swarm_settings()
+        };
+        for n in 0..9 {
+            if n == 8 {
+                state.device_lost();
+                state.use_drawer(gpu::Drawer::new(dev.clone()).expect("a drawer"));
+            }
+            let clip = &frames[..=n];
+            let mut source = OnlyNewestFrame {
+                frames: clip,
+                reads: 0,
+            };
+            let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+            let view = &mut ViewMut::from_pixels(&mut out, W, H);
+            state
+                .render_frame(&s, &mut source, clip.len(), n as i64, view)
+                .expect("a render");
+            let box_color = crate::pixel::make_pixel::<u8>(s.box_color, 1.0);
+            let marked = out.contains(&box_color);
+            assert!(marked || n == 0, "frame {n} has no marks");
+        }
+        assert_eq!(state.atlas.frames.len(), 1, "older frames have no room");
     }
 
     mod kept_products {

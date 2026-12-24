@@ -162,6 +162,8 @@ pub struct RenderSettings {
     /// Swarm: windows show the current frame where they sit, rather than the frame they
     /// were cut from.
     pub live_windows: bool,
+    /// Swarm: Overlay's boxes and labels of the analysis shown, over the windows.
+    pub swarm_overlay: bool,
     pub analysis_step: AnalysisStep,
 }
 
@@ -188,6 +190,7 @@ impl Default for RenderSettings {
             max_tiles: 100,
             swarm_background: SwarmBackground::Transparent,
             live_windows: false,
+            swarm_overlay: false,
             analysis_step: AnalysisStep::EVERY_FRAME,
         }
     }
@@ -245,6 +248,11 @@ pub fn segment_label(kind: SegmentKind, frame: i64, index: usize) -> String {
 pub fn blob_label(blob: &Blob, frame: i64, index: usize) -> String {
     let (frame, index) = blob.reused_from.unwrap_or((frame, index));
     segment_label(blob.kind, frame, index)
+}
+
+/// The title of the window that the swarm makes of `blob`, segment `index` of frame `frame`.
+pub(crate) fn window_title(blob: &Blob, frame: i64, index: usize) -> String {
+    format!("LO.FI.SCI.FI {}", blob_label(blob, frame, index))
 }
 
 /// Box-averages a frame down to `target_width` columns, preserving aspect: the same four
@@ -422,7 +430,7 @@ pub fn frame_tiles(
     order
         .map(|b| {
             let blob = &blobs[b];
-            let title = format!("LO.FI.SCI.FI {}", blob_label(blob, number, b));
+            let title = window_title(blob, number, b);
             let (cut_from, size) = match faces_size {
                 Some(size) if !is_region(b) => (TileFrame::Faces, Some(size)),
                 _ => (TileFrame::Analysed, frame_size),

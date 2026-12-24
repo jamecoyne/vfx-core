@@ -21,7 +21,7 @@ use crate::chrome;
 use crate::font;
 use crate::output_pass::{Backdrop, MARK_ATTRIBUTES, MarkInstance, Marks};
 use crate::pixel::{Argb, Channel, View, ViewMut};
-use crate::render::{RenderSettings, SwarmBackground};
+use crate::render::{OutputMode, RenderSettings, SwarmBackground};
 use crate::swarm::{ShadowKernel, SwarmMetrics, Tile, TileFrame, TitleBar, window_rect};
 use crate::tile_cut::{self, CutInstance, CutPass, TileCut};
 
@@ -104,6 +104,22 @@ pub enum Layers<'m, W> {
     Windows(W, Occlusion),
     /// Overlay or a matte.
     Marks(&'m Marks),
+    /// The swarm's windows, then Overlay's boxes and labels over them.
+    MarkedWindows(W, Occlusion, &'m Marks),
+}
+
+impl<'m, W> Layers<'m, W> {
+    /// What an output of `mode` draws: `marks` alone, or in Swarm the `windows` with any
+    /// `marks` over them.
+    pub fn of_mode(mode: OutputMode, windows: W, marks: Option<&'m Marks>) -> Self {
+        match marks {
+            None => Self::Windows(windows, Occlusion::Depth),
+            Some(marks) if mode == OutputMode::Swarm => {
+                Self::MarkedWindows(windows, Occlusion::Depth, marks)
+            }
+            Some(marks) => Self::Marks(marks),
+        }
+    }
 }
 
 /// The format windows are blended in.
@@ -1039,13 +1055,14 @@ impl SwarmPipelines {
     }
 
     /// The marks draw in the order given and replace what is under them. They share the
-    /// windows' render pass, so they take its depth buffer and never test against it.
+    /// windows' render pass, and its depth buffer rejects what newer windows cover.
     fn mark_compose(&self, format: wgpu::TextureFormat) -> Arc<MarkCompose> {
         let mut made = lock(&self.marks);
         if let Some(compose) = made.iter().find(|c| c.format == format) {
             return compose.clone();
         }
         let untested = Some((wgpu::CompareFunction::Always, false));
+        let uncovered = Some((wgpu::CompareFunction::Less, false));
         let marks = Some((&MARK_ATTRIBUTES[..], size_of::<MarkInstance>()));
         let compose = Arc::new(MarkCompose {
             format,
@@ -1056,7 +1073,7 @@ impl SwarmPipelines {
                 None,
                 untested,
             ),
-            marks: self.pipeline(("vs_mark", "fs_mark"), marks, format, None, untested),
+            marks: self.pipeline(("vs_mark", "fs_mark"), marks, format, None, uncovered),
         });
         made.push(compose.clone());
         compose
@@ -1240,6 +1257,8 @@ struct Draw {
     bind: wgpu::BindGroup,
     instances: wgpu::Buffer,
     count: u32,
+    /// How many boxes, chips and glyphs follow the windows in `instances`.
+    marks_over_windows: u32,
     source_backdrop: bool,
     /// Whether the frame's rows were staged for this draw.
     reads_frame: bool,
@@ -1893,8 +1912,12 @@ impl SwarmPass {
         if s.mirror {
             flags |= MIRRORED;
         }
-        let (content, instance_bytes, count, source_backdrop, reads_frame) = match layers {
-            Layers::Windows(windows, occlusion) => {
+        let marks_over_windows = match &layers {
+            Layers::MarkedWindows(_, _, marks) => &marks.instances[..],
+            _ => &[],
+        };
+        let (content, mut instance_bytes, count, source_backdrop, reads_frame) = match layers {
+            Layers::Windows(windows, occlusion) | Layers::MarkedWindows(windows, occlusion, _) => {
                 let mut instances = window_instances(windows, m.title_height);
                 let count = instances.len() as u32;
                 instances.extend_from_within(..);
@@ -1938,6 +1961,7 @@ impl SwarmPass {
                 )
             }
         };
+        instance_bytes.extend_from_slice(bytemuck::cast_slice(marks_over_windows));
         let instance_buffer = self.instance_buffer(instance_bytes.len() as u64);
         let queue = &self.shared.queue;
         queue.write_buffer(&instance_buffer, 0, &instance_bytes);
@@ -1987,6 +2011,7 @@ impl SwarmPass {
             content,
             instances: instance_buffer,
             count,
+            marks_over_windows: marks_over_windows.len() as u32,
             source_backdrop,
             reads_frame: staged,
             clear: match s.swarm_background {
@@ -2371,6 +2396,12 @@ fn compose(
     match draw.content {
         Content::Windows(occlusion) => {
             compose_windows(&mut pass, &shared.compose(format), draw, occlusion);
+            if draw.marks_over_windows > 0 {
+                let windows = 2 * u64::from(draw.count) * size_of::<WindowInstance>() as u64;
+                pass.set_pipeline(&shared.mark_compose(format).marks);
+                pass.set_vertex_buffer(0, draw.instances.slice(windows..));
+                pass.draw(0..6, 0..draw.marks_over_windows);
+            }
         }
         Content::Marks(backdrop) => {
             let compose = shared.mark_compose(format);
@@ -2712,6 +2743,8 @@ mod tests {
     /// Draws every case at depth `C` with each occlusion and composite the device has.
     fn draw_cases<C: Channel>(device: &wgpu::Device, queue: &wgpu::Queue) {
         let (w, h) = (320, 180);
+        let overlay = RenderSettings::default();
+        let boxes = Marks::new::<C>(&overlay, &marked_segmentation(), 7, (w, h)).expect("marks");
         let shadow = shadow_kernel(SwarmMetrics::new(h).scale);
         let pixels = frame_pixels::<C>(w, h, 12);
         let frame = View::from_pixels(&pixels, w, h);
@@ -2724,15 +2757,20 @@ mod tests {
                 pass.set_composite(composite);
                 for occlusion in [Occlusion::None, Occlusion::Depth] {
                     let mut drawn = vec![Argb::<C>::default(); (w * h) as usize];
-                    let shown = windows.iter().map(|&(i, tile)| (tile, placed.slots[i]));
-                    pass.draw(
-                        &mut ViewMut::from_pixels(&mut drawn, w, h),
-                        Layers::Windows(shown, occlusion),
-                        Some(&frame),
-                        &s,
-                        &shadow,
-                    )
-                    .expect("the draw comes back");
+                    let shown = || windows.iter().map(|&(i, tile)| (tile, placed.slots[i]));
+                    for layers in [
+                        Layers::Windows(shown(), occlusion),
+                        Layers::MarkedWindows(shown(), occlusion, &boxes),
+                    ] {
+                        pass.draw(
+                            &mut ViewMut::from_pixels(&mut drawn, w, h),
+                            layers,
+                            Some(&frame),
+                            &s,
+                            &shadow,
+                        )
+                        .expect("the draw comes back");
+                    }
                 }
             }
         }
@@ -2755,6 +2793,65 @@ mod tests {
             )
             .expect("the draw comes back");
         }
+    }
+
+    /// The marks of a window go under the windows over it.
+    #[test]
+    fn window_covers_older_marks() {
+        let _lock = gpu::gpu_test_lock();
+        let context = gpu::test_context();
+        let (w, h) = (320, 180);
+        let motion = crate::motion::Segmentation {
+            blobs: [(0.1, 0.3), (0.3, 0.4)]
+                .map(|(x, y)| crate::motion::Blob {
+                    bounds: crate::motion::NormRect {
+                        x,
+                        y,
+                        w: 0.4,
+                        h: 0.4,
+                    },
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let s = RenderSettings {
+            mode: OutputMode::Swarm,
+            swarm_overlay: true,
+            ..RenderSettings::default()
+        };
+        let tiles = crate::render::frame_tiles(&motion, Some((w, h)), None, 5, (w, h), false, true);
+        let mut pass = SwarmPass::new(context.swarm.clone());
+        let placed = cut_tiles(&mut pass, &tiles, (w, h)).expect("the atlas holds the tiles");
+        let entries: Vec<_> = (tiles.iter().enumerate())
+            .map(|(index, tile)| crate::render::PileEntry {
+                tile,
+                frame: 5,
+                index,
+            })
+            .collect();
+        let marks = Marks::over_swarm::<u8>(&s, &motion, 5, 5, &entries, (w, h)).expect("marks");
+        let mut draw = |marks| {
+            let mut drawn = vec![Argb::<u8>::default(); (w * h) as usize];
+            let windows = tiles.iter().zip(placed.slots.iter().copied());
+            pass.draw(
+                &mut ViewMut::from_pixels(&mut drawn, w, h),
+                Layers::of_mode(OutputMode::Swarm, windows, marks),
+                None,
+                &s,
+                &shadow_kernel(SwarmMetrics::new(h).scale),
+            )
+            .expect("the draw comes back");
+            drawn
+        };
+        let (plain, marked) = (draw(None), draw(Some(&marks)));
+        let changed = |x: i32, y: i32| {
+            let at = (y * w + x) as usize;
+            plain[at] != marked[at]
+        };
+        assert!(changed(32, 100), "the lower window's left edge");
+        assert!(changed(96, 100), "the upper window's left edge");
+        assert!(!changed(159, 100), "the lower window's covered edge");
     }
 
     /// Two boxes and a mask with soft edges between them.

@@ -16,7 +16,8 @@ const MARK_GLYPH: u32 = 2u;
 struct Mark {
     @location(0) rect: vec4<i32>,
     @location(1) color: vec4<f32>,
-    // The shape, the glyph's first atlas column, and the output pixels a font pixel takes.
+    // The shape, the glyph's first atlas column, the output pixels a font pixel takes, and
+    // how many windows the mark lies over.
     @location(2) shape: vec4<u32>,
 }
 
@@ -71,11 +72,14 @@ fn fs_marks_backdrop(@builtin(position) position: vec4<f32>) -> @location(0) vec
     return stored(c);
 }
 
+// Half a step nearer than the last window under the mark (`varyings` in swarm_pass.wgsl), so
+// the depth test rejects what newer windows cover.
 @vertex
 fn vs_mark(@builtin(vertex_index) vertex: u32, m: Mark) -> MarkVaryings {
     let pixel = vec2<f32>(m.rect.xy) + unit_corner(vertex) * vec2<f32>(m.rect.zw);
     let ndc = pixel / vec2<f32>(g.canvas) * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
-    return MarkVaryings(vec4(ndc, 0.0, 1.0), m.rect, m.color, m.shape);
+    let z = 1.0 - (f32(m.shape.w) + 0.5) / f32(g.window_count + 1u);
+    return MarkVaryings(vec4(ndc, z, 1.0), m.rect, m.color, m.shape);
 }
 
 @fragment
