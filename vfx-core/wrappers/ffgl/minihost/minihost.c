@@ -1288,6 +1288,7 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifdef _WIN32
+    if (segcam && !strcmp(only, "segcam-quit") && argc == 7) return segcam_quit(argv);
     if (segcam && !strcmp(only, "segcam-device-reopen")) {
         segcam_device_reopen();
         printf("segcam-device-reopen: %d failure(s)\n", failures);

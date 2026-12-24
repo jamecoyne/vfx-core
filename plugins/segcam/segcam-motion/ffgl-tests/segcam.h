@@ -297,3 +297,7 @@ static void segcam_timing(void) {
         free_frame(&f);
     }
 }
+
+#ifdef _WIN32
+#include "quit.h"
+#endif

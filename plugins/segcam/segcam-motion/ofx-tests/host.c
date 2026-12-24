@@ -282,15 +282,18 @@ static const void *fetch_suite(OfxPropertySetHandle host_props, const char *name
     if (!strcmp(name, kOfxMessageSuite) && version == 1) return &message_suite;
     return fetchSuite(host_props, name, version);
 }
+#ifdef _WIN32
+#include "quit.h"
+#endif
 /* argv: plugin input output mode depth top premult order, where order is 0 forwards, 1 backwards,
    2 shuffled, 3 every frame cold on a fresh instance, 4 forwards rendering a failed frame again
    for up to 10 s, as an editor does, and 6 forwards as Resolve's playback that has dropped a
    frame. With VFX_OFX_REMOVE_DEVICE_AFTER set, orders 4 and 6 check that no render failed and no
    error was shown, since the plugin waits for the next device.
    Frames are written in frame order.
-   Or argv: plugin export, for export_after_edit. */
+   Or argv: plugin export, for export_after_edit. Or the arguments of quit.h. */
 int main(int argc, char **argv) {
-    if (argc != 9 && argc != 3) return 2;
+    if (argc != 9 && argc != 7 && argc != 3) return 2;
     void *lib = open_plugin(argv[1]);
     if (!lib) { open_failed(); return 2; }
     OfxPlugin *(*getp)(int) = plugin_symbol(lib,"OfxGetPlugin");
@@ -299,6 +302,10 @@ int main(int argc, char **argv) {
     host.host=props_new(); host.fetchSuite=fetch_suite; plugin->setHost(&host);
     CHECK(action(kOfxActionLoad,NULL,NULL,NULL)==kOfxStatOK,"load failed");
     if (argc == 3) return export_after_edit();
+#ifdef _WIN32
+    if (argc == 7) return quit(argv);
+#endif
+    if (argc != 9) return 2;
     int mode=atoi(argv[4]), top=atoi(argv[6]), premult=atoi(argv[7]), order=atoi(argv[8]);
     const char *depth=atoi(argv[5])==8?kOfxBitDepthByte:atoi(argv[5])==16?kOfxBitDepthShort:kOfxBitDepthFloat;
     FILE *in=fopen(argv[2],"rb"), *out=fopen(argv[3],"wb");
