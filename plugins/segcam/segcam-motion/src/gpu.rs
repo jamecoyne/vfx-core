@@ -331,12 +331,11 @@ pub(crate) fn gpu_test_lock() -> MutexGuard<'static, ()> {
     GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The device slot the tests share, because software adapters run out of memory with a
-/// device per test.
+/// The device slot the tests share: the process's, because WARP can crash while two devices
+/// draw, and software adapters run out of memory with a device per test.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn test_slot() -> &'static DeviceSlot {
-    static SLOT: std::sync::OnceLock<DeviceSlot> = std::sync::OnceLock::new();
-    SLOT.get_or_init(|| DeviceSlot::new(vfx_core::device::open))
+    vfx_core::device::slot()
 }
 
 /// Makes a [`SlotContext`] on the devices of [`test_slot`].
