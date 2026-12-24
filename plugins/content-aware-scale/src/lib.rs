@@ -16,8 +16,8 @@
 //! frame rate while a render (After Effects, OpenFX) uses every pass.
 //!
 //! Where there is a GPU with compute shaders the carving runs on it (`gpu.rs`), and the CPU
-//! carver (`carve.rs`) takes the frames it can't: in a browser, on a software adapter, while the
-//! device opens on a live host, or with `CONTENT_AWARE_GPU=0`. The status line says which ran.
+//! carver (`carve.rs`) takes the frames it can't: in a browser, on a software adapter, or while
+//! the device opens on a live host. The status line says which ran.
 //! Both draw the same pixels: the CPU carver follows the shaders, and the tests compare them.
 
 mod carve;
@@ -79,12 +79,8 @@ pub struct ContentAwareScale {
 
 impl Default for ContentAwareScale {
     fn default() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        let use_gpu = gpu::enabled_by_env();
-        #[cfg(target_arch = "wasm32")]
-        let use_gpu = false;
         Self {
-            use_gpu,
+            use_gpu: cfg!(not(target_arch = "wasm32")),
             last: None,
             fault: None,
         }

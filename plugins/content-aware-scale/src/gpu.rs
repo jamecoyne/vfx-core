@@ -71,11 +71,6 @@ pub fn pipelines(live: bool) -> Result<Arc<Pipelines>, NoDevice> {
     if live { BUILD.try_wait() } else { BUILD.wait() }
 }
 
-/// Whether `CONTENT_AWARE_GPU` leaves the GPU on: anything but `0`.
-pub fn enabled_by_env() -> bool {
-    std::env::var("CONTENT_AWARE_GPU").map_or(true, |v| v != "0")
-}
-
 /// The effect's shaders on one device, and what recent renders left to reuse.
 pub struct Pipelines {
     compute: [wgpu::ComputePipeline; 9],
