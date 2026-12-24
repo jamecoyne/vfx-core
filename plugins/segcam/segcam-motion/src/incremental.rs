@@ -1560,6 +1560,7 @@ impl IncrementalRenderer {
         report.readings = self.readings.clone();
         report.gpu_fault = self.last_reported_fault.clone();
         report.atlas_full = self.atlas.evicted_before.is_some();
+        report.atlas_bytes = self.drawer.as_ref().map_or(0, |d| d.atlas_bytes());
         report.incomplete = self.incomplete;
         report
     }

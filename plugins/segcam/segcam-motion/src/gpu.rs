@@ -473,6 +473,11 @@ impl Drawer {
         self.pass.fit_tile_atlas(canvas_width);
     }
 
+    /// The GPU memory the tile and title bar atlases hold.
+    pub(crate) fn atlas_bytes(&self) -> u64 {
+        self.pass.atlas_bytes()
+    }
+
     /// Whether the atlas is waiting for the GPU to answer a request to grow (browsers).
     pub(crate) fn atlas_growing(&self) -> bool {
         self.pass.atlas_growing()

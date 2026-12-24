@@ -202,6 +202,9 @@ pub struct Report {
     pub gpu_fault: Option<String>,
     /// Whether its tile atlas is full, so it leaves out its oldest windows.
     pub atlas_full: bool,
+    /// The GPU memory its tile atlas holds, which stays until the effect goes. A host that keeps
+    /// several effects can bound their sum.
+    pub atlas_bytes: u64,
     /// Whether the last render drew less than its time and values ask for, because work it
     /// needs hasn't finished on the GPU or on a thread the effect runs. A render of the same
     /// time and values may then draw a different picture, so a host that skips unchanged

@@ -1405,6 +1405,15 @@ impl SwarmPass {
         }
     }
 
+    /// The GPU memory the tile and title bar atlases hold.
+    pub(crate) fn atlas_bytes(&self) -> u64 {
+        let atlases = lock(&self.atlases);
+        [&atlases.tiles, &atlases.bars]
+            .map(|atlas| atlas.bytes(atlas.size, atlas.layers))
+            .iter()
+            .sum()
+    }
+
     /// Whether the next renders have to be exact, so other instances' atlases don't limit
     /// this one's. Never in a browser, which may end the page over memory.
     pub fn set_exact(&mut self, exact: bool) {
