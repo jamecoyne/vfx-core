@@ -61,10 +61,15 @@ static void edit_frames(int from, int to) {
         for(size_t i=0;i<(size_t)320*180*4;i++) if(i%4!=3) data[i]^=0xff;
     }
 }
+/* An open instance keeps its GPU memory, and these cases make thousands. */
+static void close_instance(OfxImageEffectHandle e) {
+    CHECK(action(kOfxActionDestroyInstance,e,NULL,NULL)==kOfxStatOK,"destroy failed");
+}
 /* Call after a kept instance's renders: a cold render would stretch the gap a stream needs. */
 static int same_as_fresh(int mode, int t, const unsigned char *pixels) {
     OfxImageEffectHandle fresh=instance(mode,0);
     render_frame(fresh,t);
+    close_instance(fresh);
     return !memcmp(pixels,output.data,(size_t)320*180*4);
 }
 /* Waits `ms` milliseconds: before a failed render's retry, or as long as an edit takes at least. */
@@ -104,6 +109,7 @@ static void replay_order(int mode, const char *name, const int *order, int n, in
         if(!again) CHECK(same_as_fresh(mode,t,rendered[i]),"%s, mode %d, edit %d to %d: frame %d differs from a fresh render",name,mode,from,to,t);
     }
     edit_frames(from,to);
+    close_instance(e);
 }
 /* 1 MB is four of these 320x180 8 bit frames. NULL takes the budget away again. */
 #define BUDGET_FRAMES 4
@@ -153,6 +159,7 @@ static void within_budget(int mode) {
     }
     set_budget(NULL);
     for(int t=12;t<24;t++) CHECK(same_as_fresh(mode,t,streamed[t]),"mode %d: frame %d of a stream after a jump differs from a fresh render",mode,t);
+    close_instance(e);
 }
 /* Plays to 23, pauses there, edits, then renders `order` as Resolve's export does. Each frame's last
    render, the one an export writes, equals fresh, also under a fetch budget. The first render checks
@@ -179,6 +186,7 @@ static void export_is_fresh(int mode, const char *name, const int *order, int n,
         if(!again) CHECK(same_as_fresh(mode,t,rendered[i]),"%s, mode %d, edit %d to %d, budget %s: frame %d differs from a fresh render",name,mode,from,to,mb?mb:"none",t);
     }
     edit_frames(from,to);
+    close_instance(e);
 }
 /* Past the memory limit an export's first frames have a shorter trail, never an old one: an
    instance that kept frames from before an edit draws what one that kept nothing does. */
@@ -201,6 +209,7 @@ static void export_past_limit(int mode, const char *name, const int *order, int 
         }
         set_start_budget(NULL);
         edit_frames(from,to);
+        close_instance(e);
     }
     for(int i=0;i<n;i++) CHECK(!memcmp(rendered[0][i],rendered[1][i],sizeof rendered[0][i]),"%s, mode %d, edit %d to %d: past the limit frame %d shows what was kept",name,mode,from,to,order[i]);
 }
@@ -242,6 +251,7 @@ static int export_after_edit(void) {
         memcpy(streamed[1],output.data,sizeof streamed[1]);
         CHECK(!same_as_fresh(mode,22,streamed[0]),"mode %d: a stream checked earlier frames",mode);
         edit_frames(0,21);
+        close_instance(e);
 
         e=instance(mode,0);
         render_frame(e,20); render_frame(e,21);
@@ -253,6 +263,7 @@ static int export_after_edit(void) {
             CHECK(!memcmp(output.data,streamed[t-22],sizeof streamed[0]),"mode %d: a begin for frame %d alone changed the stream",mode,t);
         }
         edit_frames(0,21);
+        close_instance(e);
 
         e=instance(mode,0);
         render_frame(e,20); render_frame(e,21);
@@ -271,6 +282,7 @@ static int export_after_edit(void) {
         CHECK(same_as_fresh(mode,23,sequence[1]),"mode %d: the sequence's next frame differs",mode);
         CHECK(same_as_fresh(mode,24,sequence[2]),"mode %d: the frame after differs",mode);
         edit_frames(0,21);
+        close_instance(e);
 
         REPLAY(swapped_start,0,13);
         REPLAY(swapped_start,15,15);
