@@ -116,6 +116,7 @@ pkgbuild --root "$work/root-notices" --install-location "/Library/Application Su
   --identifier "$PLUGIN_ID.notices" --version "$version" ${sign[@]+"${sign[@]}"} \
   "$work/notices.pkg"
 # resolume_app ID APP: the package that copies the bundle into APP's Extra Effects.
+# The old bundle goes only once the new copy is there, and a failure is Installer's to report.
 resolume_app() {
   mkdir -p "$work/scripts-$1"
   cat >"$work/scripts-$1/postinstall" <<SH
@@ -126,9 +127,18 @@ home="\$(dscl . -read "/Users/\$user" NFSHomeDirectory 2>/dev/null |
   sed -e 's/^NFSHomeDirectory://' -e 's/^ *//' | tr -d '\n')"
 [ -n "\$home" ] || exit 0
 dir="\$home/Documents/$2/Extra Effects"
-sudo -u "\$user" mkdir -p "\$dir" || exit 0
+from="$resolume_store/$PLUGIN_FILE.bundle"
+new="\$dir/.$PLUGIN_FILE.new"
+[ -d "\$from" ] || { echo "\$from is missing, nothing was changed for $2"; exit 1; }
+sudo -u "\$user" mkdir -p "\$dir" || exit 1
+rm -rf "\$new"
+if ! sudo -u "\$user" ditto "\$from" "\$new"; then
+  rm -rf "\$new"
+  echo "copying to \$dir failed, nothing was changed for $2"
+  exit 1
+fi
 rm -rf "\$dir/SegcamMotionRust.bundle" "\$dir/$PLUGIN_FILE.bundle"
-sudo -u "\$user" ditto "$resolume_store/$PLUGIN_FILE.bundle" "\$dir/$PLUGIN_FILE.bundle"
+mv "\$new" "\$dir/$PLUGIN_FILE.bundle" || exit 1
 exit 0
 SH
   chmod 755 "$work/scripts-$1/postinstall"
