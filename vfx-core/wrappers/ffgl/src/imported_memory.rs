@@ -357,8 +357,7 @@ mod tests {
         pool.lock().free.push(allocation);
         pool.lock().in_use.extend(in_use);
         pool.free_abandoned();
-        let left = pool.lock().free.len();
-        left
+        pool.lock().free.len()
     }
 
     const OTHER: usize = 2;
