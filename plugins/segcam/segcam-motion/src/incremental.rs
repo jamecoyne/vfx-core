@@ -893,8 +893,9 @@ impl IncrementalRenderer {
                 None
             };
             let read = std::cell::Cell::new(read_known);
-            // An edit since the last render, so what this one doesn't read may be old.
-            if frame == number && slow_run && changed {
+            // An edit since the last render, so what this one doesn't read may be old. A render of a
+            // stream finds it too, in a frame that the check before the stream didn't reach.
+            if frame == number && changed && self.whole_only {
                 forgotten = self.forget_unread(&frames_to_read);
                 self.changes_found_at = self.budgeted_render_count;
             }
@@ -5340,6 +5341,22 @@ mod tests {
             let _lock = gpu_test_lock();
             let differing = differing(30..50);
             assert!(differing.iter().all(|&n| n < 36), "{differing:?}");
+        }
+
+        /// The slow run checks a few frames, and the stream after it reads others, where it finds the
+        /// edit. Everything moving is gone, so any window is an old one.
+        #[test]
+        fn stream_render_drops_kept_windows() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..=40 {
+                slow(&mut state, &frames, n);
+            }
+            let still = frames[0].clone();
+            frames.fill(still);
+            let streamed = render_from(&mut state, &frames, 41, true, Some(BUDGET));
+            assert!(streamed == fresh(&frames, 41));
         }
 
         /// The trail still fills up from the In point, and takes all reads, when everything moving
