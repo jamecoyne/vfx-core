@@ -86,7 +86,8 @@ the frame its face was found in, and a slow device detects less often instead of
 
 Resolume and the preview hand frames over one at a time and hold only the current one in full
 (`CpuEffect::frames_held`). Earlier frames survive only as their grids, segments and the
-tiles the pile still draws, so a setting changed live reaches new windows only. With pixel input,
+tiles the pile still draws, so a detection or Mirror setting changed live reaches new windows only.
+A Grid width change starts the windows over. With pixel input,
 a picture that holds exactly still counts as one frame (`History::drop_repeat`), and its windows
 stay until it changes.
 
@@ -165,7 +166,7 @@ On the next device:
 
 - The trail's tiles were on the lost device. The analysis records are kept in RAM, so an editor
   reads the trail's frames again and cuts their tiles, and its first frame draws the whole trail.
-  A live host can't hand earlier frames over again, so its trail fills from new frames.
+  Past Resolve's memory limit the trail starts short and fills up again. A live host can't hand earlier frames over again, so its trail fills from new frames.
 - segcam builds its pipelines with the core's `DeviceBuild`, on a thread of its own. A build that
   fails is not retried on that device.
 
@@ -228,7 +229,7 @@ Without a device a render fails ([Device loss](#device-loss)).
 ```bash
 cargo vfx build -p segcam-motion      # segcam.plugin, .ofx.bundle and .bundle
 cargo vfx package -p segcam-motion    # macOS installers for After Effects and OpenFX
-cargo vfx install -p segcam-motion    # Resolume; prints the sudo commands for the others
+cargo vfx install -p segcam-motion    # Resolume; on macOS prints the sudo commands for the others
 ```
 
 In every host it shows as **segcam**: **Effect ▸ LO.FI.SCI.FI ▸ segcam** in After Effects,

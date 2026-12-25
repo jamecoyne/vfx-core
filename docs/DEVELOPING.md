@@ -270,7 +270,8 @@ plugins/
   gaussian-blur/        Gaussian Blur (own README)
   vignette/             Vignette (own README)
   blend/                Blend (own README)
-  vfx-chain/            VFX Preview, the four core effects above as one chain: the sample plugin
+  content-aware-scale/  Content Aware Scale (own README)
+  vfx-chain/            VFX Preview, Colour Adjust, Blur, Vignette and Blend chained: the sample plugin
     examples/ae_reference.rs   its After Effects render path without After Effects
   segcam/
     segcam-motion/      segcam, ported from C++ (own README)
@@ -281,7 +282,7 @@ plugins/
 
 ## Building and running
 
-Needs a current stable Rust (egui needs 1.95+; CI uses latest stable). The desktop preview needs
+Needs Rust 1.100 or later (CI uses latest stable). The desktop preview needs
 `ffmpeg` and `ffprobe` on PATH, for video files, webcams and Record, and `ffplay` for sound. They
 aren't bundled: get them from [ffmpeg.org](https://ffmpeg.org/download.html), `brew install ffmpeg`
 or `winget install ffmpeg`.
@@ -299,19 +300,19 @@ acts on every effect crate; output goes to `target/vfx-plugin/`.
 | The effects | `cargo vfx list` | each effect crate and its identity |
 | A new effect | `cargo vfx new my-glow` | `plugins/my-glow`, added to the workspace and the preview |
 | segcam's benchmark | `cargo vfx bench clip.mp4 [--preset overlay] [--depth 8] [--runs 2] [--reference DIR]` | the offline rows of `plugins/segcam/BENCHMARK.md`, timed on the release CLI; needs ffmpeg |
-| Checks | `cargo vfx check` | effects missing from the preview, and installed After Effects plugins that share a match name; `--quick` and `--full` run the test tiers ([Testing](#testing)) |
+| Checks | `cargo vfx check` | effects missing from the preview, and on macOS installed After Effects plugins that share a match name; `--quick` and `--full` run the test tiers ([Testing](#testing)) |
 | Plugins | `cargo vfx build [-p segcam-motion] [--hosts ae,ofx,ffgl] [--native]` | `<file>.plugin`, `.ofx.bundle` and `.bundle` on macOS (one universal binary; `--native` builds this Mac's architecture only); `.aex`, `.ofx.bundle` and `.dll` on Windows |
 | macOS installers | `cargo vfx package` | `<file>-adobe.pkg` (Adobe's MediaCore folder) and `<file>-ofx.pkg` (`/Library/OFX/Plugins`) for each effect |
 | macOS release | `vfx-core/wrappers/package-mac.sh` | `segcam-<version>-macOS.pkg` with every effect, and segcam's zips |
-| Install | `cargo vfx install [--hosts ffgl]` | copies FFGL bundles into Resolume's Extra Effects; for After Effects and OpenFX, prints the `sudo installer` commands |
+| Install | `cargo vfx install [--hosts ffgl]` | copies FFGL bundles into Resolume's Extra Effects; for After Effects and OpenFX, prints the `sudo installer` commands on macOS, and on Windows where the bundles are |
 | Windows release | `vfx-core/wrappers/package-win.sh` | `segcam-<version>-Windows-Setup.exe` with every effect, and segcam's zips (needs [Inno Setup](https://jrsoftware.org/isinfo.php)) |
 | Preview (desktop) | `cargo vfx preview [-p segcam-motion] [-- clip.mp4]` | the preview, opened on the effect; drop an image or video on it |
 | Preview (web) | `vfx-core/hosts/preview/web/build.sh --serve` | http://localhost:8123, or `?effect=segcam` to open on an effect (needs `wasm-bindgen-cli` at the lockfile's version) |
 | Tests | `cargo test -p vfx-core -p vfx-host -p vfx-chain -p colour-adjust -p gaussian-blur -p vignette -p blend -p segcam-motion` | headless GPU and CPU tests |
 
-`cargo vfx package` signs and notarizes only when `SIGN_IDENTITY`, `NOTARY_PROFILE` and
-`INSTALLER_IDENTITY` are set; without them the packages are unsigned (fine locally). With
-all three, the bundles and the `.pkg` installers are both notarized and stapled. To sign
+`cargo vfx package` leaves the packages unsigned (fine locally) unless these are set.
+`SIGN_IDENTITY` signs the bundles and `INSTALLER_IDENTITY` the `.pkg` installers.
+`NOTARY_PROFILE` notarizes and staples both, and needs the other two. To sign
 with your own Developer ID certificates (`security find-identity -v` lists them), store
 notarization credentials once, then package:
 
@@ -334,7 +335,8 @@ builds the control panel from the effect's parameters. Every float and integer p
 expression box (`sin(time/4)`, `bass * 2`, face tracking). Record saves the live output as a video.
 
 The preview links the effects it offers, so the same build runs on the desktop and in the browser.
-Its build script lists every effect crate as a dependency. For segcam Motion, the entry is
+Its build script lists every effect crate as a dependency. The preview leaves out VFX Preview,
+whose four effects it offers on their own. For segcam Motion, the entry is
 `Entry::plugin(&segcam_motion::VFX_PLUGIN)`, where `segcam_motion` is the crate's name in Rust.
 `vfx-core/hosts/preview/src/catalog.rs` adds the core effects.
 
@@ -367,7 +369,7 @@ as the run's artifacts, without a release. The files are named after segcam:
 
 | File | What |
 |---|---|
-| `segcam-<version>-macOS.pkg` | macOS installer for OpenFX, Resolume and After Effects: segcam, the other effects as options |
+| `segcam-<version>-macOS.pkg` | macOS installer for OpenFX, Resolume and After Effects: segcam, the other effects as options for OpenFX and After Effects |
 | `segcam-<version>-Windows-Setup.exe` | Windows installer for OpenFX, Resolume and After Effects: segcam, the other effects as options |
 | `segcam-<version>-<macOS or Windows>-OpenFX.zip` | segcam's OpenFX bundle, to copy by hand |
 | `segcam-<version>-<macOS or Windows>-Resolume.zip` | segcam's FFGL plugin, for Extra Effects |
@@ -434,7 +436,8 @@ conversions. Each host also has a harness that runs the effects:
   and regions of definition and interest. `plugins/segcam/segcam-motion/ofx-tests/run.sh` renders
   segcam through the same host at every depth, row order and alpha convention, and compares the
   output with its CLI. It also quits or unloads the plugin while it is busy, on Windows. Both run in
-  CI on macOS and Windows (from Git Bash, with `CC` and `OFX_INCLUDE` set).
+  CI on macOS and Windows (from Git Bash, with `CC` and `OFX_INCLUDE` set). To run segcam's by hand,
+  set `SEGCAM_TEST_DIR` to a scratch folder too.
 - FFGL. `vfx-core/wrappers/ffgl/minihost/run.sh` does the same for FFGL with a headless OpenGL
   context, checking metadata, pixels, padded textures, the GL state left behind, and frame times.
   `EFFECT=<crate>` checks another effect. `plugins/segcam/segcam-motion/ffgl-tests/run.sh` adds
@@ -481,8 +484,8 @@ conversions. Each host also has a harness that runs the effects:
   - Once a wait has timed out, later renders that find no device fail right away, and OpenFX
     doesn't show another message. That lasts until the slot has a device again, so one outage shows
     one message.
-- A CPU effect that draws on the GPU can leave its output there. On Windows, the FFGL target shares
-  the device of its Vulkan images (`Gpu::share`) before the effect's first render. It hands each
+- A CPU effect that draws on the GPU can leave its output there. On Windows and macOS, the FFGL target
+  shares the device of its shared images (`Gpu::share`) before the effect's first render. It hands each
   render a texture on that device as its output (`FrameOut::Texture`), which is shown with no trip
   through RAM. An effect that draws in RAM uploads into it. FFGL passes `FrameIn::Texture` to an
   effect whose `frames_held` is 0, once its shared frames are ready. On macOS the frame is on an

@@ -15,7 +15,8 @@ Close the app before you install, then start it again.
 | By hand | `segcam-<version>-Windows-OpenFX.zip`, `-Resolume.zip`, `-AfterEffects.zip` | `segcam-<version>-macOS-OpenFX.zip`, `-Resolume.zip`, `-AfterEffects.zip` |
 
 Each installer lets you pick the apps, with the ones it finds already checked, and whether to add
-vfx-core's example effects. Resolume's plugin goes in your Documents, in
+vfx-core's example effects. On macOS the examples go to Resolve, Nuke, Natron, After Effects
+and Premiere Pro, not to Resolume. Resolume's plugin goes in your Documents, in
 `Resolume Arena/Extra Effects` (or `Resolume Avenue`). Each zip holds one app's plugin and a
 `README.txt` naming the folder it goes in.
 
@@ -85,8 +86,8 @@ those. **Mirror** flips the picture for a selfie camera. Every control is listed
 [Parameters](segcam-motion/README.md#parameters).
 
 In After Effects a frame renders the same however you get to it, and in Resolve an export from the
-start of a clip does too. When Resolve's playback has skipped frames or jumped ahead, segcam reads at
-most 1 GB of earlier frames a render, and the trail fills in over the next frames. A paused frame or
+start of a clip does too. When Resolve's playback has skipped frames or jumped ahead, segcam reads
+about 1 GB of earlier frames a render, at most 2 GB, and the trail fills in over the next frames. A paused frame or
 an export reads all the frames it needs, up to a memory limit. An export that starts in the middle of
 a clip and needs more than that can show a shorter trail in its first frames: start it a second
 earlier and trim.
@@ -96,8 +97,10 @@ export.
 Colour hidden under transparent pixels, such as footage under an After Effects mask, isn't analysed.
 Swarm's windows show those parts black.
 
-In Resolume, settings you change while it plays reach new windows only. Windows already on screen
-keep the settings they were made with.
+In Resolume, detection settings and Mirror that you change while it plays reach new windows only.
+Windows already on screen keep the ones they were made with. Swarm backdrop, Live windows, Swarm
+overlay, a shorter trail and fewer tiles apply at once. A longer trail or more tiles fill in from
+new frames. Changing Grid width starts the windows over.
 
 ## The browser and the preview app
 
@@ -117,7 +120,7 @@ cargo vfx preview -p segcam-motion -- clip.mp4
 
 ## What it needs
 
-Integrated graphics from 2020 or later (Intel UHD 770 or Iris Xe, AMD Radeon 680M, any Apple M1 or
+On a Mac, macOS 14 or later. Integrated graphics from 2020 or later (Intel UHD 770 or Iris Xe, AMD Radeon 680M, any Apple M1 or
 newer) with a 6 core CPU. A discrete GPU from 2019 or later (AMD RX 5700 XT, NVIDIA RTX 2060) or an
 Apple M1 Pro and up runs it comfortably. segcam always draws on the GPU. A machine
 without one draws in software, which is much slower.
@@ -129,6 +132,9 @@ without one draws in software, which is much slower.
 - If a frame's windows don't fit on the graphics card, After Effects fails the render with an error.
   Resolve leaves out the oldest windows and writes a line to the log. Lowering Trail frames or Swarm
   max tiles helps.
+- In Resolve, a keyframed detection control shortens the trail when the earlier frames don't fit the
+  memory limit, as at 4K in float or with very long trails.
+- In Premiere Pro segcam gets one frame at a time, so Motion finds nothing and Swarm has no trail.
 - Detect starts on Motion in the browser build. Its faces run on the CPU, so on a slow machine
   their windows appear less often. The picture keeps its frame rate.
 - Record doesn't work in the browser build on WebGL2 yet. It works on WebGPU.
