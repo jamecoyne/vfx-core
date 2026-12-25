@@ -960,6 +960,7 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// A `size` with an odd side gets a black row or column, since yuv420p needs even ones.
     pub fn record(size: (u32, u32), out: &Path) -> Result<Self, VideoError> {
         let mut child = Command::new("ffmpeg")
             .args([
@@ -967,7 +968,9 @@ impl Encoder {
             ])
             .arg(format!("{}x{}", size.0, size.1))
             .args(["-use_wallclock_as_timestamps", "1", "-i", "-"])
-            .args(["-vf", &format!("fps={RECORD_FPS}"), "-c:v", "libx264"])
+            .arg("-vf")
+            .arg(format!("pad=ceil(iw/2)*2:ceil(ih/2)*2,fps={RECORD_FPS}"))
+            .args(["-c:v", "libx264"])
             .args(["-pix_fmt", "yuv420p", "-crf", "18"])
             .arg(out)
             .stdin(Stdio::piped())
@@ -1425,10 +1428,14 @@ mod record_tests {
     /// A recording called `name` with `frames` frames, more than the pipe holds from 6 on, so
     /// ffmpeg is up by then.
     fn recording(name: &str, frames: u32) -> (Encoder, PathBuf) {
+        recording_of_size((64, 48), name, frames)
+    }
+
+    fn recording_of_size(size: (u32, u32), name: &str, frames: u32) -> (Encoder, PathBuf) {
         let name = format!("vfx-preview-{name}-{}.mp4", std::process::id());
         let out = std::env::temp_dir().join(name);
-        let mut encoder = Encoder::record((64, 48), &out).expect("ffmpeg starts");
-        let frame = vec![vfx_core::cpu::Argb::<u8>::default(); 64 * 48];
+        let mut encoder = Encoder::record(size, &out).expect("ffmpeg starts");
+        let frame = vec![vfx_core::cpu::Argb::<u8>::default(); (size.0 * size.1) as usize];
         for _ in 0..frames {
             encoder.write(&frame).expect("frame written");
             std::thread::sleep(std::time::Duration::from_millis(40));
@@ -1444,6 +1451,14 @@ mod record_tests {
     #[test]
     fn early_stop_keeps_file() {
         let (encoder, out) = recording("early-stop", 8);
+        assert!(matches!(encoder.finish_playable(&out, true), Ok(None)));
+        assert_eq!(played_size(&out), Some((64, 48)));
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn odd_size_is_padded() {
+        let (encoder, out) = recording_of_size((63, 47), "odd-size", 8);
         assert!(matches!(encoder.finish_playable(&out, true), Ok(None)));
         assert_eq!(played_size(&out), Some((64, 48)));
         let _ = std::fs::remove_file(&out);
