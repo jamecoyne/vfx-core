@@ -182,14 +182,14 @@ impl Pass {
     }
 
     /// Whether the render's atlas may grow by `bytes`, which it then adds to `held`, the bytes
-    /// of all atlases. It may go past what it expected while there is room, or while no other
-    /// render is inside.
+    /// of all atlases. It may go past what it expected while there is room, while no other render
+    /// is inside, or if it starts over alone, which it does once.
     pub(crate) fn take(&mut self, bytes: u64, held: &AtomicU64) -> bool {
         let mut state = self.gate.state();
         let from_left = bytes.min(self.left);
         let more = bytes - from_left;
         let all = held.load(Ordering::Acquire) + state.reserved + more;
-        if more > 0 && state.inside > 1 && all > state.limit {
+        if more > 0 && !self.entry.alone && state.inside > 1 && all > state.limit {
             return false;
         }
         state.reserved -= from_left;
@@ -335,6 +335,16 @@ mod tests {
         let held = AtomicU64::new(0);
         assert!(pass.take(15, &held));
         assert!(!pass.take(1, &held));
+    }
+
+    /// After a stall, or under another render of its own thread, it isn't alone inside.
+    #[test]
+    fn alone_beside_others_takes_room() {
+        let gate = gate(25);
+        let _outer = (OnThread::new(), gate.enter(entry(false), &Held::default()));
+        let _on_thread = OnThread::new();
+        let mut alone = gate.enter(entry(true), &Held::default());
+        assert!(alone.take(100, &AtomicU64::new(0)));
     }
 
     /// Both used up what they expected. The room that is left goes to one of them.
