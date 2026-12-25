@@ -934,6 +934,15 @@ impl RenderFailure {
             Self::Effect(_) | Self::StillNoDevice(_) => false,
         }
     }
+
+    /// Whether the effect still has what it kept from earlier frames. Only its draw failed, on a
+    /// device it still has.
+    fn keeps_frames(&self) -> bool {
+        match self {
+            Self::Effect(vfx_host::CpuRenderError::Render(error)) => !error.needs_device(),
+            Self::Host(_) | Self::Effect(_) | Self::StillNoDevice(_) => false,
+        }
+    }
 }
 
 /// How many milliseconds to wait before each new try of a failed render. A host may write the plain
@@ -1009,10 +1018,11 @@ struct LastRender {
 }
 
 impl LastRender {
-    /// What the next render goes by. Nothing after a failed one, which may have checked no earlier
-    /// frame, so that the next one checks them all.
-    fn ended(frame: i64, stream: StreamPosition, succeeded: bool) -> Option<Self> {
-        succeeded.then(|| Self {
+    /// What the next render goes by. Nothing after one with a `failure` that may have checked no
+    /// earlier frame, so that the next one checks them all.
+    fn ended(frame: i64, stream: StreamPosition, failure: Option<&RenderFailure>) -> Option<Self> {
+        let checked = |f: &RenderFailure| f.keeps_frames() && stream.earlier_unchanged();
+        failure.is_none_or(checked).then(|| Self {
             frame,
             finished: std::time::Instant::now(),
             stream,
@@ -1245,8 +1255,12 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
             } else {
                 LOG.note("a render failed: trying the frame again");
                 let failed = std::time::Instant::now();
-                // A failed render vouches for no earlier frame, so a new try checks them all.
-                let start = StreamPosition::default();
+                // Resolve holds every frame it hands over until this action returns, so a new try
+                // reads the whole trail again only where a read failed.
+                let start = match failure.keeps_frames() {
+                    true => host_stream,
+                    false => StreamPosition::default(),
+                };
                 let retried = retry(
                     failure,
                     || render_cpu_effect(&kept.effect, effect, in_args, start),
@@ -1260,6 +1274,7 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
             };
         }
         let shown = &kept.error_shown;
+        let ended = LastRender::ended(frame, stream, rendered.as_ref().err());
         let rendered = match rendered {
             Ok(()) => {
                 shown.store(false, std::sync::atomic::Ordering::Release);
@@ -1295,8 +1310,7 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
                 LOG.note(&format!("warning: the GPU didn't draw: {fault}"));
             }
         }
-        *kept.last_render.lock().unwrap_or_else(|p| p.into_inner()) =
-            LastRender::ended(frame, stream, rendered.is_ok());
+        *kept.last_render.lock().unwrap_or_else(|p| p.into_inner()) = ended;
         return rendered;
     }
     let fresh = vfx_host::CpuInstance::new(vfx_host::plugin().make, false).ok_or(kOfxStatFailed)?;
@@ -1747,17 +1761,41 @@ mod tests {
     mod stream_position {
         use super::*;
 
+        fn out_of_memory() -> RenderFailure {
+            RenderFailure::Effect(vfx_core::RenderError::OutOfMemory.into())
+        }
+
         /// The position of a render straight after one that checked everything, or failed.
-        fn straight_after(succeeded: bool) -> StreamPosition {
-            let last = LastRender::ended(100, StreamPosition::default(), succeeded);
+        fn straight_after(failure: Option<&RenderFailure>) -> StreamPosition {
+            let last = LastRender::ended(100, StreamPosition::default(), failure);
             stream_position(last, 101, std::time::Instant::now())
         }
 
         /// Frames edited before a failed render are still unchecked after it.
         #[test]
         fn failure_checks_all() {
-            assert!(straight_after(true).after_check);
-            assert!(!straight_after(false).earlier_unchanged());
+            assert!(straight_after(None).after_check);
+            assert!(!straight_after(Some(&out_of_memory())).earlier_unchanged());
+        }
+
+        /// In a stream the frames were unchanged before the draw failed.
+        #[test]
+        fn draw_failure_keeps_stream() {
+            let run: Vec<i64> = (0..12).collect();
+            let stream = *positions(&run, std::time::Duration::ZERO).last().unwrap();
+            let after = |failure: RenderFailure| {
+                let last = LastRender::ended(11, stream, Some(&failure));
+                stream_position(last, 12, std::time::Instant::now())
+            };
+            assert!(after(out_of_memory()).continues);
+            let lasting = [
+                RenderFailure::Host(kOfxStatErrMemory),
+                RenderFailure::Effect(vfx_host::CpuRenderError::Panicked),
+                RenderFailure::Effect(vfx_core::RenderError::DeviceLost.into()),
+            ];
+            for failure in lasting {
+                assert_eq!(after(failure), StreamPosition::default());
+            }
         }
 
         #[test]
