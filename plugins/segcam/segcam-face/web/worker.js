@@ -11,10 +11,13 @@ const options = { executionProviders: ["wasm"], logSeverityLevel: 3 };
 
 const sessions = new Map();
 
-async function load(name) {
+async function download(name) {
   const response = await fetch(new URL(`${name}.onnx`, import.meta.url));
   if (!response.ok) throw new Error(`${name}.onnx: HTTP ${response.status}`);
-  const model = new Uint8Array(await response.arrayBuffer());
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+async function load(name, model) {
   sessions.set(name, await ort.InferenceSession.create(model, options));
   return {};
 }
@@ -41,14 +44,25 @@ async function run({ run: name, bytes, dims, gain, offset }) {
 // ONNX Runtime's wasm build runs one session at a time.
 let last = Promise.resolve();
 
-onmessage = ({ data }) => {
-  last = last.then(async () => {
-    try {
-      const answer = data.load ? await load(data.load) : await run(data);
-      const buffers = (answer.outputs ?? []).map((output) => output.buffer);
-      postMessage({ id: data.id, answer }, buffers);
-    } catch (error) {
-      postMessage({ id: data.id, error: String(error?.message ?? error) });
-    }
-  });
+function inTurn(work) {
+  const done = last.then(work);
+  last = done.catch(() => {});
+  return done;
+}
+
+// A download takes no turn, so runs go on during a slow one.
+async function answer(data) {
+  if (!data.load) return inTurn(() => run(data));
+  const model = await download(data.load);
+  return inTurn(() => load(data.load, model));
+}
+
+onmessage = async ({ data }) => {
+  try {
+    const result = await answer(data);
+    const buffers = (result.outputs ?? []).map((output) => output.buffer);
+    postMessage({ id: data.id, answer: result }, buffers);
+  } catch (error) {
+    postMessage({ id: data.id, error: String(error?.message ?? error) });
+  }
 };
