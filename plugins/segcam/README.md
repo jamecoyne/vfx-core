@@ -94,7 +94,7 @@ During playback, Resolve skips any dropped frames to keep up, and playback can d
 export.
 
 Colour hidden under transparent pixels, such as footage under an After Effects mask, isn't analysed.
-Windows show those parts black.
+Swarm's windows show those parts black.
 
 In Resolume, settings you change while it plays reach new windows only. Windows already on screen
 keep the settings they were made with.
