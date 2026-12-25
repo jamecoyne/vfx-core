@@ -581,6 +581,12 @@ impl Video {
         time
     }
 
+    /// Plays as if `slept` had passed at once, on the GPU's decoder.
+    #[cfg(all(test, gpu_input))]
+    pub fn advance_clock(&self, slept: Duration) {
+        self.gpu.as_ref().unwrap().advance_clock(slept);
+    }
+
     /// Drops what the GPU's decoder has on the device, before the device goes.
     #[cfg(gpu_input)]
     pub fn release_device(&mut self) {

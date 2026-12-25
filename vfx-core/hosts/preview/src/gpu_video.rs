@@ -157,6 +157,13 @@ impl Decoder {
         self.shared.wake.notify_all();
     }
 
+    /// Plays as if `slept` had passed at once.
+    #[cfg(test)]
+    pub fn advance_clock(&self, slept: Duration) {
+        let mut s = self.shared.lock();
+        s.clock = s.clock.and_then(|clock| clock.checked_sub(slept));
+    }
+
     /// Why this file can't play here, once that is known.
     pub fn take_failure(&self) -> Option<DecodeError> {
         self.shared.lock().failed.take()
@@ -276,19 +283,10 @@ impl State {
                 self.clock = Some(anchor);
                 self.jumped = true;
             }
-            let played = now.saturating_duration_since(self.clock?).as_secs_f64();
-            let due = self
-                .queue
-                .iter()
-                .take_while(|f| f.run_time <= played + 1e-6);
-            let due = due.count();
-            if due == 0 {
+            self.drop_late(now);
+            if self.time_until_due(0, now)? > Duration::ZERO {
                 return None;
             }
-            // A render loop that stays behind loses the oldest.
-            let lost = due.saturating_sub(MAX_DUE);
-            self.queue.drain(..lost);
-            self.arrived += lost as u64;
         } else if self.drawn {
             return None;
         }
@@ -298,6 +296,31 @@ impl State {
         self.position = frame.time;
         self.drawn = true;
         Some(frame)
+    }
+
+    /// How long after `now` the frame at `index` of the queue is due, by a clock that is set.
+    fn time_until_due(&self, index: usize, now: Instant) -> Option<Duration> {
+        let due = self.clock? + Duration::from_secs_f64(self.queue.get(index)?.run_time);
+        Some(due.saturating_duration_since(now))
+    }
+
+    /// Drops the oldest frames while more than [`MAX_DUE`] are due, as a render loop that draws too
+    /// seldom leaves them, and returns when the next one goes. After a gap of [`MAX_LATE`] it drops
+    /// none: [`Self::take_due`] goes on from there.
+    fn drop_late(&mut self, now: Instant) -> Option<Duration> {
+        while self.playing {
+            let first = self.clock? + Duration::from_secs_f64(self.queue.front()?.run_time);
+            if now.saturating_duration_since(first) > MAX_LATE {
+                break;
+            }
+            let wait = self.time_until_due(MAX_DUE, now)?;
+            if wait > Duration::ZERO {
+                return Some(wait);
+            }
+            self.queue.pop_front();
+            self.arrived += 1;
+        }
+        None
     }
 
     /// Whether the worker should decode another frame.
@@ -370,7 +393,7 @@ impl Worker {
         let mut progress = Progress::default();
         let mut seeks = 0;
         loop {
-            let s = self.shared.lock();
+            let mut s = self.shared.lock();
             if s.stop || s.epoch != epoch {
                 return Ok(());
             }
@@ -386,8 +409,12 @@ impl Worker {
                 session.seek(target)?;
                 continue;
             }
+            let next_drop = s.drop_late(Instant::now());
             if !s.wants_frame() {
-                drop(self.shared.wake.wait(s));
+                match next_drop {
+                    Some(wait) => drop(self.shared.wake.wait_timeout(s, wait)),
+                    None => drop(self.shared.wake.wait(s)),
+                }
                 continue;
             }
             drop(s);
@@ -767,12 +794,32 @@ mod tests {
 
         #[test]
         #[ignore = "needs ffmpeg and a GPU that decodes H.264"]
-        fn long_stall_resumes_at_next_frame() {
+        fn slow_draws_keep_time() {
             let _turn = crate::test_gpu();
-            let path = clip("stall.mp4", SMALL, &["-c:v", "libx264"]);
+            let source = "testsrc2=size=640x360:rate=60:duration=8";
+            let path = clip("slow-draws.mp4", source, &["-c:v", "libx264"]);
+            let mut player = Player::open(&path);
+            let first = player.next();
+            let started = Instant::now();
+            // Long enough for a lag of a sixth of the time to pass `MAX_LATE`.
+            while started.elapsed() < Duration::from_secs(7) {
+                std::thread::sleep(Duration::from_millis(100));
+                let time = player.next() - first;
+                let late = started.elapsed().as_secs_f64() - time;
+                assert!(late.abs() < 0.1, "{late} s behind after {time} s");
+            }
+            assert!(!player.video.take_jumped());
+        }
+
+        /// The clock counts the time the computer slept.
+        #[test]
+        #[ignore = "needs ffmpeg and a GPU that decodes H.264"]
+        fn sleep_resumes_at_next_frame() {
+            let _turn = crate::test_gpu();
+            let path = clip("sleep.mp4", SMALL, &["-c:v", "libx264"]);
             let mut player = Player::open(&path);
             let shown = (0..5).map(|_| player.next()).last().unwrap();
-            std::thread::sleep(MAX_LATE + Duration::from_millis(200));
+            player.video.advance_clock(Duration::from_secs(60));
             let time = player.next();
             assert!(
                 (time - shown - 1.0 / 25.0).abs() < 1e-9,
@@ -849,9 +896,13 @@ mod tests {
             let args = ["-vf", gap, "-fps_mode", "vfr", "-c:v", "libx264"];
             let path = clip("variable.mp4", SMALL, &args);
             let mut player = Player::open(&path);
-            let times: Vec<f64> = (0..15).map(|_| player.next()).collect();
-            assert!((times[12] - 0.48).abs() < 2e-3, "{times:?}");
-            assert!((times[13] - 0.72).abs() < 2e-3, "{times:?}");
+            // The first draw is slow: played, the frames behind it would come too late.
+            player.video.seek(0.0, false).unwrap();
+            assert_eq!(player.next(), 0.0);
+            player.video.seek(0.0, true).unwrap();
+            let times: Vec<f64> = (1..15).map(|_| player.next()).collect();
+            assert!((times[11] - 0.48).abs() < 2e-3, "{times:?}");
+            assert!((times[12] - 0.72).abs() < 2e-3, "{times:?}");
         }
 
         /// Media Foundation has no reader for NUT.
