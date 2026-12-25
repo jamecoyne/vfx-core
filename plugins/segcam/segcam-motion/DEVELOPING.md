@@ -198,6 +198,18 @@ Other cases:
 - In a browser, a Swarm render that can't draw into the host's texture fails, and the page shows
   its input.
 
+### Tile memory
+
+Each instance keeps its windows' pixels in a tile atlas on the GPU (`swarm_pass.rs`).
+
+- Live renders on a device share 2 GiB of atlas, or 256 MiB in a browser.
+- An editor render can grow its own atlas to that limit, whatever the others hold.
+- After Effects renders many frames at once. Each waits until the card has room for it
+  (`tile_gate.rs`). The limit is the card's memory less 5 GiB, and at least 2 GiB.
+- A render short of room can empty the atlases of idle editor instances. They read their trail
+  again on their next render.
+- After the trail gets shorter, the atlas keeps its layers for a while, then gives them back.
+
 ### Detection and drawing
 
 Detection runs on the CPU: a connected component labeller over a grid, 192 columns by default, fed

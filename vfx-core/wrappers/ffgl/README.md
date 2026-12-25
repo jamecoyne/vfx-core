@@ -84,6 +84,8 @@ the instance goes through RAM and tries the shared path again 60 s later, once t
 finished with the old images; if it never does, they are leaked rather than waited on.
 A CPU effect's shared images are allocated once a device is shared with OpenGL. They are kept
 until the frame size changes.
+NVIDIA's OpenGL driver keeps imported memory after its memory object is deleted. So on NVIDIA the
+memory of a deleted image goes to a pool on the device, and the next image that fits uses it again.
 Headless GPU setup uses Vulkan, Metal or DX12 so wgpu leaves the host's
 OpenGL context alone. On Windows, GL draws convert the row order and alpha before
 readback and after upload; the RAM buffers already match the pipeline's canvas.
