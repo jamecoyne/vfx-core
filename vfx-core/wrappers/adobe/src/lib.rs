@@ -228,9 +228,11 @@ const SECOND_LAYER_CHECKOUT_ID: i32 = 1;
 /// Added to the ID of a CPU effect's earlier frame for each time a render has
 /// read it. After Effects hands out the pixels of each checkout once.
 const READ_AGAIN: i32 = 1 << 16;
-/// How often a render can read one earlier frame: to render, and again after a
-/// lost device, a full GPU, or a changed frame that uncovers windows.
-const READS: i32 = 4;
+/// How often a render can read one earlier frame: to render, again after it was
+/// refused GPU memory, and once more, as after a lost device. Past that it fails.
+/// After Effects pre-renders the effects below this one for each of them, so
+/// with two segcams on a layer the count weighs twice.
+const READS: i32 = 3;
 /// The same for a render with a kept effect, which also compares frames.
 const KEYED_READS: i32 = READS + 1;
 const EFFECT_LAYER_PARAM_INDEX: i32 = 0;
