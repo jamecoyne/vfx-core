@@ -48,6 +48,13 @@ pub enum DecodeError {
     Empty,
 }
 
+impl DecodeError {
+    /// AVFoundation opens a file without a device, so every error is final.
+    pub fn may_pass(&self) -> bool {
+        false
+    }
+}
+
 /// AVFoundation decodes the same for every device.
 #[derive(Clone, Copy)]
 pub struct Device;

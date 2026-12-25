@@ -1,7 +1,8 @@
 //! Video files decoded on the GPU, without a trip through RAM: pacing, looping and seeking, the same
 //! on every platform.
 //!
-//! A platform's module decodes. It has these, with the errors in its `DecodeError`:
+//! A platform's module decodes. It has these, with the errors in its `DecodeError`, whose `may_pass`
+//! says that trying again can help:
 //!
 //! - `Device`: what `Session::open` needs to know of the preview's device, from `device`.
 //! - `Session`: a file open for one device, on the worker thread. `open`, `seek` to the keyframe at
@@ -33,7 +34,8 @@ const MAX_DUE: usize = 2;
 const AHEAD: usize = 6;
 /// A frame later than this isn't caught up with: playback goes on from it, as after the computer slept.
 const MAX_LATE: Duration = Duration::from_secs(1);
-/// How often a decoder that worked may be opened again after it failed.
+/// How often a decoder may be opened again, after it worked and failed or when its device wasn't to
+/// be had.
 const MAX_REOPENS: u32 = 3;
 const REOPEN_DELAY: Duration = Duration::from_millis(200);
 
@@ -372,7 +374,7 @@ impl Worker {
                 continue;
             }
             // A driver reset reaches this device before the preview has seen its own.
-            if delivered && reopens < MAX_REOPENS {
+            if (delivered || why.may_pass()) && reopens < MAX_REOPENS {
                 reopens += 1;
                 let (position, playing) = (s.position, s.playing);
                 s.go_to(position, playing);

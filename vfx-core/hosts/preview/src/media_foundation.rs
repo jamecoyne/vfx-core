@@ -68,6 +68,16 @@ pub enum DecodeError {
     D3d11(#[from] D3d11Error),
 }
 
+impl DecodeError {
+    /// Windows can refuse a device for a moment, as while a driver resets.
+    pub fn may_pass(&self) -> bool {
+        matches!(
+            self,
+            Self::NoAdapter | Self::D3d11(D3d11Error::CreateDevice(_) | D3d11Error::DeviceReset(_))
+        )
+    }
+}
+
 /// A decoded frame in a texture shared with the preview's device.
 pub struct Picture {
     /// Which session's textures this is one of.
