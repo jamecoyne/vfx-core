@@ -129,6 +129,8 @@ without one draws in software, which is much slower.
 
 - After Effects renders each frame from scratch on an adjustment layer, on a layer that plays
   backwards, and while a detection setting, Grid width or Mirror is animated. That is much slower.
+- In After Effects, three or more segcams on one layer take very long to render, even for a single
+  frame.
 - If a frame's windows don't fit on the graphics card, After Effects fails the render with an error.
   Resolve leaves out the oldest windows and writes a line to the log. Lowering Trail frames or Swarm
   max tiles helps.
