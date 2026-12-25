@@ -503,7 +503,7 @@ conversions. Each host also has a harness that runs the effects:
 - Premiere Pro 2026 on Windows loads the same `.aex` and plays and exports segcam, but has no
   SmartFX: CPU effects get no earlier frames there, so segcam shows faces only. With `VFX_AE_KEEP=1`
   in its environment the target asks Premiere Pro for them. That is off by
-  default, because it has had little testing. Signing and notarization have never run.
+  default, because it has had little testing.
 - OpenFX frames cross through RAM. Effects can still draw on the GPU, but taking the host's GPU frames
   (Resolve's Metal extension) isn't done, and neither is an FFGL thumbnail.
 - Hosts with no target yet: TouchDesigner (a Custom TOP), and EffectCraft, whose only plugin API
