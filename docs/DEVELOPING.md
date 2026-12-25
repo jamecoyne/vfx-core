@@ -284,7 +284,7 @@ plugins/
 ## Building and running
 
 Needs Rust 1.100 or later (CI uses latest stable). The desktop preview needs
-`ffmpeg` and `ffprobe` on PATH, for video files, webcams and Record, and `ffplay` for sound. They
+`ffmpeg` 5.1 or later and `ffprobe` on PATH, for video files, webcams and Record, and `ffplay` for sound. They
 aren't bundled: get them from [ffmpeg.org](https://ffmpeg.org/download.html), `brew install ffmpeg`
 or `winget install ffmpeg`.
 macOS bundles are universal, so add the targets once:

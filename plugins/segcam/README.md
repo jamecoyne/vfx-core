@@ -134,6 +134,10 @@ without one draws in software, which is much slower.
 - If a frame's windows don't fit on the graphics card, After Effects fails the render with an error.
   Resolve leaves out the oldest windows and writes a line to the log. Lowering Trail frames or Swarm
   max tiles helps.
+- In Resolve, the first picture after a pause or a seek takes a moment, since segcam reads every
+  frame its trail needs. That way an export has the right picture from its first frame.
+- In Resolume, segcams that play at the same time share 2 GB of graphics memory for their windows.
+  Two of them at 4K can lose their oldest windows.
 - In Resolve, a keyframed detection control shortens the trail when the earlier frames don't fit the
   memory limit, as at 4K in float or with very long trails.
 - In Premiere Pro segcam gets one frame at a time, so Motion finds nothing and Swarm has no trail.
