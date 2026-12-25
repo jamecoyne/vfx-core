@@ -66,6 +66,8 @@ pub struct PlanarPass {
     picture: (u32, u32),
     target: (u32, u32),
     colour: Colour,
+    /// Goes through swscale's filters at the same size too, which smooth the chroma.
+    filtered: bool,
     layout: wgpu::BindGroupLayout,
     unscaled: OnceCell<wgpu::RenderPipeline>,
     scaled: OnceCell<Scaled>,
@@ -102,9 +104,19 @@ impl PlanarPass {
             picture,
             target,
             colour,
+            // swscale converts planar 8 bits at the same size without its filters, but not 10.
+            filtered: picture != target || colour.ten_bit,
             layout,
             unscaled: OnceCell::new(),
             scaled: OnceCell::new(),
+        }
+    }
+
+    /// As swscale converts NV12, whatever the size.
+    fn for_nv12(self) -> Self {
+        Self {
+            filtered: true,
+            ..self
         }
     }
 
@@ -116,9 +128,7 @@ impl PlanarPass {
         debug_assert_eq!((target.width, target.height), self.target);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let source = self.bind(gpu, &planes.luma, &planes.chroma);
-        // swscale converts 8 bits at the same size without its filters, but not
-        // 10.
-        if self.picture == self.target && !self.colour.ten_bit {
+        if !self.filtered {
             let pipeline = (self.unscaled)
                 .get_or_init(|| self.pipeline(gpu, "unscaled", wgpu::TextureFormat::Rgba8Unorm));
             draw_pass(&mut encoder, pipeline, &source, &target.view);
@@ -212,6 +222,67 @@ impl PlanarPass {
             multiview_mask: None,
             cache: None,
         })
+    }
+}
+
+/// NV12 frames from RAM, drawn as [`Planes`].
+pub struct Nv12Upload {
+    luma: wgpu::Texture,
+    chroma: wgpu::Texture,
+    planes: Planes,
+    pass: PlanarPass,
+}
+
+impl Nv12Upload {
+    /// For frames of `size`, which is even, drawn at that size.
+    pub fn new(gpu: &Gpu, size: (u32, u32), colour: Colour) -> Self {
+        use wgpu::TextureFormat::{R8Unorm, Rg8Unorm};
+        let plane = |width, height, format| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("video plane"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let luma = plane(size.0, size.1, R8Unorm);
+        let chroma = plane(size.0 / 2, size.1 / 2, Rg8Unorm);
+        Self {
+            planes: Planes {
+                luma: luma.create_view(&Default::default()),
+                chroma: chroma.create_view(&Default::default()),
+            },
+            luma,
+            chroma,
+            pass: PlanarPass::new(gpu, size, size, colour).for_nv12(),
+        }
+    }
+
+    /// Draws tightly packed `nv12` into `target`.
+    pub fn draw(&self, gpu: &Gpu, nv12: &[u8], target: &Frame) {
+        let size = self.luma.size();
+        let (luma, chroma) = nv12.split_at((size.width * size.height) as usize);
+        for (texture, bytes) in [(&self.luma, luma), (&self.chroma, chroma)] {
+            gpu.queue.write_texture(
+                texture.as_image_copy(),
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size.width),
+                    rows_per_image: None,
+                },
+                texture.size(),
+            );
+        }
+        self.pass.draw(gpu, &self.planes, target);
     }
 }
 

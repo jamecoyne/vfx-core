@@ -20,12 +20,14 @@ use vfx_core::cpu::{Argb, Channel};
 #[cfg(gpu_input)]
 use crate::{
     gpu_video::{self, Clip, Decoder},
-    planar::{Colour, Matrix},
+    planar::{Colour, Matrix, Nv12Upload},
 };
 
 /// Decoded frames waiting for the render loop, at most. A render loop that stays behind sits at
 /// a full queue, so this is also how many frames late it shows the picture.
 const MAX_QUEUED: usize = 2;
+/// As [`MAX_QUEUED`], for a camera: it is live, so the newest frame is the one to show.
+const MAX_QUEUED_LIVE: usize = 1;
 
 /// File extensions treated as video when dropped on the window.
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "avi", "gif", "wmv"];
@@ -274,6 +276,10 @@ pub struct Info {
     /// The colours of a file the GPU can decode, `None` for one that only ffmpeg plays here.
     #[cfg(gpu_input)]
     planar: Option<Colour>,
+    /// ffmpeg sends the frames as NV12, for [`Video::draw_oldest`] to convert, not as ARGB.
+    nv12: bool,
+    /// The values use all of 0 to 255, as in MJPEG.
+    full_range: bool,
 }
 
 impl Info {
@@ -370,13 +376,32 @@ impl Info {
                 source_size: (w, h),
                 #[cfg(gpu_input)]
                 planar: planar_colour(field),
+                nv12: false,
+                full_range: field("color_range") == Some("pc")
+                    || field("pix_fmt").is_some_and(|format| format.starts_with("yuvj")),
             });
         }
         Err(VideoError::NoCameraMode)
     }
 
-    fn pixel_count(&self) -> usize {
-        (self.size.0 * self.size.1) as usize
+    /// The colours [`Self::decode_command`] brings NV12 to. ffmpeg reads an untagged camera as
+    /// BT.601.
+    #[cfg(gpu_input)]
+    fn nv12_colour(&self) -> Colour {
+        Colour {
+            matrix: Matrix::Bt601,
+            full_range: self.full_range,
+            ten_bit: false,
+        }
+    }
+
+    /// The length of a frame's buffer, in pixels of four bytes. NV12 has 12 bits a pixel.
+    fn buffer_len(&self) -> usize {
+        let pixels = (self.size.0 * self.size.1) as usize;
+        match self.nv12 {
+            true => pixels * 3 / 8,
+            false => pixels,
+        }
     }
 
     /// The frames per pass of a process decoding from `start` seconds, if it loops. Only a pass
@@ -392,7 +417,10 @@ impl Info {
     fn decode_command(&self, start: f64, pace: Pace) -> Command {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-v", "error"]);
-        if self.file().is_some() && start > 0.0 {
+        let camera = self.file().is_none();
+        if camera {
+            cmd.args(["-fflags", "nobuffer"]);
+        } else if start > 0.0 {
             cmd.args(["-ss", &format!("{start:.3}")]);
         }
         if self.looping_pass(start, pace).is_some() {
@@ -400,20 +428,30 @@ impl Info {
         }
         let (w, h) = self.size;
         // Through RGBA first: swscale rounds YUV to ARGB differently, up to 3 levels off.
-        let filter = if self.fit {
+        let mut filter = if self.nv12 {
+            let range = if self.full_range { "pc" } else { "tv" };
+            format!("scale={w}:{h}:out_range={range}:out_color_matrix=bt601,format=nv12")
+        } else if self.fit {
             format!(
                 "format=rgba,scale={w}:{h}:force_original_aspect_ratio=decrease,\
-                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0,fps={}",
-                self.rate
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"
             )
         } else {
-            format!("scale={w}:{h},format=rgba,fps={}", self.rate)
+            format!("scale={w}:{h},format=rgba")
         };
+        // The fps filter holds each frame until the next, which a camera's can't wait for.
+        if !camera {
+            filter += &format!(",fps={}", self.rate);
+        }
         cmd.args(self.input.args()).args(["-an", "-vf"]).arg(filter);
         if pace == Pace::OneFrame {
             cmd.args(["-frames:v", "1"]);
         }
-        cmd.args(["-pix_fmt", "argb", "-f", "rawvideo", "-"])
+        if camera {
+            cmd.args(["-fps_mode", "passthrough"]);
+        }
+        let pixels = if self.nv12 { "nv12" } else { "argb" };
+        cmd.args(["-pix_fmt", pixels, "-f", "rawvideo", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -468,6 +506,18 @@ pub struct Video {
     /// Plays the file in ffmpeg's place while it can.
     #[cfg(gpu_input)]
     gpu: Option<Decoder>,
+    /// Draws a camera's NV12 frames.
+    #[cfg(gpu_input)]
+    camera: Option<CameraFrames>,
+}
+
+#[cfg(gpu_input)]
+#[derive(Default)]
+struct CameraFrames {
+    /// The frame taken last.
+    nv12: Vec<Argb<u8>>,
+    /// Made for the device at hand with its first frame.
+    upload: Option<Nv12Upload>,
 }
 
 struct DecodedFrame {
@@ -519,13 +569,20 @@ impl Video {
     }
 
     #[cfg_attr(not(gpu_input), allow(unused_variables))]
-    fn start_playing(info: Info, gpu: Option<&Gpu>) -> Result<Self, VideoError> {
+    #[cfg_attr(not(gpu_input), allow(unused_mut))]
+    fn start_playing(mut info: Info, gpu: Option<&Gpu>) -> Result<Self, VideoError> {
         #[cfg(gpu_input)]
         let decoder = gpu.and_then(|gpu| gpu_decoder(&info, gpu));
+        #[cfg(gpu_input)]
+        {
+            info.nv12 = info.file().is_none() && !info.fit && gpu.is_some_and(is_hardware);
+        }
         let video = Self {
             info,
             #[cfg(gpu_input)]
             gpu: decoder,
+            #[cfg(gpu_input)]
+            camera: None,
             state: Arc::new(Mutex::new(DecoderState {
                 generation: 0,
                 child: None,
@@ -541,7 +598,11 @@ impl Video {
                 ended: false,
             })),
         };
-        if !video.on_gpu() {
+        #[cfg(gpu_input)]
+        let decodes = video.gpu.is_some();
+        #[cfg(not(gpu_input))]
+        let decodes = false;
+        if !decodes {
             video.seek(0.0, true)?;
         }
         Ok(video)
@@ -559,7 +620,7 @@ impl Video {
     /// Whether frames come from [`Self::draw_oldest`].
     pub fn on_gpu(&self) -> bool {
         #[cfg(gpu_input)]
-        return self.gpu.is_some();
+        return self.gpu.is_some() || self.info.nv12;
         #[cfg(not(gpu_input))]
         return false;
     }
@@ -568,6 +629,17 @@ impl Video {
     /// When the GPU can't play the file, ffmpeg goes on from the same place.
     #[cfg(gpu_input)]
     pub fn draw_oldest(&mut self, gpu: &Gpu, target: &vfx_core::Frame) -> Option<f64> {
+        if self.info.nv12 {
+            let mut camera = self.camera.take().unwrap_or_default();
+            let time = self.take_waiting(&mut camera.nv12);
+            if time.is_some() {
+                let new = || Nv12Upload::new(gpu, self.info.size, self.info.nv12_colour());
+                let upload = camera.upload.get_or_insert_with(new);
+                upload.draw(gpu, bytemuck::cast_slice(&camera.nv12), target);
+            }
+            self.camera = Some(camera);
+            return time;
+        }
         let decoder = self.gpu.as_mut()?;
         let time = decoder.draw_oldest(gpu, target);
         if let Some(why) = decoder.take_failure() {
@@ -594,6 +666,9 @@ impl Video {
     /// Drops what the GPU's decoder has on the device, before the device goes.
     #[cfg(gpu_input)]
     pub fn release_device(&mut self) {
+        if let Some(camera) = &mut self.camera {
+            camera.upload = None;
+        }
         if let Some(decoder) = &mut self.gpu {
             decoder.release_device();
         }
@@ -654,7 +729,11 @@ impl Video {
 
         let generation = s.generation;
         let state = Arc::clone(&self.state);
-        let size = self.info.pixel_count();
+        let size = self.info.buffer_len();
+        let max_queued = match camera {
+            true => MAX_QUEUED_LIVE,
+            false => MAX_QUEUED,
+        };
         let (fps, duration) = (self.info.fps, self.info.duration);
         let looping_pass = self.info.looping_pass(position, pace);
         let mut pixels = s
@@ -669,12 +748,13 @@ impl Video {
                 .read_exact(bytemuck::cast_slice_mut(&mut pixels))
                 .is_ok()
             {
+                let now = Instant::now();
+                let first = *first_frame_at.get_or_insert(now);
                 if !camera {
                     // Due by the clock from the process's first frame, whatever the pass, so a
                     // loop doesn't restart the pacing; a late one goes straight on.
-                    let now = Instant::now();
                     let since_first = Duration::from_secs_f64(f64::from(frames_read) / fps);
-                    let due = *first_frame_at.get_or_insert(now) + since_first;
+                    let due = first + since_first;
                     std::thread::sleep(due.saturating_duration_since(now));
                     frames_read += 1;
                 }
@@ -682,13 +762,17 @@ impl Video {
                 if s.generation != generation {
                     return;
                 }
-                let time = (s.start + s.frames_in_pass as f64 / fps).min(duration);
+                // A camera's rate is only nominal: it may drop frames, as in low light.
+                let time = match camera {
+                    true => now.duration_since(first).as_secs_f64(),
+                    false => (s.start + s.frames_in_pass as f64 / fps).min(duration),
+                };
                 s.frames_in_pass += 1;
                 if looping_pass == Some(s.frames_in_pass) {
                     s.frames_in_pass = 0;
                 }
                 s.arrived += 1;
-                let next = if s.queue.len() == MAX_QUEUED {
+                let next = if s.queue.len() == max_queued {
                     s.queue.pop_front().map(|oldest| oldest.pixels)
                 } else {
                     s.free_buffers.pop()
@@ -706,12 +790,17 @@ impl Video {
     }
 
     /// Swaps the oldest waiting frame into `pixels`, recycling the old buffer; returns its time.
+    /// Nothing while [`Self::draw_oldest`] has the frames.
     pub fn take_oldest(&self, pixels: &mut Vec<Argb<u8>>) -> Option<f64> {
+        (!self.on_gpu()).then(|| self.take_waiting(pixels))?
+    }
+
+    fn take_waiting(&self, pixels: &mut Vec<Argb<u8>>) -> Option<f64> {
         let mut s = self.state.lock().unwrap();
         let frame = s.queue.pop_front()?;
         let old = std::mem::replace(pixels, frame.pixels);
         // A buffer from another video, of another size, would put the pipe out of step.
-        if old.len() == self.info.pixel_count() {
+        if old.len() == self.info.buffer_len() {
             s.free_buffers.push(old);
         }
         // Compared here, not where the reader wraps: that frame may be dropped from the queue.
@@ -783,6 +872,12 @@ impl Drop for Video {
             let _ = child.wait();
         }
     }
+}
+
+/// Whether `gpu` is a graphics card, not the system's software renderer.
+#[cfg(gpu_input)]
+fn is_hardware(gpu: &Gpu) -> bool {
+    gpu.device.adapter_info().device_type != wgpu::DeviceType::Cpu
 }
 
 /// The decoder that plays `info` on `gpu`, if there can be one. Only NVIDIA's
@@ -1143,6 +1238,76 @@ mod tests {
         assert_eq!(encode("variable.mp4", gap_after_12_frames), None);
     }
 
+    /// A camera's frames look as they do when ffmpeg converts them to RGBA. A still stands in for
+    /// the camera.
+    #[cfg(gpu_input)]
+    #[test]
+    #[ignore = "needs ffmpeg and a GPU"]
+    fn camera_nv12_shows_ffmpeg_colours() {
+        let (_turn, gpu) = crate::test_gpu();
+        let clip = test_clip("camera-test");
+        // As webcams send them: raw NV12, and MJPEG with twice its chroma, in full range.
+        for (format, range) in [("nv12", "tv"), ("yuvj422p", "pc")] {
+            let mut info = Info::probe(Input::File(clip.clone()), 1920).unwrap();
+            let size = info.size;
+            let raw = |filter: &str, pixels: &str| {
+                let camera = format!("format={format},setparams=range={range},");
+                Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(&clip)
+                    .args(["-vf", &(camera + filter), "-frames:v", "1"])
+                    .args(["-pix_fmt", pixels, "-f", "rawvideo", "-"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            };
+            info.input = Input::Camera("test".into(), None);
+            let filter = |info: &Info| {
+                let command = info.decode_command(0.0, Pace::Live);
+                let mut args = command.get_args().skip_while(|arg| *arg != "-vf");
+                args.nth(1).unwrap().to_str().unwrap().to_owned()
+            };
+            let expected = raw(&filter(&info), "rgba");
+            info.nv12 = true;
+            info.full_range = range == "pc";
+            let nv12 = raw(&filter(&info), "nv12");
+            assert_eq!(nv12.len(), info.buffer_len() * 4);
+            let target =
+                vfx_core::Frame::new(&gpu, size.0, size.1, wgpu::TextureFormat::Rgba8Unorm);
+            Nv12Upload::new(&gpu, size, info.nv12_colour()).draw(&gpu, &nv12, &target);
+            let shown = target.read_rgba8(&gpu);
+            let off = shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b));
+            // The halved chroma changes colours at edges, but not how bright they are.
+            let brightness = |rgba: &[u8]| -> Vec<f64> {
+                let texels = rgba.as_chunks::<4>().0.iter();
+                texels
+                    .map(|&[r, g, b, _]| {
+                        0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)
+                    })
+                    .collect()
+            };
+            let (ours, theirs) = (brightness(&shown), brightness(&expected));
+            let mean = ours
+                .iter()
+                .zip(&theirs)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f64>()
+                / ours.len() as f64;
+            assert!(
+                mean < 1.5,
+                "{format}: {mean} levels brighter or darker on average"
+            );
+            if format == "nv12" {
+                let over = off.clone().filter(|&levels| levels > 1).count();
+                let share = over as f64 / shown.len() as f64;
+                let arm = cfg!(target_arch = "aarch64");
+                let largest = off.max().unwrap();
+                assert!(largest <= 5, "nv12: {largest} levels off");
+                assert!(share < 0.02 || arm, "nv12: {share} over a level off");
+            }
+        }
+    }
+
     #[cfg(gpu_input)]
     #[test]
     fn turned_files_go_to_ffmpeg() {
@@ -1198,7 +1363,7 @@ mod tests {
         let small = Video::open(Input::File(clip), 80, None).unwrap();
         let mut pixels = Vec::new();
         for video in [&large, &small, &large, &small] {
-            let size = video.info.pixel_count();
+            let size = video.info.buffer_len();
             wait_for("a frame", || video.take_newest(&mut pixels).is_some());
             assert_eq!(pixels.len(), size);
             let free_buffers = &video.state.lock().unwrap().free_buffers;
