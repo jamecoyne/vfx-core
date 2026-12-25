@@ -7,9 +7,9 @@ packages them:
 
 | Host target | Crate | Hosts | Checked with the generic target |
 |---|---|---|---|
-| After Effects | `vfx-core/wrappers/adobe` (`vfx-ae`) | After Effects 2026 (Premiere untested) | builds and unit tests; checked in After Effects with the earlier per-effect wrappers |
-| OpenFX | `vfx-core/wrappers/ofx` (`vfx-ofx`) | DaVinci Resolve, Nuke, Natron… | VFX Preview (`plugins/vfx-chain`) and segcam Motion pass their mini host checks; Resolve 21 and Natron 2.5 were checked with the earlier wrappers |
-| FFGL | `vfx-core/wrappers/ffgl` (`vfx-ffgl`) | Resolume Avenue / Arena | VFX Preview and segcam Motion pass the mini host (GPU sharing, RAM and software GL); Avenue was checked with the earlier wrappers |
+| After Effects | `vfx-core/wrappers/adobe` (`vfx-ae`) | After Effects 2026 (Premiere Pro: see [Known gaps](#known-gaps)) | builds and unit tests; VFX Preview and segcam Motion pass their After Effects harnesses |
+| OpenFX | `vfx-core/wrappers/ofx` (`vfx-ofx`) | DaVinci Resolve, Nuke, Natron… | VFX Preview (`plugins/vfx-chain`) and segcam Motion pass their mini host checks, and segcam Motion runs in Resolve 21; Natron 2.5 was checked with the earlier wrappers |
+| FFGL | `vfx-core/wrappers/ffgl` (`vfx-ffgl`) | Resolume Avenue / Arena | VFX Preview and segcam Motion pass the mini host (GPU sharing, RAM and software GL); segcam Motion runs in Resolume Arena and Avenue |
 | Preview app | `vfx-core/hosts/preview` (`vfx-preview`) | desktop and browser (WebGPU, or WebGL2 without it) | shows any one effect, with expressions and MP4 export; the web build deploys to [GitHub Pages](https://jamecoyne.github.io/vfx-core/) |
 
 ## An effect crate
@@ -207,7 +207,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | Native only: `DeviceBuild::built`, the value built on the slot's device if the build is done. It starts no open and no build | vfx-core |
 | Native only: `device::software_draw_lock`, one lock per process for drawing on a software adapter. Hold the guard from the submit until the GPU finishes. After the timeout it returns `LockTimeout`. A hardware adapter gets `Ok(None)` | vfx-core |
 | Native only: `device::BuildUser`, one instance's handle on a `DeviceBuild`. `DeviceBuild::user` makes one; when the last one drops, a value built on a host's device is released. `DeviceBuild::user_with` also stores the instance's state, reached with `BuildUser::lock`, and releases it when the slot loses the device, without waiting for a render | vfx-core |
-| `d3d12_device_lock`: hold it while making or dropping a D3D12 device. segcam-face re-exports it and takes it around each DirectML session, so don't hold it around a call into segcam-face | vfx-core |
+| Native only: `d3d12_device_lock`: hold it while making or dropping a D3D12 device. segcam-face re-exports it and takes it around each DirectML session, so don't hold it around a call into segcam-face | vfx-core |
 | `Gpu::share`, `Gpu::shared` | vfx-core |
 | `Gpu::unshare` (a host whose device was lost stops sharing it before dropping it, which D3D12 needs to offer the adapter again) | vfx-core |
 | `Gpu::memory_hints` (allocator block sizes for a device a host or effect opens) | vfx-core |
@@ -230,8 +230,8 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `by_rows` (a frame in row bands over a work queue) | vfx-host |
 
 A target implements `FrameSource` for its frames. It fills a `Context` for each render. It keeps a
-`CpuInstance` if it keeps effects, and it lays out parameters with `controls::layout`. The browser
-items (`share`, `shared`) are the only parts that depend on the platform.
+`CpuInstance` if it keeps effects, and it lays out parameters with `controls::layout`. The rows
+marked native only aren't in the browser build.
 
 ## Layout
 
@@ -474,7 +474,7 @@ conversions. Each host also has a harness that runs the effects:
     and the frame renders once more. An instance goes back into the pool only after a render without
     errors.
   - OpenFX tries a CPU effect's frame again for up to 10 seconds if an export may write it. It does so
-    after a GPU error, a timeout, or when the host is out of memory. If no try succeeds, later
+    after a GPU error, a timeout, or when the graphics card or the host is out of memory. If no try succeeds, later
     failures aren't tried again until a render succeeds.
   - If the frame fails again, the render fails. OpenFX returns `kOfxStatFailed` and shows one
     error through the message suite. After Effects returns an error code.

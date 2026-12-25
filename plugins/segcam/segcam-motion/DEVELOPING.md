@@ -153,11 +153,11 @@ shares. When the device is lost, the slot drops it and opens a new one.
 
 While there is no device, as the first one opens or after a loss:
 
-- A Swarm render returns a `RenderError` instead of a frame.
+- A render returns a `RenderError` instead of a frame.
 - Live hosts show their input.
-- Editors (OpenFX, After Effects) wait for the device, up to 30 s, and render the frame
-  again. Resolve's playback does this too once it has dropped frames. So an export and playback
-  draw every frame.
+- Editors (OpenFX, After Effects) wait for the device and render the frame again. The wait is up
+  to 30 s in segcam, then once more in the plugin, for up to 30 s of backoff and 30 s for the
+  open. Resolve's playback waits too once it has dropped frames. So an export and playback draw every frame.
 - If that wait times out, later renders fail right away. They don't wait again until a device is
   back.
 
@@ -190,14 +190,14 @@ Other cases:
   models that keep failing to load are retried on the same delays.
 - Face models on the CPU are released when a D3D12 device is lost, if the CPU was picked while a
   DirectML adapter was timed. The reload times the devices again, since the card may be free.
-- A Swarm render fails when no device opens at all, and with `RenderError::OutOfMemory` for a
-  canvas larger than the device supports.
+- A render fails when no device opens at all, and with `RenderError::OutOfMemory` for a canvas
+  larger than the device supports.
 - A full tile atlas gives up the oldest frames' windows, and the report says so. The first
   editor render that gives windows up writes one line to the log. After Effects fails such a render,
-  since an export must not leave windows out. OpenFX shows a message for a render that may be
-  exported, and again only after a minute without such a frame.
-- In a browser, a Swarm render that can't draw into the host's texture fails, and the page shows
-  its input.
+  since an export must not leave windows out. OpenFX writes a line to the log for each such
+  render that may be exported.
+- In a browser, a render that can't draw into the host's texture fails, and the page shows its
+  input.
 
 ### Tile memory
 
