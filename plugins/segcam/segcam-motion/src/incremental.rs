@@ -188,6 +188,10 @@ impl SlowRun {
     /// a seek.
     const SETTLED: u32 = 3;
 
+    /// The kept frames each render checks at least, while others still wait to be read. An edit to
+    /// the whole clip shows in any of them.
+    const CHECKS: usize = 2;
+
     /// The most renders in a row that are part of a stream. More are playback, which people pause
     /// to edit.
     const MOST_STREAMED: u32 = 8;
@@ -563,10 +567,13 @@ impl IncrementalRenderer {
         if exact && source.many_at_once() && !cfg!(target_arch = "wasm32") {
             return self.render_beside_others(s, texture, source, count, number, out);
         }
+        let slow_run = self.slow_run;
         self.render_once(s, texture, source, count, number, out)?;
         // A frame that changed since the last render may uncover windows whose room went, after
         // this render chose the frames to read. The second render cuts them again.
         if exact && self.atlas.shows_freed() {
+            // Drawing the frame again is no new render of the run.
+            self.slow_run = slow_run;
             self.render_once(s, texture, source, count, number, out)?;
         }
         Ok(())
@@ -848,6 +855,7 @@ impl IncrementalRenderer {
                     true => budget,
                     false => budget.saturating_mul(2),
                 };
+                let least_checks = if slow_run { SlowRun::CHECKS } else { 0 };
                 let reads = Self::budgeted_reads(
                     rebuild,
                     &unverified,
@@ -855,7 +863,7 @@ impl IncrementalRenderer {
                     &analysis_inputs,
                     &ahead,
                     number,
-                    (budget, most_inputs),
+                    (budget, most_inputs, least_checks),
                 );
                 (checks, deferred) = (reads.checks, reads.deferred);
                 reads.read
@@ -1117,6 +1125,10 @@ impl IncrementalRenderer {
                 if let Some(analysis) = parts.analysis {
                     kept.record.analysis = Some(analysis);
                     kept.stale = false;
+                    // As in `analyse_frame`.
+                    kept.record.tiles = None;
+                    self.atlas.frames.remove(&analysed.number);
+                    self.atlas.cut.remove(&analysed.number);
                 }
                 if let Some(tiles) = parts.tiles {
                     let tiles = &kept.record.tiles.insert(tiles).tiles;
@@ -1406,6 +1418,10 @@ impl IncrementalRenderer {
         if let Some(analysis) = analysed.analysis {
             kept.record.analysis = Some(analysis);
             kept.stale = false;
+            // Those of the analysis before, which Swarm would take for this one's.
+            kept.record.tiles = None;
+            self.atlas.frames.remove(&frame);
+            self.atlas.cut.remove(&frame);
         }
         let Some(tiles) = analysed.tiles else {
             return false;
@@ -1993,7 +2009,8 @@ impl IncrementalRenderer {
 
     /// The frames a render of `number` reads under a budget of `budget` earlier
     /// frames: the newest of `analysis_inputs`, up to `most_inputs`, then `ahead`,
-    /// then the oldest of `rebuild` and `unverified`, then the first of `verified`.
+    /// then the oldest of `rebuild` and `unverified`, then the first of `verified`. The reads after
+    /// the analysis inputs leave room for `least_checks` of `verified`.
     fn budgeted_reads(
         rebuild: BTreeSet<i64>,
         unverified: &BTreeSet<i64>,
@@ -2001,7 +2018,7 @@ impl IncrementalRenderer {
         analysis_inputs: &BTreeSet<i64>,
         ahead: &BTreeSet<i64>,
         number: i64,
-        (budget, most_inputs): (usize, usize),
+        (budget, most_inputs, least_checks): (usize, usize, usize),
     ) -> BudgetedReads {
         let analysis_inputs: BTreeSet<i64> = analysis_inputs
             .iter()
@@ -2020,7 +2037,8 @@ impl IncrementalRenderer {
             .chain(rest)
             .copied()
             .filter(|&f| f != number);
-        let mut read: BTreeSet<i64> = oldest.by_ref().take(budget).collect();
+        let least_checks = (least_checks.min(verified.len())).min(budget - analysis_inputs.len());
+        let mut read: BTreeSet<i64> = oldest.by_ref().take(budget - least_checks).collect();
         let deferred = oldest.filter(|f| rebuild.contains(f)).collect();
         let room = budget - read.len();
         read.extend(verified.iter().take(room));
@@ -5301,6 +5319,21 @@ mod tests {
             assert!(differing.iter().all(|&n| n < 36), "{differing:?}");
         }
 
+        /// The trail still fills up from the In point, and takes all reads, when everything moving
+        /// goes.
+        #[test]
+        fn filling_trail_notices_edit() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 30..33 {
+                slow(&mut state, &frames, n);
+            }
+            let still = frames[0].clone();
+            frames.fill(still);
+            assert!(slow(&mut state, &frames, 33) == fresh(&frames, 33));
+        }
+
         /// Everything moving is gone after the edit, so any window is an old one.
         #[test]
         fn edit_drops_kept_windows() {
@@ -5440,6 +5473,32 @@ mod tests {
                 assert!(slow(&mut played, &frames, n) == kept_nothing, "at {n}");
             }
         }
+    }
+
+    /// Overlay analyses its frame again after the edit, and cuts no tiles for it.
+    #[test]
+    fn overlay_analysis_drops_old_tiles() {
+        let _lock = gpu_test_lock();
+        let swarm = RenderSettings {
+            background_frames: 2,
+            ..swarm_settings()
+        };
+        let overlay = RenderSettings {
+            mode: OutputMode::Overlay,
+            ..swarm
+        };
+        let mut frames = crossing();
+        let (last, budget) = (frames.len() - 1, frames.len());
+        let mut state = renderer();
+        render_budgeted(&mut state, &swarm, &frames, last, budget);
+        render_budgeted(&mut state, &overlay, &frames, last, budget);
+        // Nothing moves in the last frame now.
+        let still = frames[last].clone();
+        frames[last - 2..last].fill(still);
+        render_budgeted(&mut state, &overlay, &frames, last, budget);
+        let kept = render_budgeted(&mut state, &swarm, &frames, last, budget).pixels;
+        let fresh = render_budgeted(&mut renderer(), &swarm, &frames, last, budget).pixels;
+        assert!(kept == fresh);
     }
 
     /// Renders of a stream, after a settled pause, an edit to earlier frames
@@ -6263,6 +6322,42 @@ mod tests {
                 assert!(state.atlas.freed.contains(&0), "frame 0 kept its room");
                 frames[1] = bright(&[]);
                 assert!(matches_roomy(&mut state, &frames), "frame 0 is missing");
+            }
+
+            /// Frame 3 is drawn twice, because the edit before it uncovers frame 0.
+            #[test]
+            fn second_draw_keeps_slow_run() {
+                let _lock = gpu_test_lock();
+                let (slot_context, dev) = test_device();
+                let mut state = small_atlas(slot_context, &dev, 2);
+                let mut frames = [
+                    bright(&[COVERED]),
+                    bright(&[COVER]),
+                    bright(&BESIDE[1..]),
+                    bright(&BESIDE[1..]),
+                ];
+                let render = |state: &mut IncrementalRenderer, frames: &[Vec<Argb<u8>>]| {
+                    let (s, count) = (bright_windows(), frames.len());
+                    let mut source = Steps {
+                        frames,
+                        fixed: false,
+                        budget: Some(count),
+                        exported: true,
+                    };
+                    let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+                    let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+                    let rendered =
+                        state.render_frame(&s, &mut source, count, count as i64 - 1, out);
+                    rendered.unwrap();
+                };
+                for n in 1..frames.len() {
+                    render(&mut state, &frames[..n]);
+                }
+                assert!(state.atlas.freed.contains(&0), "frame 0 kept its room");
+                frames[1] = bright(&[]);
+                render(&mut state, &frames);
+                assert!(state.atlas.frames.contains_key(&0), "frame 0 is missing");
+                assert_eq!(state.slow_run.renders, 4);
             }
 
             /// Frame 0 gave its room up, and the marks still match a roomy atlas's, before the
