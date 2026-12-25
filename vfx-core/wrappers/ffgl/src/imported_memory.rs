@@ -7,6 +7,7 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use ash::{khr, vk};
 use vfx_core::DeviceFaults;
@@ -27,6 +28,8 @@ struct Allocation {
     handle: OwnedHandle,
     /// The OpenGL memory object, once imported, and the context it belongs to.
     import: Option<(u32, usize)>,
+    /// When its last image went.
+    released: Instant,
     device: ash::Device,
 }
 
@@ -49,13 +52,38 @@ pub struct Request {
     pub context: Option<usize>,
 }
 
-/// The imported memory of one device that no image uses.
+#[derive(Default)]
+struct Pool {
+    /// The imported memory no image uses.
+    free: Vec<Allocation>,
+    /// The context of each image's imported memory.
+    in_use: Vec<usize>,
+}
+
+/// The imported memory of one device.
 #[derive(Clone, Default)]
-pub struct MemoryPool(Arc<Mutex<Vec<Allocation>>>);
+pub struct MemoryPool(Arc<Mutex<Pool>>);
 
 impl MemoryPool {
-    fn lock(&self) -> MutexGuard<'_, Vec<Allocation>> {
+    /// How long memory stays free before its context counts as abandoned.
+    const ABANDONED_AFTER: Duration = Duration::from_secs(300);
+
+    fn lock(&self) -> MutexGuard<'_, Pool> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Frees memory of contexts without an image, long after their last one went, while another
+    /// context has images. A host that replaced its context never asks for the old one's memory.
+    /// In a context that lives on, the driver would keep what was imported, so the wait is long.
+    pub fn free_abandoned(&self) {
+        let Pool { free, in_use } = &mut *self.lock();
+        if in_use.is_empty() {
+            return;
+        }
+        free.retain(|a| {
+            a.released.elapsed() < Self::ABANDONED_AFTER
+                || (a.import).is_none_or(|(_, context)| in_use.contains(&context))
+        });
     }
 
     /// The smallest free memory that fits `request`, or a new allocation.
@@ -88,7 +116,7 @@ impl MemoryPool {
     /// can get the address of one that was deleted, and then has none of its objects.
     fn take(&self, request: &Request, is_object: impl Fn(u32) -> bool) -> Option<Allocation> {
         let context = request.context.filter(|_| !request.dedicated)?;
-        let mut free = self.lock();
+        let Pool { free, in_use } = &mut *self.lock();
         let gone = |a: &Allocation| {
             (a.import).is_some_and(|(name, imported_in)| imported_in == context && !is_object(name))
         };
@@ -104,6 +132,7 @@ impl MemoryPool {
         let (smallest, _) = (free.iter().enumerate())
             .filter(|(_, a)| fits(a))
             .min_by_key(|(_, a)| a.bytes)?;
+        in_use.push(context);
         Some(free.swap_remove(smallest))
     }
 }
@@ -164,6 +193,7 @@ fn export(
         // SAFETY: the call returned a new handle that this process owns.
         handle: unsafe { OwnedHandle::from_raw_handle(handle as *mut _) },
         import: None,
+        released: Instant::now(),
         device: device.clone(),
     })
 }
@@ -212,7 +242,9 @@ impl ImageMemory {
                 gl::glDeleteMemoryObjectsEXT(1, &object);
                 return Err(e);
             }
-            allocation.import = Some((object, gl::current_context()));
+            let context = gl::current_context();
+            allocation.import = Some((object, context));
+            self.pool.lock().in_use.push(context);
             static IMPORTS: AtomicU32 = AtomicU32::new(0);
             LOG.note(&format!(
                 "OpenGL imports of shared memory: {}, the last of {} MB",
@@ -245,8 +277,17 @@ impl ImageMemory {
 
 impl Drop for ImageMemory {
     fn drop(&mut self) {
-        if self.reusable() {
-            self.pool.lock().extend(self.allocation.take());
+        let Some((_, context)) = self.allocation().import else {
+            return;
+        };
+        let reusable = self.reusable();
+        let mut pool = self.pool.lock();
+        if let Some(i) = pool.in_use.iter().position(|&used| used == context) {
+            pool.in_use.swap_remove(i);
+        }
+        if reusable && let Some(mut allocation) = self.allocation.take() {
+            allocation.released = Instant::now();
+            pool.free.push(allocation);
         }
     }
 }
@@ -271,6 +312,7 @@ mod tests {
             dedicated: false,
             handle: file.into(),
             import: Some((name, CONTEXT)),
+            released: Instant::now(),
             device,
         }
     }
@@ -291,20 +333,66 @@ mod tests {
     #[test]
     fn take_picks_smallest_fit() {
         let pool = MemoryPool::default();
-        pool.lock()
-            .extend([imported(1, 40), imported(2, 10), imported(3, 20)]);
+        (pool.lock().free).extend([imported(1, 40), imported(2, 10), imported(3, 20)]);
         let taken = pool.take(&request(15), |_| true).expect("two fit");
         assert_eq!(taken.bytes, 20);
-        assert_eq!(pool.lock().len(), 2);
+        assert_eq!(pool.lock().free.len(), 2);
     }
 
     /// A new context got the address of a deleted one and has an object 1 of its own.
     #[test]
     fn take_drops_memory_of_replaced_context() {
         let pool = MemoryPool::default();
-        pool.lock().extend([imported(1, 10), imported(2, 40)]);
+        (pool.lock().free).extend([imported(1, 10), imported(2, 40)]);
         assert!(pool.take(&request(10), |name| name == 1).is_none());
-        assert!(pool.lock().is_empty());
+        assert!(pool.lock().free.is_empty());
+    }
+
+    /// How many allocations of [`CONTEXT`] stay after `free_for`, while images are in `in_use`.
+    fn left_after(free_for: Duration, in_use: &[usize]) -> usize {
+        let pool = MemoryPool::default();
+        let mut allocation = imported(1, 10);
+        let released = Instant::now().checked_sub(free_for);
+        allocation.released = released.expect("the PC was on for a while");
+        pool.lock().free.push(allocation);
+        pool.lock().in_use.extend(in_use);
+        pool.free_abandoned();
+        let left = pool.lock().free.len();
+        left
+    }
+
+    const OTHER: usize = 2;
+
+    #[test]
+    fn abandoned_context_loses_memory() {
+        assert_eq!(left_after(MemoryPool::ABANDONED_AFTER, &[OTHER]), 0);
+    }
+
+    #[test]
+    fn context_with_images_keeps_memory() {
+        assert_eq!(
+            left_after(MemoryPool::ABANDONED_AFTER, &[OTHER, CONTEXT]),
+            1
+        );
+    }
+
+    #[test]
+    fn recent_memory_stays() {
+        assert_eq!(left_after(MemoryPool::ABANDONED_AFTER / 2, &[OTHER]), 1);
+    }
+
+    /// The effect was removed from the show and may come back.
+    #[test]
+    fn only_context_keeps_memory() {
+        assert_eq!(left_after(MemoryPool::ABANDONED_AFTER, &[]), 1);
+    }
+
+    #[test]
+    fn taken_memory_counts_as_in_use() {
+        let pool = MemoryPool::default();
+        pool.lock().free.push(imported(1, 10));
+        assert!(pool.take(&request(10), |_| true).is_some());
+        assert_eq!(pool.lock().in_use, [CONTEXT]);
     }
 
     #[test]

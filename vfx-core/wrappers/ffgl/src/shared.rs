@@ -1443,6 +1443,9 @@ impl InteropSlot {
     pub unsafe fn ready(&mut self, size: (u32, u32)) -> Option<&Interop> {
         self.inject_loss();
         self.check_device();
+        if let Some(interop) = &self.current {
+            interop.device.memory.free_abandoned();
+        }
         if let Some(hung) = self.hung.take() {
             if hung.gpu_is_idle() {
                 // SAFETY: the context is current and the GPU has finished.
