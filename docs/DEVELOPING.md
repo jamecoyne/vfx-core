@@ -167,6 +167,12 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `FrameOut::with_pixels` and `GpuFrame::write`: an effect that draws in RAM uses them to upload its pixels into a texture output | vfx-core |
 | `FrameIn`, the `input` of `CpuEffect::render`: `Pixels`, or `Texture` with the frame on the shared device, whose pixels the host then reads only when the effect asks | vfx-core |
 | `CpuEffect::report`, `Report`, `Reading` (where the last render's work ran and what it found; default empty) | vfx-core |
+| `Report::atlas_bytes`: the GPU memory the effect's tile atlas holds | vfx-core |
+| `Report::atlas_hint`: a sentence on what to change so that the tile atlas needs less room | vfx-core |
+| `FrameSource::fixed` (whether the frame at a number can't have changed since it was last read; default `false`) | vfx-core |
+| `FrameSource::many_at_once` (the host renders many frames at once, so an effect may make some wait for GPU memory; default `false`) | vfx-core |
+| Native only: `device::memory`, the memory of a device's card, or `None` where the backend doesn't tell | vfx-core |
+| Native only: `DeviceSlot::last_device_id`, the id of the newest device, the host's included, or 0 before the first | vfx-core |
 | `Report::incomplete`: the last render drew less than its time and values ask for. Work it needs hasn't finished yet. A host that skips unchanged renders doesn't skip them after it, up to a bound | vfx-core |
 | `CpuEffect::device_lost`, `CpuInstance::device_lost` (the host's shared device was lost: the effect lets go of everything on it, so the host can open a new one; default does nothing) | vfx-core |
 | `Context`: `time`, `frame`, `scale`, `premultiplied` | vfx-core |
@@ -205,7 +211,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `contract::check` and `Clip` (a kept render equals a fresh one; under a fetch budget, in order, and after a jump within `held_catch_up_renders` for a held frame and `stream_catch_up_renders` for a stream) | vfx-host |
 | `CpuInstance` and `CpuRenderError` (one kept effect per host instance) | vfx-host |
 | `try_device`: the core slot's device for a live render, never blocks. `pipeline::render_for_editor`: a GPU effect's render in an editor, which waits for a device. `pool_key`. `release_own_device`, which a target calls after it shares a device | vfx-host |
-| `pipeline::run` returns a `Result` and fails on a validation error in its own calls (`pipeline::checked`). `pipeline::evict_lost` | vfx-host |
+| `pipeline::run` returns a `Result`. It fails on a panic or a wgpu error (`pipeline::checked`), and takes how long to wait for the software draw lock. `pipeline::evict_lost` | vfx-host |
 | `remove_d3d12_device` and `RemoveDeviceError`: removes a D3D12 device through D3D12's own call, for device loss tests | vfx-host |
 | `wait_for_next_device` and `NextDevice`: an editor waits for the slot's next device after a render failed because there was none. Once a wait has timed out, later renders don't wait again until a device is back | vfx-host |
 | `CpuInstance::frames_held` | vfx-host |
