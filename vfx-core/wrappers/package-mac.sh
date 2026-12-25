@@ -210,6 +210,7 @@ for crate in "${crates[@]}"; do
   fi
 done
 identity "$lead"
+macos_minimum="$(plutil -extract LSMinimumSystemVersion raw "$out/$PLUGIN_FILE.bundle/Contents/Info.plist")"
 mkdir -p "$work/resources"
 printf '%s\n' "$PLUGIN_NAME for DaVinci Resolve, Resolume and After Effects. Installed apps are already selected." \
   >"$work/resources/welcome.txt"
@@ -218,6 +219,7 @@ cat >"$work/distribution.xml" <<XML
 <installer-gui-script minSpecVersion="2">
   <title>$PLUGIN_NAME</title>
   <welcome file="welcome.txt" mime-type="text/plain"/>
+  <allowed-os-versions><os-version min="$macos_minimum"/></allowed-os-versions>
   <options customize="always" require-scripts="false" hostArchitectures="arm64,x86_64"/>
   <domains enable_localSystem="true"/>
   <choices-outline>
