@@ -12,24 +12,35 @@ use js_sys::{Array, Float32Array, Function, Object, Promise, Reflect, Uint8Array
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{ErrorEvent, MessageEvent, Window, Worker, WorkerOptions, WorkerType};
+use web_time::Instant;
 
 use crate::{Body, Face, Kind, Parts, Segment, mesh, picodet, push_face, yunet};
 
 /// The worker's script, relative to the page.
 const WORKER_SCRIPT: &str = "segcam-face/worker.js";
 
-/// How long the worker may take over a load, whose downloads can be slow.
-const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a load may go without a byte arriving, or take to set up its model.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the worker may take over one run of a model.
 const RUN_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Why the models don't run in this browser, in the browser's words.
+/// Why the models don't run, in the browser's words.
 #[derive(Debug)]
-pub struct WebError(String);
+pub enum WebError {
+    /// A file didn't arrive. Another load may get it.
+    Download(String),
+    /// The worker took too long over a run.
+    Silent,
+    /// This browser can't run them.
+    Unusable(String),
+}
 
 impl fmt::Display for WebError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Download(message) | Self::Unusable(message) => f.write_str(message),
+            Self::Silent => f.write_str("the face worker stopped answering"),
+        }
     }
 }
 
@@ -39,12 +50,31 @@ impl From<JsValue> for WebError {
     fn from(error: JsValue) -> Self {
         let message = Reflect::get(&error, &"message".into()).ok();
         let text = error.as_string().or_else(|| message?.as_string());
-        Self(text.unwrap_or_else(|| format!("{error:?}")))
+        Self::Unusable(text.unwrap_or_else(|| format!("{error:?}")))
     }
 }
 
 fn window() -> Result<Window, WebError> {
-    web_sys::window().ok_or_else(|| WebError("no window".into()))
+    web_sys::window().ok_or_else(|| WebError::Unusable("no window".into()))
+}
+
+fn property(of: &JsValue, name: &str) -> JsValue {
+    Reflect::get(of, &name.into()).unwrap_or_default()
+}
+
+/// The error in the worker's `{ error, download }`, or in the event of a worker that broke.
+fn failure(of: &JsValue) -> WebError {
+    if let Some(error) = property(of, "error").as_string() {
+        return match property(of, "download").is_truthy() {
+            true => WebError::Download(error),
+            false => WebError::Unusable(error),
+        };
+    }
+    // A script that didn't arrive gives an event without a message.
+    match property(of, "message").as_string() {
+        Some(message) if !message.is_empty() => WebError::Unusable(message),
+        _ => WebError::Download("the face worker didn't start".into()),
+    }
 }
 
 /// A promise that resolves with `undefined` after `time`, and its timer's handle.
@@ -114,10 +144,19 @@ struct Outputs {
     time: Duration,
 }
 
-/// The requests a worker hasn't answered, by their ID: what resolves and what rejects each.
-type Calls = Rc<RefCell<HashMap<u32, (Function, Function)>>>;
+/// A request the worker hasn't answered.
+struct Call {
+    /// Takes the worker's message, or an `ErrorEvent` when the worker broke.
+    resolve: Function,
+    /// When it was posted, or last reported progress.
+    heard: Instant,
+}
 
-/// A worker that answers each posted `{ id, ... }` with `{ id, answer }` or `{ id, error }`.
+/// The requests a worker hasn't answered, by their ID.
+type Calls = Rc<RefCell<HashMap<u32, Call>>>;
+
+/// A worker that answers each posted `{ id, ... }` with `{ id, answer }` or
+/// `{ id, error, download }`, after any number of `{ id, progress }`.
 struct FaceWorker {
     worker: Worker,
     calls: Calls,
@@ -135,27 +174,23 @@ impl FaceWorker {
         let waiting = Rc::clone(&calls);
         let on_message = Closure::<dyn FnMut(_)>::new(move |event: MessageEvent| {
             let data = event.data();
-            let property = |name: &str| Reflect::get(&data, &name.into()).unwrap_or_default();
-            let id = property("id").as_f64().unwrap_or_default() as u32;
-            let Some((resolve, reject)) = waiting.borrow_mut().remove(&id) else {
+            let id = property(&data, "id").as_f64().unwrap_or_default() as u32;
+            if !property(&data, "progress").is_undefined() {
+                if let Some(call) = waiting.borrow_mut().get_mut(&id) {
+                    call.heard = Instant::now();
+                }
                 return;
-            };
-            let error = property("error");
-            let _ = if error.is_undefined() {
-                resolve.call1(&JsValue::NULL, &property("answer"))
-            } else {
-                reject.call1(&JsValue::NULL, &error)
-            };
+            }
+            let answered = waiting.borrow_mut().remove(&id);
+            if let Some(call) = answered {
+                let _ = call.resolve.call1(&JsValue::NULL, &data);
+            }
         });
         let waiting = Rc::clone(&calls);
         let on_error = Closure::<dyn FnMut(_)>::new(move |event: ErrorEvent| {
             event.prevent_default();
-            // A script that didn't load gives an event without a message.
-            let message = Reflect::get(&event, &"message".into()).unwrap_or_default();
-            let message = message.as_string().filter(|message| !message.is_empty());
-            let message = message.unwrap_or_else(|| "the face worker didn't start".into());
-            for (_, (_, reject)) in waiting.take() {
-                let _ = reject.call1(&JsValue::NULL, &message.as_str().into());
+            for (_, call) in waiting.take() {
+                let _ = call.resolve.call1(&JsValue::NULL, &event);
             }
         });
         worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -170,6 +205,7 @@ impl FaceWorker {
     }
 
     /// Posts `request`, moving the buffers in `transfer` to the worker, and returns its answer.
+    /// It fails when the worker is silent for `timeout`.
     async fn call<const N: usize>(
         &self,
         request: [(&str, JsValue); N],
@@ -182,23 +218,41 @@ impl FaceWorker {
         for (name, value) in request.into_iter().chain([("id", id.into())]) {
             Reflect::set(&message, &name.into(), &value)?;
         }
-        let answer = Promise::new(&mut |resolve, reject| {
-            self.calls.borrow_mut().insert(id, (resolve, reject));
+        let answer = Promise::new(&mut |resolve, _| {
+            let heard = Instant::now();
+            self.calls.borrow_mut().insert(id, Call { resolve, heard });
         });
         let window = window()?;
-        let (expiry, handle) = timer(&window, timeout)?;
         self.worker.post_message_with_transfer(&message, transfer)?;
-        let answer = JsFuture::from(Promise::race(&Array::of2(&answer, &expiry))).await;
-        window.clear_timeout_with_handle(handle);
-        if self.calls.borrow_mut().remove(&id).is_some() {
-            return Err(WebError("the face worker stopped answering".into()));
+        let mut wait = timeout;
+        let answer = loop {
+            let (expiry, handle) = timer(&window, wait)?;
+            let first = JsFuture::from(Promise::race(&Array::of2(&answer, &expiry))).await;
+            window.clear_timeout_with_handle(handle);
+            let mut calls = self.calls.borrow_mut();
+            let Some(call) = calls.get(&id) else {
+                break first?;
+            };
+            wait = timeout.saturating_sub(call.heard.elapsed());
+            if wait.is_zero() {
+                calls.remove(&id);
+                return Err(WebError::Silent);
+            }
+        };
+        let result = property(&answer, "answer");
+        if result.is_undefined() {
+            return Err(failure(&answer));
         }
-        Ok(answer?)
+        Ok(result)
     }
 
     async fn load(&self, model: &Model) -> Result<(), WebError> {
         let request = [("load", model.file.into())];
-        self.call(request, &Array::new(), LOAD_TIMEOUT).await?;
+        let loaded = self.call(request, &Array::new(), LOAD_TIMEOUT).await;
+        loaded.map_err(|error| match error {
+            WebError::Silent => WebError::Download(format!("{} stopped arriving", model.file)),
+            error => error,
+        })?;
         // The first run is slower than the rest.
         let bytes = vec![0; model.dims.iter().product()];
         self.run(model, &bytes).await?;
@@ -330,7 +384,7 @@ impl WebSegmenter {
         let mut maps: [&[f32]; 12] = [&[]; 12];
         for (map, name) in maps.iter_mut().zip(yunet::OUTPUTS) {
             let output = outputs.maps.iter().find(|(output, _)| output == name);
-            let missing = || WebError(format!("YuNet has no output {name}"));
+            let missing = || WebError::Unusable(format!("YuNet has no output {name}"));
             *map = &output.ok_or_else(missing)?.1;
         }
         let scale = yunet::scale(size.0, size.1);
@@ -352,7 +406,7 @@ impl WebSegmenter {
     ) -> Result<Option<Vec<(f64, f64)>>, WebError> {
         let outputs = self.worker.run(&FACE_MESH, bytes).await?;
         let [(_, points), (_, presence), ..] = outputs.maps.as_slice() else {
-            return Err(WebError("Face Mesh has too few outputs".into()));
+            return Err(WebError::Unusable("Face Mesh has too few outputs".into()));
         };
         let presence = presence.first().copied().unwrap_or(f32::MIN);
         Ok(mesh::landmarks_from(points, presence, crop, size))
@@ -362,7 +416,7 @@ impl WebSegmenter {
         let outputs = self.worker.run(&PICODET, bytes).await?;
         let maps: Vec<&[f32]> = outputs.maps.iter().map(|(_, map)| map.as_slice()).collect();
         let Some(maps) = maps.first_chunk::<8>() else {
-            return Err(WebError("PicoDet has too few outputs".into()));
+            return Err(WebError::Unusable("PicoDet has too few outputs".into()));
         };
         let bodies = picodet::bodies(
             maps,

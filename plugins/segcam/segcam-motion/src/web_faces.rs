@@ -1,6 +1,6 @@
 //! The face models of a page, which every instance on it shares. They download on the first
-//! render that wants faces, or when the page calls [`start`]. A browser that can't run them says so in its console, and
-//! segcam goes on without faces.
+//! render that wants faces, or when the page calls [`start`]. A download that fails is tried
+//! again. A browser that can't run them says so in its console, and segcam goes on without faces.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use segcam_face::web::{WebError, WebInputs, WebSegmenter};
+use vfx_core::ReopenBackoff;
 use web_time::Instant;
 
 use crate::analysed_frame::FrameCopy;
@@ -26,12 +27,57 @@ enum State {
     Failed,
 }
 
+/// PicoDet's load, which the loaded models start when bodies are first wanted.
+#[derive(Clone, Copy, PartialEq)]
+enum Bodies {
+    Unloaded,
+    Loading,
+    Failed,
+}
+
+/// When a download that failed may be tried again.
+#[derive(Default)]
+struct Retry {
+    at: Option<Instant>,
+    backoff: ReopenBackoff,
+}
+
+impl Retry {
+    fn is_due(&self) -> bool {
+        self.at.is_none_or(|at| Instant::now() >= at)
+    }
+
+    /// Notes a failed download of `what`, and says when the next one is.
+    fn failed(&mut self, what: &str, error: &WebError) {
+        let delay = self.backoff.next_delay();
+        self.at = Some(Instant::now() + delay);
+        let next = format!(
+            "couldn't download {what}, trying again in {} s",
+            delay.as_secs()
+        );
+        warn(&next, error);
+    }
+}
+
 thread_local! {
     static STATE: RefCell<State> = const { RefCell::new(State::Unloaded) };
+    static RETRY: RefCell<Retry> = RefCell::default();
     static HELD: Cell<bool> = const { Cell::new(false) };
-    /// Whether PicoDet's load was started. It stays set after one that failed.
-    static BODIES_STARTED: Cell<bool> = const { Cell::new(false) };
-    static BODIES_FAILED: Cell<bool> = const { Cell::new(false) };
+    static BODIES: Cell<Bodies> = const { Cell::new(Bodies::Unloaded) };
+    static BODIES_RETRY: RefCell<Retry> = RefCell::default();
+    /// The parts the last render wanted.
+    static WANTED: Cell<FaceParts> = Cell::default();
+}
+
+/// Notes the `parts` a render wants. A part switched on ends the wait after a failed download.
+pub(crate) fn note_wanted(parts: FaceParts) {
+    let before = WANTED.replace(parts);
+    let faces = |parts: FaceParts| [parts.face, parts.eyes, parts.mouth, parts.body];
+    let switched_on = (faces(parts).iter().zip(faces(before))).any(|(on, was)| *on && !was);
+    if switched_on {
+        RETRY.take();
+        BODIES_RETRY.take();
+    }
 }
 
 /// While `held`, no load starts, and segcam draws without faces. A page holds the download
@@ -40,10 +86,11 @@ pub fn hold_load(held: bool) {
     HELD.set(held);
 }
 
-/// Starts loading YuNet and Face Mesh, once, unless [`hold_load`] holds it.
+/// Starts loading YuNet and Face Mesh if they aren't, unless [`hold_load`] holds it or a failed
+/// download waits for its next try.
 pub fn start() {
     let unloaded = STATE.with_borrow(|state| matches!(state, State::Unloaded));
-    if unloaded && !HELD.get() {
+    if unloaded && !HELD.get() && RETRY.with_borrow(Retry::is_due) {
         STATE.set(State::Loading);
         wasm_bindgen_futures::spawn_local(async {
             let started = Instant::now();
@@ -53,7 +100,13 @@ pub fn start() {
                     let ms = started.elapsed().as_millis();
                     let message = format!("segcam Motion: face models ready in {ms} ms");
                     web_sys::console::info_1(&message.into());
+                    RETRY.take();
+                    BODIES.set(Bodies::Unloaded);
                     State::Loaded(Rc::new(models), Instant::now())
+                }
+                Err(error @ WebError::Download(_)) => {
+                    RETRY.with_borrow_mut(|retry| retry.failed("the face models", &error));
+                    State::Unloaded
                 }
                 Err(error) => {
                     warn("no faces in this browser", &error);
@@ -64,7 +117,7 @@ pub fn start() {
     }
 }
 
-/// Whether the models have loaded, or failed to.
+/// Whether the models have loaded, or can't run here.
 pub fn ready() -> bool {
     start();
     STATE.with_borrow(|state| matches!(state, State::Loaded(..) | State::Failed))
@@ -87,22 +140,38 @@ pub(crate) fn models() -> Option<Rc<WebSegmenter>> {
     })
 }
 
-/// Whether PicoDet is still on its way. The first call starts its load.
+/// Whether PicoDet is on its way. Starts its load unless it can't run here or a failed download
+/// waits for its next try.
 pub(crate) fn loading_bodies(models: &Rc<WebSegmenter>) -> bool {
-    if !BODIES_STARTED.replace(true) {
+    if models.finds_bodies() {
+        return false;
+    }
+    if BODIES.get() == Bodies::Unloaded && BODIES_RETRY.with_borrow(Retry::is_due) {
+        BODIES.set(Bodies::Loading);
         let loading = Rc::clone(models);
         wasm_bindgen_futures::spawn_local(async move {
-            let Err(error) = loading.load_bodies().await else {
-                return;
-            };
+            let loaded = loading.load_bodies().await;
             // Models that stopped meanwhile load again with their own PicoDet.
-            if self::models().is_some_and(|current| Rc::ptr_eq(&current, &loading)) {
-                warn("no bodies in this browser", &error);
-                BODIES_FAILED.set(true);
+            if !self::models().is_some_and(|current| Rc::ptr_eq(&current, &loading)) {
+                return;
             }
+            BODIES.set(match loaded {
+                Ok(()) => {
+                    BODIES_RETRY.take();
+                    Bodies::Unloaded
+                }
+                Err(error @ WebError::Download(_)) => {
+                    BODIES_RETRY.with_borrow_mut(|retry| retry.failed("the body model", &error));
+                    Bodies::Unloaded
+                }
+                Err(error) => {
+                    warn("no bodies in this browser", &error);
+                    Bodies::Failed
+                }
+            });
         });
     }
-    !models.finds_bodies() && !BODIES_FAILED.get()
+    BODIES.get() == Bodies::Loading
 }
 
 /// The `parts` in `copy`, an analysed frame's copy, or `None` when its pixels couldn't be
@@ -135,7 +204,6 @@ fn stopped(error: &WebError) {
         };
         warn("the face models stopped", error);
         *state = if since.elapsed() >= RELOAD_AFTER {
-            BODIES_STARTED.set(false);
             State::Unloaded
         } else {
             State::Failed

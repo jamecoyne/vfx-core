@@ -273,6 +273,8 @@ impl CpuEffect for SegcamMotion {
             hidden_color: ctx.hidden_color,
             ..settings_from_params(params, ctx.premultiplied)
         };
+        #[cfg(target_arch = "wasm32")]
+        crate::web_faces::note_wanted(s.faces);
         let mut renderer = self.renderer.lock();
         let (renderer, n) = (&mut *renderer, ctx.frame);
         self.drew_into_texture = false;

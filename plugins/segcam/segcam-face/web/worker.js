@@ -1,20 +1,43 @@
 // Runs the face models with ONNX Runtime Web, off the page's thread. src/web.rs posts
 // `{ id, load }` or `{ id, run, bytes, dims, gain, offset }` and gets `{ id, answer }` or
-// `{ id, error }` back. Everything is loaded from this script's own folder.
+// `{ id, error, download }` back, where `download` says that a file didn't arrive. A load also
+// posts `{ id, progress }` as bytes come in. Everything is loaded from this script's own folder.
 import * as ort from "./ort.wasm.min.mjs";
 
 // More threads need cross origin isolation, which the page doesn't ask for.
 ort.env.wasm.numThreads = 1;
-ort.env.wasm.wasmPaths = new URL("./", import.meta.url).href;
+const folder = new URL("./", import.meta.url).href;
+ort.env.wasm.wasmPaths = folder;
 // PicoDet loads with a warning for each of its weights, so only errors are logged.
 const options = { executionProviders: ["wasm"], logSeverityLevel: 3 };
 
 const sessions = new Map();
 
-async function download(name) {
-  const response = await fetch(new URL(`${name}.onnx`, import.meta.url), { priority: "low" });
-  if (!response.ok) throw new Error(`${name}.onnx: HTTP ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
+async function fetchFile(id, name) {
+  const response = await fetch(folder + name, { priority: "low" });
+  if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
+  const report = new TransformStream({
+    transform(bytes, out) {
+      postMessage({ id, progress: bytes.length });
+      out.enqueue(bytes);
+    },
+  });
+  const body = new Response(response.body.pipeThrough(report));
+  return new Uint8Array(await body.arrayBuffer());
+}
+
+// A model's bytes. The first call also gets the runtime, which would download without progress.
+async function download(id, name) {
+  try {
+    const model = await fetchFile(id, `${name}.onnx`);
+    if (!ort.env.wasm.wasmBinary) {
+      await import(`${folder}ort-wasm-simd-threaded.mjs`);
+      ort.env.wasm.wasmBinary = await fetchFile(id, "ort-wasm-simd-threaded.wasm");
+    }
+    return model;
+  } catch (error) {
+    throw Object.assign(new Error(String(error?.message ?? error)), { download: true });
+  }
 }
 
 async function load(name, model) {
@@ -53,7 +76,7 @@ function inTurn(work) {
 // A download takes no turn, so runs go on during a slow one.
 async function answer(data) {
   if (!data.load) return inTurn(() => run(data));
-  const model = await download(data.load);
+  const model = await download(data.id, data.load);
   return inTurn(() => load(data.load, model));
 }
 
@@ -63,6 +86,7 @@ onmessage = async ({ data }) => {
     const buffers = (result.outputs ?? []).map((output) => output.buffer);
     postMessage({ id: data.id, answer: result }, buffers);
   } catch (error) {
-    postMessage({ id: data.id, error: String(error?.message ?? error) });
+    const download = Boolean(error?.download);
+    postMessage({ id: data.id, error: String(error?.message ?? error), download });
   }
 };

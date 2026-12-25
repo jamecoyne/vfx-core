@@ -57,6 +57,8 @@ web-sys = { version = "0.3", features = [
     "WorkerOptions",
     "WorkerType",
 ] }
+# std::time::Instant panics in browsers.
+web-time = "1.1.0"
 
 # DirectML runs the models on any Direct3D 12 GPU.
 [target.'cfg(windows)'.dependencies]
