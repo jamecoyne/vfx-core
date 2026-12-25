@@ -970,7 +970,8 @@ impl IncrementalRenderer {
         if let Some(software) = software {
             drawn = drawn.and(software.finish());
         }
-        if drawn.is_ok() && plan.may_be_exported {
+        // A host may fail a render it couldn't hand every frame to, so that ends the run too.
+        if drawn.is_ok() && missing.is_empty() && plan.may_be_exported {
             self.slow_run.end(number);
         }
         drawn
@@ -5158,10 +5159,19 @@ mod tests {
                 budget,
                 exported: true,
             };
+            render_source(state, &mut source, clip.len(), n)
+        }
+
+        fn render_source(
+            state: &mut IncrementalRenderer,
+            source: &mut dyn FrameSource,
+            count: usize,
+            n: usize,
+        ) -> Vec<Argb<u8>> {
             let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
             let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
             state
-                .render_frame(&s, &mut source, clip.len(), n as i64, out)
+                .render_frame(&settings(), source, count, n as i64, out)
                 .unwrap();
             pixels
         }
@@ -5238,6 +5248,68 @@ mod tests {
                 .collect();
             assert_eq!(matches.iter().position(|&same| same), Some(4));
             assert!(matches[4..].iter().all(|&same| same), "{matches:?}");
+        }
+
+        /// [`Steps`] that can't hand over the frame at one index.
+        struct LosingSteps<'a>(Steps<'a>, usize);
+
+        impl FrameSource for LosingSteps<'_> {
+            fn may_be_exported(&self) -> bool {
+                self.0.may_be_exported()
+            }
+
+            fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
+                match index == self.1 {
+                    true => f(None),
+                    false => self.0.with_frame(index, f),
+                }
+            }
+
+            fn fixed(&self) -> bool {
+                self.0.fixed()
+            }
+
+            fn fetch_budget(&self) -> Option<usize> {
+                self.0.fetch_budget()
+            }
+        }
+
+        /// Renders 27 and 28, one of them, `loses`, without a frame it reads. After an edit to an
+        /// old frame, render 29 has to start over, as a new instance does.
+        fn assert_lost_frame_ends_run(loses: usize) {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            let needed = crate::previous_frames_needed(&settings()) as usize;
+            for n in [27_usize, 28] {
+                let clip = &frames[n.saturating_sub(needed)..=n];
+                let steps = Steps {
+                    frames: clip,
+                    fixed: false,
+                    budget: Some(BUDGET),
+                    exported: true,
+                };
+                let lost = if n == loses {
+                    clip.len() - 3
+                } else {
+                    usize::MAX
+                };
+                let mut source = LosingSteps(steps, lost);
+                render_source(&mut state, &mut source, clip.len(), n);
+            }
+            frames[12] = frames[0].clone();
+            let kept_nothing = slow(&mut renderer(), &frames, 29);
+            assert!(slow(&mut state, &frames, 29) == kept_nothing);
+        }
+
+        #[test]
+        fn lost_frame_starts_no_run() {
+            assert_lost_frame_ends_run(27);
+        }
+
+        #[test]
+        fn lost_frame_ends_run() {
+            assert_lost_frame_ends_run(28);
         }
 
         /// Some renders come soon enough to be a stream, which checks nothing.
