@@ -261,6 +261,7 @@ vfx-core/
     ffgl-common/        FFGL bindings, GL transfers and pixel repacking
     package-win.sh      the Windows release: one installer (Inno Setup) and segcam's zips
     package-mac.sh      the macOS release: one installer (productbuild) and segcam's zips
+    notices/            the third party notices in every download, and notices.sh, which checks them
   tools/cargo-vfx/      cargo vfx: builds, packages and installs effect crates
   hosts/preview/        the preview: a library host (`vfx_preview::run`) and the repository's app
     src/catalog.rs      the effects it offers (effect crates listed by build.rs)
@@ -388,6 +389,13 @@ rather than taking whatever Windows SDK the machine has. `package-win.sh` stops 
 can't fetch it; `cargo vfx build`, `install` and `preview` put it next to what they build
 too and go on without it, so local builds offline still work. To move to a newer DXC, change
 `dxc-tag` and the zip and sha256 in the script.
+
+Every zip, both installers and the browser page carry `THIRD-PARTY-NOTICES.txt`: this
+repository's licences, then those of the crates, libraries, models and SDK headers in it.
+`vfx-core/wrappers/notices/notices.sh` puts it together from the texts beside it. CI and both
+package scripts stop when a crate has no entry. After a change to `Cargo.lock`, run
+`notices.sh update`, which needs [cargo-about](https://github.com/EmbarkStudios/cargo-about).
+The texts for ONNX Runtime, DirectML, the models and the headers are changed by hand.
 
 macOS signing and notarization run when the repository owner sets these secrets (Settings,
 Secrets and variables, Actions). A fork sets its own to sign its own builds. Without them the

@@ -39,7 +39,7 @@ AppName={#AppName}
 AppVersion={#Version}
 AppPublisher={#Publisher}
 UninstallDisplayName={#AppName} plugins
-; The folder only holds the uninstaller; the plugins go where each app looks.
+; The folder only holds the uninstaller and the notices; the plugins go where each app looks.
 DefaultDirName={#AppDir}
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -98,6 +98,7 @@ Type: files; Name: "{#Avenue}\DXC-*.txt"; Components: avenue
   #define Shared " sharedfile uninsnosharedfileprompt"
 #endif
 [Files]
+Source: "{#Source}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\windows-dlls\*"; DestDir: "{#Dxc}"; Components: ofx or arena or avenue or adobe; Flags: ignoreversion{#Shared}
 
 [Components]

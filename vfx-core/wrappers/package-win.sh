@@ -8,6 +8,8 @@
 # Next to the FFGL DLL and the .aex in each zip goes the DirectX Shader Compiler
 # (fetch-dxc.sh) with its licenses, and the OFX bundle carries its own copy. The installer
 # puts one copy in Common Files instead, which every plugin looks for first.
+# Each zip and the installer carry THIRD-PARTY-NOTICES.txt (notices/notices.sh), with the
+# repository's own licences.
 # The names come from each effect crate's [package.metadata.vfx] (`cargo vfx env`).
 # Usage: ./package-win.sh   (run from Git Bash)
 #   VERSION   the release version, default "dev"
@@ -50,6 +52,8 @@ identity() {
 dxc_dir="$("$here/fetch-dxc.sh" "$target")"
 dxc_files=("$dxc_dir"/*)
 
+"$here/notices/notices.sh" check
+
 effects_list="$(cargo vfx list)"
 crates=("$lead")
 for crate in $(awk '{print $1}' <<<"$effects_list"); do
@@ -79,15 +83,19 @@ rm -rf "$out/windows-dlls"
 mkdir -p "$out/windows-dlls"
 cp "${dxc_files[@]}" "$out/windows-dlls/"
 
+notices="$out/THIRD-PARTY-NOTICES.txt"
+"$here/notices/notices.sh" windows | sed 's/$/\r/' >"$notices"
+
 identity "$lead"
-# zip_host HOST README FILE...: a zip of the files and README.txt, at the zip's top level.
+# zip_host HOST README FILE...: a zip of the files, README.txt and the notices, at the zip's
+# top level.
 zip_host() {
   local host="$1" readme="$2"
   local stage="$out/.stage-$host" zip="$out/$PLUGIN_FILE-$version-Windows-$host.zip"
   shift 2
   rm -rf "$stage" "$zip"
   mkdir -p "$stage"
-  cp -r "$@" "$stage/"
+  cp -r "$@" "$notices" "$stage/"
   printf '%s\n' "$readme" | sed 's/$/\r/' >"$stage/README.txt"
   powershell -NoProfile -Command "Compress-Archive -Path '$(cygpath -w "$stage")\\*' -DestinationPath '$(cygpath -w "$zip")'"
   rm -rf "$stage"

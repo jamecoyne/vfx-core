@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the preview for the browser (WebGPU, or WebGL2 without it) into target/web/:
-#   index.html, vfx-preview.js, vfx-preview_bg.wasm
+#   index.html, vfx-preview.js, vfx-preview_bg.wasm, THIRD-PARTY-NOTICES.txt
 #   segcam-face/: the face worker, its models and ONNX Runtime Web, loaded when faces are on
 # Usage: vfx-core/hosts/preview/web/build.sh [--serve]
 # Needs the wasm32-unknown-unknown target and wasm-bindgen-cli at the version of the
@@ -38,6 +38,7 @@ mkdir -p "$out/segcam-face"
 wasm-bindgen --target web --no-typescript --out-dir "$out" \
   "$root/target/wasm32-unknown-unknown/release/vfx-preview.wasm"
 cp "$here/index.html" "$out/"
+"$root/vfx-core/wrappers/notices/notices.sh" web >"$out/THIRD-PARTY-NOTICES.txt"
 cp "$face/web/worker.js" "$face/web/ONNXRUNTIME-LICENSE" "${ort_files[@]/#/$ort/}" \
   "$face"/models/*.onnx "$face"/models/*-LICENSE "$out/segcam-face/"
 ls -lh "$out" "$out/segcam-face"

@@ -1,0 +1,64 @@
+# Which licence cargo-about picks for each crate, for notices.sh. The first one a crate offers
+# wins. Apache-2.0 comes first because most crates that offer it ship no copyright line, which
+# MIT needs.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "Zlib",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwin"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# Its text also carries the notices of musl and FreeBSD's math code.
+[libm.clarify]
+license = "MIT"
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+
+# In the browser it is built with its copy of libm.
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+[[dpi.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a"
+[[dpi.clarify.files]]
+path = "LICENSE-LIBM-MIT"
+license = "MIT"
+checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997"
+
+# These packages hold no licence text, and neither did their repository at their release.
+# This commit has it.
+[objc2.clarify]
+license = "MIT"
+override-git-commit = "7ae07cf7fd238026137ace8e62f94a43cab4870a"
+[[objc2.clarify.git]]
+path = "LICENSE-MIT.txt"
+checksum = "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070"
+[objc2-encode.clarify]
+license = "MIT"
+override-git-commit = "7ae07cf7fd238026137ace8e62f94a43cab4870a"
+[[objc2-encode.clarify.git]]
+path = "LICENSE-MIT.txt"
+checksum = "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070"
+[objc2-foundation.clarify]
+license = "MIT"
+override-git-commit = "7ae07cf7fd238026137ace8e62f94a43cab4870a"
+[[objc2-foundation.clarify.git]]
+path = "LICENSE-MIT.txt"
+checksum = "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070"
+[block2.clarify]
+license = "MIT"
+override-git-commit = "7ae07cf7fd238026137ace8e62f94a43cab4870a"
+[[block2.clarify.git]]
+path = "LICENSE-MIT.txt"
+checksum = "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070"

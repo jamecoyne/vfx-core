@@ -67,6 +67,10 @@ jobs:
       - name: cargo vfx check
         run: cargo vfx check
 
+      - name: Third party notices list every crate
+        if: runner.os == 'Linux'
+        run: ./vfx-core/wrappers/notices/notices.sh check
+
   # Every effect as a plugin for every host: After Effects (.plugin / .aex), OpenFX and
   # FFGL, each built by `cargo vfx` from one binary per effect. Unsigned; signing needs
   # the publisher's certificates.
