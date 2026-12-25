@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -180,17 +181,21 @@ impl Pass {
         }
     }
 
-    /// Whether the render's atlas may grow by `bytes`, when all atlases hold `held`. It may
-    /// go past what it expected while there is room, or while no other render is inside.
-    pub(crate) fn take(&mut self, bytes: u64, held: u64) -> bool {
+    /// Whether the render's atlas may grow by `bytes`, which it then adds to `held`, the bytes
+    /// of all atlases. It may go past what it expected while there is room, or while no other
+    /// render is inside.
+    pub(crate) fn take(&mut self, bytes: u64, held: &AtomicU64) -> bool {
         let mut state = self.gate.state();
         let from_left = bytes.min(self.left);
         let more = bytes - from_left;
-        if more > 0 && state.inside > 1 && held + state.reserved + more > state.limit {
+        let all = held.load(Ordering::Acquire) + state.reserved + more;
+        if more > 0 && state.inside > 1 && all > state.limit {
             return false;
         }
         state.reserved -= from_left;
         self.left -= from_left;
+        // Before the lock goes, so another render doesn't count on the same room.
+        held.fetch_add(bytes, Ordering::AcqRel);
         true
     }
 
@@ -248,7 +253,6 @@ impl Drop for OnThread {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{Receiver, channel};
 
     use super::*;
@@ -320,7 +324,7 @@ mod tests {
     fn single_render_exceeds_limit() {
         let gate = gate(5);
         let mut pass = gate.enter(entry(false), &Held::default());
-        assert!(pass.take(100, 0));
+        assert!(pass.take(100, &AtomicU64::new(0)));
     }
 
     #[test]
@@ -328,8 +332,22 @@ mod tests {
         let gate = gate(25);
         let mut pass = gate.enter(entry(false), &Held::default());
         let _other = gate.enter(entry(false), &Held::default());
-        assert!(pass.take(15, 0));
-        assert!(!pass.take(1, 15));
+        let held = AtomicU64::new(0);
+        assert!(pass.take(15, &held));
+        assert!(!pass.take(1, &held));
+    }
+
+    /// Both used up what they expected. The room that is left goes to one of them.
+    #[test]
+    fn two_renders_share_no_room() {
+        let gate = gate(25);
+        let mut first = gate.enter(entry(false), &Held::default());
+        let mut second = gate.enter(entry(false), &Held::default());
+        let held = AtomicU64::new(0);
+        assert!(first.take(10, &held) && second.take(10, &held));
+        assert!(first.take(4, &held));
+        assert!(!second.take(4, &held));
+        assert_eq!(held.load(Ordering::Acquire), 24);
     }
 
     #[test]

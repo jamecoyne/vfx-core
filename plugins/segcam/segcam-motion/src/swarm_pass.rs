@@ -908,18 +908,20 @@ impl Atlas {
             if self.exact {
                 let enough = || budget.room() >= reserved;
                 budget.empty_idle(device, Atlases::IDLE_AFTER, enough);
-                if let Some(pass) = &mut self.pass
-                    && !pass.take(reserved, budget.held())
-                {
-                    // Every idle atlas goes before a render that runs beside others is refused.
-                    let room = pass.room_for(reserved);
-                    budget.empty_idle(device, Duration::ZERO, || budget.held() <= room);
-                    if !pass.take(reserved, budget.held()) {
+                if let Some(pass) = &mut self.pass {
+                    let granted = pass.take(reserved, &budget.held) || {
+                        // Every idle atlas goes before a render that runs beside others is refused.
+                        let room = pass.room_for(reserved);
+                        budget.empty_idle(device, Duration::ZERO, || budget.held() <= room);
+                        pass.take(reserved, &budget.held)
+                    };
+                    if !granted {
                         self.room_refused = true;
                         return false;
                     }
+                } else {
+                    budget.take_unchecked(reserved);
                 }
-                budget.take_unchecked(reserved);
             } else if !budget.take(reserved) {
                 self.note_refusal();
                 return false;
