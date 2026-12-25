@@ -1979,6 +1979,10 @@ impl ApplicationHandler<GpuSetup> for App {
     #[cfg(not(target_arch = "wasm32"))]
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(preview) = &mut self.preview {
+            // A Mac's Quit command closes no window, so nothing has asked where to save.
+            if let Some(recording) = preview.recording.take() {
+                recording.keep(None);
+            }
             for thread in preview.finishing.drain(..) {
                 let _ = thread.join();
             }
@@ -2730,13 +2734,10 @@ impl Preview {
         }
     }
 
-    /// Finishes the file where quitting would otherwise cut it off with no index: a `--record` file,
-    /// which records until the run ends, and any recording while the device is out, when the panel
-    /// that stops Record is gone. Asks where to keep the latter as Stop does.
+    /// Finishes a running recording, which quitting would otherwise cut off with no index, and asks
+    /// where to keep it as Stop does.
     fn finish_recording_on_quit(&mut self) {
-        let finish = self.reopening.outage.is_some()
-            || self.recording.as_ref().is_some_and(|r| r.has_final_path());
-        if finish && let Some(recording) = self.recording.take() {
+        if let Some(recording) = self.recording.take() {
             self.finish_recording(recording);
         }
     }
@@ -2744,9 +2745,7 @@ impl Preview {
     /// Ends a scripted run: finishes its `--record` file, and makes it an error if it lost a device
     /// nobody asked it to.
     fn finish_scripted_run(&mut self) {
-        if let Some(recording) = self.recording.take() {
-            self.finish_recording(recording);
-        }
+        self.finish_recording_on_quit();
         let unasked = self
             .reopening
             .losses
