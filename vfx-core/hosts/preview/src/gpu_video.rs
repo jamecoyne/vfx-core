@@ -919,11 +919,13 @@ mod tests {
                 video.draw_oldest(&gpu, &target);
                 (!video.on_gpu()).then_some(())
             });
+            assert!(!video.take_jumped(), "before ffmpeg's first frame");
             let mut pixels: Vec<Argb<u8>> = Vec::new();
             assert_eq!(
                 eventually("a frame", || video.take_oldest(&mut pixels)),
                 0.0
             );
+            assert!(video.take_jumped(), "the sound goes on ahead");
         }
     }
 }

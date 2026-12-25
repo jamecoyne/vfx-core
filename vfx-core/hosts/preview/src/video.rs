@@ -493,6 +493,8 @@ struct DecoderState {
     arrived: u64,
     /// A frame of a later pass was taken since the last [`Video::take_jumped`].
     looped: bool,
+    /// This process took over from the GPU's decoder while playing: its first frame is a jump.
+    took_over: bool,
     playing: bool,
     /// A playing process ended (the caller starts another with `seek`).
     ended: bool,
@@ -534,6 +536,7 @@ impl Video {
                 frames_in_pass: 0,
                 arrived: 0,
                 looped: false,
+                took_over: false,
                 playing: true,
                 ended: false,
             })),
@@ -574,8 +577,9 @@ impl Video {
             );
             let (position, playing) = (decoder.position(), decoder.playing());
             self.gpu = None;
-            if let Err(e) = self.seek(position, playing) {
-                eprintln!("preview: {e}");
+            match self.seek(position, playing) {
+                Ok(()) => self.state.lock().unwrap().took_over = playing,
+                Err(e) => eprintln!("preview: {e}"),
             }
         }
         time
@@ -641,6 +645,7 @@ impl Video {
         s.start = position;
         s.frames_in_pass = 0;
         s.looped = false;
+        s.took_over = false;
         s.playing = play || camera;
         s.ended = false;
         while let Some(old) = s.queue.pop_front() {
@@ -710,7 +715,7 @@ impl Video {
             s.free_buffers.push(old);
         }
         // Compared here, not where the reader wraps: that frame may be dropped from the queue.
-        s.looped |= frame.time < s.position;
+        s.looped |= frame.time < s.position || std::mem::take(&mut s.took_over);
         s.position = frame.time;
         Some(frame.time)
     }
