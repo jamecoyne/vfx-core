@@ -473,6 +473,9 @@ conversions. Each host also has a harness that runs the effects:
   - If a GPU effect's render runs out of GPU memory in an editor, the pool's idle instances are freed
     and the frame renders once more. An instance goes back into the pool only after a render without
     errors.
+  - OpenFX tries a CPU effect's frame again for up to 10 seconds if an export may write it. It does so
+    after a GPU error, a timeout, or when the host is out of memory. If no try succeeds, later
+    failures aren't tried again until a render succeeds.
   - If the frame fails again, the render fails. OpenFX returns `kOfxStatFailed` and shows one
     error through the message suite. After Effects returns an error code.
   - Once a wait has timed out, later renders that find no device fail right away, and OpenFX

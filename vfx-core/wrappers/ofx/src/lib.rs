@@ -891,6 +891,8 @@ struct KeptEffect {
     last_render: std::sync::Mutex<Option<LastRender>>,
     /// Whether the error for this run of failed renders has been shown ([`host::show_error`]).
     error_shown: std::sync::atomic::AtomicBool,
+    /// Whether [`retry`] ran out of tries since the last render that succeeded.
+    retries_spent: std::sync::atomic::AtomicBool,
 }
 
 /// Why a render action failed.
@@ -918,6 +920,46 @@ impl RenderFailure {
             Self::Effect(_) | Self::StillNoDevice(_) => kOfxStatFailed,
         }
     }
+
+    /// Whether the same render may succeed a little later, on the same device. A full card counts
+    /// under any GPU error, because a refused allocation makes the calls that use it fail too, and
+    /// the device keeps only the last error.
+    fn may_pass(&self) -> bool {
+        use vfx_core::RenderError::{Gpu, OutOfMemory, Timeout};
+        match self {
+            Self::Host(status) => *status == kOfxStatErrMemory,
+            Self::Effect(vfx_host::CpuRenderError::Render(error)) => {
+                matches!(error, OutOfMemory | Timeout | Gpu(_))
+            }
+            Self::Effect(_) | Self::StillNoDevice(_) => false,
+        }
+    }
+}
+
+/// How many milliseconds to wait before each new try of a failed render. A host may write the plain
+/// clip for a render that fails, and doesn't ask for the frame again.
+const RETRY_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 4000];
+
+/// No new try starts this long after the first failure. A try that times out takes that long itself.
+const RETRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Calls `render` again while its failure [may pass](RenderFailure::may_pass), after each of
+/// [`RETRY_DELAYS_MS`]. `wait` sleeps and returns the time since the first failure.
+fn retry(
+    mut failure: RenderFailure,
+    mut render: impl FnMut() -> Result<(), RenderFailure>,
+    mut wait: impl FnMut(std::time::Duration) -> std::time::Duration,
+) -> Result<(), RenderFailure> {
+    for delay in RETRY_DELAYS_MS.map(std::time::Duration::from_millis) {
+        if !failure.may_pass() || wait(delay) >= RETRY_LIMIT {
+            break;
+        }
+        match render() {
+            Ok(()) => return Ok(()),
+            Err(next) => failure = next,
+        }
+    }
+    Err(failure)
 }
 
 /// Fails the render action and shows an effect's failure on the instance. A host that gets
@@ -1107,6 +1149,7 @@ fn create_instance(effect: OfxImageEffectHandle) -> Result<(), OfxStatus> {
         effect: instance,
         last_render: std::sync::Mutex::new(None),
         error_shown: std::sync::atomic::AtomicBool::new(false),
+        retries_spent: std::sync::atomic::AtomicBool::new(false),
     }));
     // SAFETY: an instance handle; the pointer is freed in destroy-instance.
     check_status(unsafe {
@@ -1177,11 +1220,36 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
         } else {
             StreamPosition::default()
         };
-        let rendered = render_cpu_effect(&kept.effect, effect, in_args, host_stream);
+        let mut rendered = render_cpu_effect(&kept.effect, effect, in_args, host_stream);
+        let spent = &kept.retries_spent;
+        if let Err(failure) = rendered {
+            rendered = if !failure.may_pass()
+                || !host_stream.may_be_exported()
+                || spent.load(std::sync::atomic::Ordering::Acquire)
+            {
+                Err(failure)
+            } else {
+                LOG.note("a render failed: trying the frame again");
+                let failed = std::time::Instant::now();
+                // A failed render vouches for no earlier frame, so a new try checks them all.
+                let start = StreamPosition::default();
+                let retried = retry(
+                    failure,
+                    || render_cpu_effect(&kept.effect, effect, in_args, start),
+                    |delay| {
+                        std::thread::sleep(delay);
+                        failed.elapsed()
+                    },
+                );
+                spent.store(retried.is_err(), std::sync::atomic::Ordering::Release);
+                retried
+            };
+        }
         let shown = &kept.error_shown;
         let rendered = match rendered {
             Ok(()) => {
                 shown.store(false, std::sync::atomic::Ordering::Release);
+                spent.store(false, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
             Err(failure) => {
@@ -1598,6 +1666,68 @@ mod tests {
             .position(|pair| pair[1].frame < pair[0].frame)
             .expect("the log loops back")
             + 1
+    }
+
+    mod retry {
+        use super::*;
+        use std::time::Duration;
+        use vfx_core::RenderError;
+
+        fn failed(error: RenderError) -> RenderFailure {
+            RenderFailure::Effect(error.into())
+        }
+
+        /// Retries a render whose tries take `render_time` and fail but for the one numbered
+        /// `succeeds`. Returns whether it succeeded, how many tries it took and the time.
+        fn run(
+            first: RenderFailure,
+            succeeds: usize,
+            render_time: Duration,
+        ) -> (bool, usize, Duration) {
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            let mut tries = 0;
+            let render = || {
+                tries += 1;
+                clock.set(clock.get() + render_time);
+                match tries == succeeds {
+                    true => Ok(()),
+                    false => Err(failed(RenderError::OutOfMemory)),
+                }
+            };
+            let wait = |delay| {
+                clock.set(clock.get() + delay);
+                clock.get()
+            };
+            let succeeded = super::super::retry(first, render, wait).is_ok();
+            (succeeded, tries, clock.get())
+        }
+
+        #[test]
+        fn stops_at_success() {
+            let (succeeded, tries, _) = run(failed(RenderError::OutOfMemory), 3, Duration::ZERO);
+            assert_eq!((succeeded, tries), (true, 3));
+        }
+
+        #[test]
+        fn starts_no_try_after_limit() {
+            let quick = run(failed(RenderError::OutOfMemory), usize::MAX, Duration::ZERO);
+            assert_eq!(quick, (false, 5, Duration::from_millis(7750)));
+            let (_, tries, _) = run(failed(RenderError::Timeout), usize::MAX, RETRY_LIMIT);
+            assert_eq!(tries, 1);
+        }
+
+        #[test]
+        fn skips_lasting_failures() {
+            let lasting = [
+                RenderFailure::Host(kOfxStatFailed),
+                RenderFailure::Effect(vfx_host::CpuRenderError::Panicked),
+                RenderFailure::StillNoDevice(RenderError::DeviceLost.into()),
+            ];
+            for failure in lasting {
+                assert_eq!(run(failure, 1, Duration::ZERO), (false, 0, Duration::ZERO));
+            }
+            assert!(run(RenderFailure::Host(kOfxStatErrMemory), 1, Duration::ZERO).0);
+        }
     }
 
     mod stream_position {
