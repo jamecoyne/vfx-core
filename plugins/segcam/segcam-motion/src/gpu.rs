@@ -175,6 +175,11 @@ const LIVE_READBACK_TIMEOUT: Duration = Duration::from_secs(1);
 /// it can be slow without hanging.
 const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a render that isn't live waits for the software draw lock. Another render holds the
+/// lock while it reads its frames, which takes long for a cold trail.
+#[cfg(not(target_arch = "wasm32"))]
+const EXACT_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Says whether there is a GPU to draw on, or why not. It waits for the first open and
 /// its pipelines. After a loss it waits for the first attempt at a replacement.
 #[cfg(not(target_arch = "wasm32"))]
@@ -674,10 +679,18 @@ impl Drawer {
 
     /// Takes the process's software draw lock for one render, when this device is on a
     /// software adapter. Fails with [`RenderError::Timeout`] if other draws held it for
-    /// [`READBACK_TIMEOUT`].
+    /// [`READBACK_TIMEOUT`] in a `live` render, or for [`EXACT_LOCK_TIMEOUT`] in any other.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn software_render(&self) -> Result<Option<SoftwareRender>, RenderError> {
-        let lock = vfx_core::device::software_draw_lock(&self.dev.device, READBACK_TIMEOUT)
+    pub(crate) fn software_render(
+        &self,
+        live: bool,
+    ) -> Result<Option<SoftwareRender>, RenderError> {
+        let timeout = if live {
+            READBACK_TIMEOUT
+        } else {
+            EXACT_LOCK_TIMEOUT
+        };
+        let lock = vfx_core::device::software_draw_lock(&self.dev.device, timeout)
             .map_err(|_| RenderError::Timeout)?;
         Ok(lock.map(|lock| SoftwareRender {
             device: self.dev.device.clone(),

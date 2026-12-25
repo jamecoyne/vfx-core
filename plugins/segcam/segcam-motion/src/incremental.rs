@@ -687,7 +687,7 @@ impl IncrementalRenderer {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let software = match &self.drawer {
-            Some(drawer) => drawer.software_render()?,
+            Some(drawer) => drawer.software_render(source.live())?,
             None => None,
         };
         let (w, h) = (out.width, out.height);
