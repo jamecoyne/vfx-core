@@ -361,14 +361,13 @@ as the run's artifacts, without a release. The files are named after segcam:
 
 | File | What |
 |---|---|
-| `segcam-<version>-macOS.pkg` | macOS installer for After Effects and OpenFX: segcam, the other effects as options |
+| `segcam-<version>-macOS.pkg` | macOS installer for OpenFX, Resolume and After Effects: segcam, the other effects as options |
 | `segcam-<version>-Windows-Setup.exe` | Windows installer for OpenFX, Resolume and After Effects: segcam, the other effects as options |
 | `segcam-<version>-<macOS or Windows>-OpenFX.zip` | segcam's OpenFX bundle, to copy by hand |
 | `segcam-<version>-<macOS or Windows>-Resolume.zip` | segcam's FFGL plugin, for Extra Effects |
 | `segcam-<version>-<macOS or Windows>-AfterEffects.zip` | segcam's After Effects plugin |
 
-Both installers remove v0.1.0's `SegcamMotionRust` files, except the macOS Resolume bundle,
-which no installer replaces. The Windows installer keeps segcam's v0.1.0 AppId
+Both installers remove v0.1.0's `SegcamMotionRust` files for the apps you pick. The Windows installer keeps segcam's v0.1.0 AppId
 (`windows-installer-id`), so it replaces that install in Apps.
 
 Every Windows plugin loads `dxcompiler.dll` from `Common Files/vfx-core/dxc-<tag>`, where
