@@ -69,6 +69,8 @@ struct Source<'a> {
     fixed: bool,
     /// The indices of the earlier frames handed out.
     earlier: BTreeSet<usize>,
+    /// How often it handed out an earlier frame.
+    earlier_reads: usize,
     current: usize,
 }
 
@@ -76,6 +78,7 @@ impl FrameSource for Source<'_> {
     fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
         if index != self.current {
             self.earlier.insert(index);
+            self.earlier_reads += 1;
         }
         let frame = self.first + index as i64;
         if self.missing.contains(&frame) || !(0..self.clip.len()).contains(&frame) {
@@ -91,6 +94,11 @@ impl FrameSource for Source<'_> {
 
     fn fixed(&self) -> bool {
         self.fixed
+    }
+
+    /// Fixed frames without a budget are After Effects'.
+    fn many_at_once(&self) -> bool {
+        self.fixed && self.fetch_budget.is_none()
     }
 
     fn fetch_budget(&self) -> Option<usize> {
@@ -172,6 +180,15 @@ pub enum Mismatch {
         what: &'static str,
         frame: i64,
     },
+    #[error(
+        "values {index} with the same state key: frame {frame} read earlier frames {read} times"
+    )]
+    ReadAgain {
+        /// The index of the values.
+        index: usize,
+        frame: i64,
+        read: usize,
+    },
 }
 
 fn render(
@@ -183,6 +200,19 @@ fn render(
     read_limit: Option<usize>,
     fixed: bool,
 ) -> Result<Vec<Argb<u8>>, Mismatch> {
+    render_counted(effect, clip, number, missing, values, read_limit, fixed).map(|(out, _)| out)
+}
+
+/// Renders frame `number`. Returns its pixels and how often it read an earlier frame.
+fn render_counted(
+    effect: &mut dyn CpuEffect,
+    clip: &Clip,
+    number: i64,
+    missing: &[i64],
+    values: &ParamValues,
+    read_limit: Option<usize>,
+    fixed: bool,
+) -> Result<(Vec<Argb<u8>>, usize), Mismatch> {
     let count = (effect.frames_before(values, clip.frame_rate) as i64 + 1).min(number + 1);
     let ctx = Context {
         frame: number,
@@ -196,6 +226,7 @@ fn render(
         fetch_budget: read_limit.map(|_| FETCH_BUDGET),
         fixed,
         earlier: BTreeSet::new(),
+        earlier_reads: 0,
         current: count as usize - 1,
     };
     let mut out = vec![Argb::default(); clip.frames[0].len()];
@@ -221,7 +252,7 @@ fn render(
             limit,
         });
     }
-    Ok(out)
+    Ok((out, source.earlier_reads))
 }
 
 /// Compares a kept effect's renders of `clip` with a fresh effect's and
@@ -505,6 +536,83 @@ pub fn check(make: fn() -> Processor, clip: &Clip, values: &[ParamValues]) -> Re
     Ok(())
 }
 
+/// Checks that a kept effect can change between `values`, which share a
+/// [state key](CpuEffect::state_key), without starting over. Its renders of fixed frames
+/// must match a fresh effect's and each read earlier frames at most `reread` times, with other
+/// values for each render, in order and on a held frame after a jump. A second kept effect renders what the
+/// first drew, as two instances on one layer do.
+///
+/// # Panics
+///
+/// If the state keys differ, if values after the first read more frames than the first, or if
+/// they draw every frame as the first do, since the check would then prove nothing.
+pub fn check_state_key(
+    make: fn() -> Processor,
+    clip: &Clip,
+    values: &[ParamValues],
+    reread: usize,
+) -> Result<(), Mismatch> {
+    let effect = cpu_effect(make);
+    let frames_before = |values| effect.frames_before(values, clip.frame_rate);
+    for other in &values[1..] {
+        assert_eq!(effect.state_key(other), effect.state_key(&values[0]));
+        assert!(frames_before(other) <= frames_before(&values[0]));
+    }
+    let compare = |kept: &mut dyn CpuEffect, clip: &Clip, number, index: usize, most_reads| {
+        let values = &values[index];
+        let (got, read) = render_counted(kept, clip, number, &[], values, None, true)?;
+        let fresh = &mut *cpu_effect(make);
+        let want = render(fresh, clip, number, &[], values, None, true)?;
+        if let Some(pixel) = got.iter().zip(&want).position(|(a, b)| a != b) {
+            return Err(Mismatch::Differs {
+                what: "values with the same state key",
+                frame: number,
+                pixel,
+            });
+        }
+        if read > most_reads {
+            return Err(Mismatch::ReadAgain {
+                index,
+                frame: number,
+                read,
+            });
+        }
+        Ok(got)
+    };
+
+    let mut kept = cpu_effect(make);
+    let mut distinct = vec![false; values.len()];
+    for number in 0..clip.len() {
+        let first = compare(&mut *kept, clip, number, 0, reread)?;
+        for (index, distinct) in distinct.iter_mut().enumerate().skip(1) {
+            *distinct |= compare(&mut *kept, clip, number, index, reread)? != first;
+        }
+    }
+    let unlike_first = distinct.iter().skip(1).all(|&distinct| distinct);
+    assert!(
+        unlike_first,
+        "values that draw like the first: {distinct:?}"
+    );
+    let (mut lower, mut upper) = (cpu_effect(make), cpu_effect(make));
+    let mut drawn = Clip {
+        frames: Vec::new(),
+        ..*clip
+    };
+    for number in 0..clip.len() {
+        let index = number as usize % values.len();
+        let picture = compare(&mut *lower, clip, number, index, reread)?;
+        drawn.frames.push(picture);
+        compare(&mut *upper, &drawn, number, index, reread)?;
+    }
+    let mut kept = cpu_effect(make);
+    let last = clip.len() - 1;
+    compare(&mut *kept, clip, last, 0, clip.frames.len())?;
+    for index in (0..values.len()).chain([0]) {
+        compare(&mut *kept, clip, last, index, reread)?;
+    }
+    Ok(())
+}
+
 /// Renders frame `number` into `texture` and returns its bytes. The texture is cleared first,
 /// so a render that doesn't write to it shows up.
 fn render_into(
@@ -527,6 +635,7 @@ fn render_into(
         fetch_budget: None,
         fixed: false,
         earlier: BTreeSet::new(),
+        earlier_reads: 0,
         current: count as usize - 1,
     };
     let frame = texture.frame;
@@ -697,6 +806,110 @@ mod tests {
                 out.row_mut(0)[0].red = u8::from(self.cleared);
             }
             Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        ForgetsOnChange,
+        KeepsOldGain,
+    }
+
+    /// Draws the frame before the current one plus `gain`, which its state key leaves out.
+    #[derive(Default)]
+    struct Gain {
+        fault: Option<Fault>,
+        /// The first pixel of each frame, by number.
+        seen: std::collections::BTreeMap<i64, u8>,
+        gain: Option<i32>,
+    }
+
+    const GAIN: &[ParamSpec] = &[ParamSpec::int("gain", 0, 9, 0)];
+
+    impl CpuEffect for Gain {
+        fn params(&self) -> &[ParamSpec] {
+            GAIN
+        }
+        fn keeps_state(&self) -> bool {
+            true
+        }
+        fn state_key(&self, _: &ParamValues) -> String {
+            String::new()
+        }
+        fn frames_before(&self, _: &ParamValues, _: Option<f64>) -> usize {
+            1
+        }
+        fn render(
+            &mut self,
+            frames: &mut dyn FrameSource,
+            count: usize,
+            _: FrameIn<'_>,
+            out: FrameOut<'_>,
+            values: &ParamValues,
+            ctx: &Context,
+        ) -> Result<(), RenderError> {
+            let mut gain = values.int("gain");
+            if self.fault == Some(Fault::ForgetsOnChange) && self.gain != Some(gain) {
+                self.seen.clear();
+            }
+            if self.fault == Some(Fault::KeepsOldGain) {
+                gain = self.gain.unwrap_or(gain);
+            }
+            self.gain = Some(gain);
+            for index in 0..count {
+                let frame = ctx.frame - (count - 1 - index) as i64;
+                if self.seen.contains_key(&frame) {
+                    continue;
+                }
+                frames.with_frame(index, &mut |image| {
+                    if let Some(Image::U8(v)) = image {
+                        self.seen.insert(frame, v.row(0)[0].red);
+                    }
+                });
+            }
+            if let FrameOut::Pixels(ImageMut::U8(mut out)) = out {
+                let before = self.seen.get(&(ctx.frame - 1)).copied();
+                out.row_mut(0)[0].red = before.unwrap_or_default() + gain as u8;
+            }
+            Ok(())
+        }
+    }
+
+    mod check_state_key {
+        use super::*;
+
+        fn gain_with(fault: Option<Fault>) -> Processor {
+            Processor::Cpu(Box::new(Gain {
+                fault,
+                ..Gain::default()
+            }))
+        }
+
+        fn check_gains(make: fn() -> Processor) -> Result<(), Mismatch> {
+            let gains = [0, 5].map(|gain| {
+                let mut values = ParamValues::new(GAIN);
+                values.set("gain", vfx_core::ParamValue::Int(gain)).unwrap();
+                values
+            });
+            check_state_key(make, &clip(), &gains, 0)
+        }
+
+        #[test]
+        fn accepts_kept_frames() {
+            check_gains(|| gain_with(None)).unwrap();
+        }
+
+        #[test]
+        fn rejects_reread() {
+            let err =
+                check_gains(|| gain_with(Some(Fault::ForgetsOnChange))).expect_err("reads again");
+            assert!(matches!(err, Mismatch::ReadAgain { .. }), "{err}");
+        }
+
+        #[test]
+        fn rejects_old_value() {
+            let err = check_gains(|| gain_with(Some(Fault::KeepsOldGain))).expect_err("differs");
+            assert!(matches!(err, Mismatch::Differs { .. }), "{err}");
         }
     }
 

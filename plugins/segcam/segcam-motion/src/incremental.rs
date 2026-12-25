@@ -71,6 +71,40 @@ struct DetectionSettings {
     faces: FaceParts,
 }
 
+impl DetectionSettings {
+    fn new(s: &RenderSettings) -> Self {
+        Self {
+            detection_mode: s.detection_mode,
+            motion: s.motion,
+            background_frames: s.background_frames,
+            every: s.analysis_step.every,
+            faces_every: s.analysis_step.faces_every,
+            threshold: s.threshold,
+            faces: s.faces,
+        }
+    }
+}
+
+/// The settings that decide what is kept of a frame. The others change only which of it
+/// a render draws, and how.
+#[derive(Debug)]
+#[expect(dead_code, reason = "read through Debug")]
+pub(crate) struct KeptSettings {
+    detection: DetectionSettings,
+    grid_width: i32,
+    mirror: bool,
+}
+
+impl KeptSettings {
+    pub(crate) fn new(s: &RenderSettings) -> Self {
+        Self {
+            detection: DetectionSettings::new(s),
+            grid_width: s.grid_width,
+            mirror: s.mirror,
+        }
+    }
+}
+
 /// Cache key of a frame's analysis and tiles, besides its pixel hash.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AnalysisKey {
@@ -2449,15 +2483,7 @@ fn analysis_key(s: &RenderSettings, frame: i64, window_start: i64) -> AnalysisKe
         oldest.min(frame).max(window_start)
     };
     AnalysisKey {
-        detection: DetectionSettings {
-            detection_mode: s.detection_mode,
-            motion: s.motion,
-            background_frames: s.background_frames,
-            every: s.analysis_step.every,
-            faces_every: s.analysis_step.faces_every,
-            threshold: s.threshold,
-            faces: s.faces,
-        },
+        detection: DetectionSettings::new(s),
         background_start: background_start(frame),
         face_source: Some(face_source_frame(s, frame, window_start))
             .filter(|&source| source != frame)

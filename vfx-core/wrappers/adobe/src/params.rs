@@ -157,10 +157,21 @@ fn add(params: &mut ae::Parameters<Key>, spec: &'static ParamSpec) -> Result<(),
 /// Every control's value. Points stay in layer pixels at the current render scale; the
 /// render maps them to its canvas.
 pub fn read(params: &ae::Parameters<Key>, specs: &[ParamSpec]) -> Result<ParamValues, ae::Error> {
+    read_at(params, specs, None)
+}
+
+/// [`read`] at another `time`, in the render's time units.
+pub fn read_at(
+    params: &ae::Parameters<Key>,
+    specs: &[ParamSpec],
+    time: Option<i32>,
+) -> Result<ParamValues, ae::Error> {
     let mut values = ParamValues::new(specs);
     for spec in specs {
-        let Ok(param) = params.get(Key(spec.name)) else {
-            continue;
+        let param = match params.get_at(Key(spec.name), time, None, None) {
+            Ok(param) => param,
+            Err(_) if time.is_none() => continue,
+            Err(e) => return Err(e),
         };
         let value = match (spec.kind, param.as_param()?) {
             (ParamKind::Float { .. }, ae::Param::FloatSlider(s)) => {

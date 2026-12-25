@@ -731,7 +731,9 @@ fn cpu_pre_render(
     let ctx = context(in_data);
     // Slow setup starts here, so a render and Multi-Frame Rendering's other threads don't
     // wait in it.
-    let (wanted, keeps_state) = cpu_instance(false)?.with(|effect| {
+    let instance = cpu_instance(false)?;
+    let state_key_of = |values: &ParamValues| instance.with(|effect| effect.state_key(values));
+    let (wanted, keeps_state) = instance.with(|effect| {
         effect.values_known(&values);
         let wanted = effect.frames_before(&values, ctx.frame_rate);
         (wanted, effect.keeps_state())
@@ -759,7 +761,12 @@ fn cpu_pre_render(
     )?;
 
     let key = (keeps_state && keeps_effects(in_data))
-        .then(|| InputKey::new(in_data, &request, &values))
+        .then(|| {
+            InputKey::new(in_data, &request, &state_key_of(&values), |time| {
+                let values = params::read_at(params, specs(), Some(time)).ok()?;
+                Some(state_key_of(&values))
+            })
+        })
         .flatten();
 
     // The frames before it, nearest first, up to the start of the layer.

@@ -5,14 +5,15 @@
 //! every earlier frame itself, which takes longer than the wait.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ae::aegp::LayerFlags;
 use ae::aegp::suites::{Layer as LayerSuite, PFInterface};
+use ae::aegp::{LayerFlags, LayerId};
 use after_effects as ae;
 use vfx_core::ParamValues;
 
@@ -21,14 +22,15 @@ use vfx_core::ParamValues;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct InputKey {
     /// After Effects' receipt for the input layer over all time. It changes
-    /// with anything upstream that changes one of the layer's frames.
+    /// with anything upstream that changes one of the layer's frames, such as
+    /// another instance above this one on the layer.
     layer: [i32; 4],
-    /// The receipt for the effect's own parameters at the render's frame. It
-    /// keeps two instances on the same footage apart.
-    params: [i32; 4],
-    /// A hash of the parameters' values. A render that starts slightly before
-    /// its frame's time can read others than the receipt stands for.
-    values: u64,
+    /// Keeps layers with the same footage apart. Their looks can differ, and
+    /// one effect would drop frames that the other layer still draws.
+    layer_id: Option<LayerId>,
+    /// A hash of the effect's [state key](vfx_core::CpuEffect::state_key), or
+    /// in Premiere Pro of every value.
+    state: u64,
     /// The time of frame 0, the length of a frame, and the units a second.
     frame_times: (i32, i32, u32),
     downsample: [ae::RationalScale; 2],
@@ -40,14 +42,17 @@ pub(crate) struct InputKey {
 impl InputKey {
     /// `None` when the render needs a new effect:
     /// - on an adjustment layer, whose receipt leaves out the layers below it;
-    /// - while a parameter is animated, which can change every frame's
+    /// - while its state key is animated, which can change every frame's
     ///   analysis, so nothing is saved by waiting for a kept effect;
     /// - on a layer that plays backwards, whose frames have no numbers;
     /// - when After Effects returns an error.
+    ///
+    /// `state_key_at` returns the state key at a time in the render's units.
     pub(crate) fn new(
         in_data: &ae::InData,
         request: &ae::sys::PF_RenderRequest,
-        values: &ParamValues,
+        state_key: &str,
+        state_key_at: impl FnOnce(i32) -> Option<String>,
     ) -> Option<Self> {
         let (now, step, scale) = (
             in_data.current_time(),
@@ -58,7 +63,9 @@ impl InputKey {
             return None;
         }
         let layer = PFInterface::new().ok()?.effect_layer(in_data.effect_ref());
-        let flags = LayerSuite::new().ok()?.layer_flags(layer.ok()?).ok()?;
+        let layer = layer.ok()?;
+        let layers = LayerSuite::new().ok()?;
+        let flags = layers.layer_flags(layer).ok()?;
         if flags.contains(LayerFlags::ADJUSTMENT_LAYER) {
             return None;
         }
@@ -72,14 +79,14 @@ impl InputKey {
             let time = |value| Some(ae::Time { value, scale });
             receipt(own_params, time(value), time(step))
         };
-        let params = params_at(now)?;
-        if params_at((now - step).max(0))? != params {
+        let previous = (now - step).max(0);
+        if params_at(now)? != params_at(previous)? && state_key_at(previous)? != state_key {
             return None;
         }
         Some(Self {
             layer: receipt(crate::EFFECT_LAYER_PARAM_INDEX, None, None)?,
-            params,
-            values: values_hash(values),
+            layer_id: layers.layer_id(layer).ok(),
+            state: debug_hash(state_key),
             frame_times: (now % step, step, scale),
             downsample: [in_data.downsample_x(), in_data.downsample_y()],
             quality: in_data.quality(),
@@ -107,8 +114,8 @@ impl InputKey {
                 clip.clip_start(effect).ok()?,
                 clip.track_item_start(effect).ok()?,
             ],
-            params: [0; 4],
-            values: values_hash(values),
+            layer_id: None,
+            state: debug_hash(values),
             frame_times: (in_data.current_time() % step, step, in_data.time_scale()),
             downsample: [in_data.downsample_x(), in_data.downsample_y()],
             quality: in_data.quality(),
@@ -117,9 +124,9 @@ impl InputKey {
     }
 }
 
-fn values_hash(values: &ParamValues) -> u64 {
+fn debug_hash(value: &(impl Debug + ?Sized)) -> u64 {
     let mut hasher = DefaultHasher::new();
-    format!("{values:?}").hash(&mut hasher);
+    format!("{value:?}").hash(&mut hasher);
     hasher.finish()
 }
 

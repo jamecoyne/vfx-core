@@ -7,6 +7,7 @@ use vfx_core::{
     Context, CpuEffect, FrameIn, FrameOut, ParamSpec, ParamValues, RenderError, Report, Unit,
 };
 
+use crate::incremental::KeptSettings;
 use crate::{
     AnalysisStep, Color, DetectionMode, FaceParts, IncrementalRenderer, MotionSettings, OutputMode,
     RenderSettings, SwarmBackground, ThresholdSettings,
@@ -219,6 +220,11 @@ impl CpuEffect for SegcamMotion {
         true
     }
 
+    fn state_key(&self, params: &ParamValues) -> String {
+        let kept = KeptSettings::new(&settings_from_params(params, false));
+        format!("{kept:?}")
+    }
+
     fn clear_history(&mut self) -> bool {
         self.renderer.lock().clear_history();
         true
@@ -318,8 +324,8 @@ impl CpuEffect for SegcamMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vfx_core::ParamKind;
     use vfx_core::cpu::{Argb, History, ViewMut};
+    use vfx_core::{ParamKind, ParamValue};
 
     #[test]
     fn atlas_hint_uses_labels() {
@@ -348,6 +354,48 @@ mod tests {
         assert_eq!(s.motion.threshold(), expected.motion.threshold());
         s.motion.sensitivity = expected.motion.sensitivity;
         assert_eq!(s, expected);
+    }
+
+    /// A parameter that detection doesn't use lands in this list, so a new one fails here
+    /// until it is added to the list or to [`KeptSettings`].
+    #[test]
+    fn state_key_ignores_look_params() {
+        let effect = SegcamMotion::default();
+        let defaults = ParamValues::new(PARAMS);
+        let ignored = PARAMS.iter().filter(|p| {
+            let mut changed = defaults.clone();
+            changed.set(p.name, other_value(p)).unwrap();
+            effect.state_key(&changed) == effect.state_key(&defaults)
+        });
+        assert_eq!(
+            ignored.map(|p| p.name).collect::<Vec<_>>(),
+            [
+                "output",
+                "boxes",
+                "labels",
+                "box_color",
+                "trail",
+                "max_tiles",
+                "swarm_background",
+                "live_windows",
+                "swarm_overlay",
+            ]
+        );
+    }
+
+    /// A value of `param` that isn't its default.
+    fn other_value(param: &ParamSpec) -> ParamValue {
+        match param.kind {
+            ParamKind::Float { min, max, default } => {
+                ParamValue::Float(if default == min { max } else { min })
+            }
+            ParamKind::Int {
+                min, max, default, ..
+            } => ParamValue::Int(if default == min { max } else { min }),
+            ParamKind::Bool { default } => ParamValue::Bool(!default),
+            ParamKind::Color { default } => ParamValue::Color(default.map(|v| 1.0 - v)),
+            ParamKind::Point { default } => ParamValue::Point(default.map(|v| 1.0 - v)),
+        }
     }
 
     #[test]

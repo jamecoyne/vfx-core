@@ -84,16 +84,21 @@ A `CpuEffect` that keeps work between renders returns `true` from `keeps_state`.
 the preview then keep one per instance (`vfx_host::CpuInstance`). `CpuInstance` also rebuilds the effect
 after a panic.
 
-After Effects keeps one effect for each input layer with its settings (`vfx-ae`'s
+After Effects keeps one effect for each input layer and `state_key` (`vfx-ae`'s
 `kept.rs`). Its receipt for the layer (`PF_GetCurrentState`) changes with every edit upstream, and a
 new receipt starts a new effect. Multi-Frame Rendering's threads take turns with it. Renders with an
 effect of their own run side by side, and segcam lets them wait until the graphics card has room for
 their windows (`tile_gate.rs`). A kept effect is dropped after 10 s without a render, and when After
 Effects unloads the plugin.
 
+`state_key` names the values that decide what the effect keeps. By default those are all of them, so
+every change of a parameter starts a new effect. An effect can leave out the values that only change
+how it draws. The user can then change or animate those, and the kept work stays.
+`contract::check_state_key` tests an effect for that.
+
 Some renders still get an effect of their own:
 - on an adjustment layer, because the receipt leaves out the layers below;
-- while one of the effect's parameters is animated;
+- while a parameter in the `state_key` is animated;
 - on a layer that plays backwards;
 - for 10 s after a frame came with other pixels as the current one than as an earlier one. A script
   that starts a render slightly before a frame's time causes that.
@@ -158,6 +163,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `CpuEffect`: `params`, `frames_before` (the frame rate) and `render`. `render` gets its output as a `FrameOut`, which is a texture (`GpuFrame`) or pixels | vfx-core |
 | `RenderError`, what `render` returns when it fails: `DeviceLost`, `DeviceOpening`, `OutOfMemory`, `Timeout` (the GPU didn't answer in time; the device is kept), `Gpu` with wgpu's error, and `Internal` for the effect's own errors | vfx-core |
 | `CpuEffect::keeps_state` | vfx-core |
+| `CpuEffect::state_key`: names the values that decide what a kept effect keeps. After Effects starts a new effect when it changes. By default every value counts | vfx-core |
 | `DeviceFaults::error_count` and `DeviceFaults::last_error` replace `errors`. They give how many errors a device has reported and the most recent one, which `RenderError::Gpu` carries | vfx-core |
 | `DeviceFaults`, `Gpu::faults`, `Gpu::shared_faults`, `Gpu::watch_faults` (the error and loss callbacks of a device, which `Gpu::share` takes over; each device has its own record), `poll_device` (a poll that returns device loss as an error, also one wgpu hasn't noticed) | vfx-core |
 | `CpuEffect::clear_history` (forget earlier frames, keeping GPU resources; default `false`, and the host rebuilds the effect) | vfx-core |
