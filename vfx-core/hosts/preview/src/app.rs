@@ -831,7 +831,7 @@ impl Preview {
     /// that names the frame the effect sees.
     #[cfg(target_arch = "wasm32")]
     fn feed_web_video(&mut self) -> f64 {
-        if let Some(opened) = self.web_pending.borrow_mut().take() {
+        if let Some(opened) = web_media::take_opened(&self.web_pending) {
             match opened {
                 Ok(video) => {
                     self.controls.mirror_for_source(video.is_camera());
@@ -841,12 +841,16 @@ impl Preview {
                 Err(e) => self.message = Some(format!("Couldn't open it: {e}")),
             }
         }
+        if let Some(broken) = self.web_video.take_if(|video| video.failed()) {
+            self.message = Some(format!("This browser stopped playing {}", broken.name));
+            self.effects.use_pattern_source(&self.gpu);
+            self.refresh_display_texture();
+        }
         let Some(video) = &mut self.web_video else {
             self.variables =
                 modulation::variable_values(self.time, None, [0.0; 5], modulation::FACE_NONE);
             return self.time;
         };
-        // Until the browser knows its size the previous source stays up.
         if let Some(size) = video.size() {
             let current = self.effects.source_name() == Some(video.name.as_str())
                 && self.effects.size() == size;
@@ -878,14 +882,13 @@ impl Preview {
     /// in a video.
     #[cfg(target_arch = "wasm32")]
     fn load_face_models(&self) {
-        let video_ready = (self.web_video.as_ref()).map(|video| video.size().is_some());
         if web_media::saves_data() {
-            segcam_motion::faces::hold_load(video_ready != Some(true));
+            segcam_motion::faces::hold_load(self.web_video.is_none());
             return;
         }
         let second = std::time::Duration::from_secs(1);
         let drawn = (self.first_picture).is_some_and(|shown| shown.elapsed() >= second);
-        let held = !drawn || video_ready == Some(false);
+        let held = !drawn || web_media::is_loading(&self.web_pending);
         segcam_motion::faces::hold_load(held);
         if !held && self.effects.slug() == "segcam" {
             segcam_motion::faces::start();

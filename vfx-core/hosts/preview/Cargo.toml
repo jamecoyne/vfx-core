@@ -96,6 +96,7 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "DataTransfer", "Document", "DragEvent", "Element", "HtmlElement", "Location", "Window",
     "HtmlInputElement", "HtmlMediaElement", "HtmlVideoElement", "File", "FileList", "Blob", "Url",
+    "MediaError",
     "Navigator", "MediaDevices", "MediaStream", "MediaStreamTrack", "MediaStreamConstraints",
     "CanvasRenderingContext2d",
     "BlobEvent", "BlobPropertyBag", "HtmlAnchorElement", "HtmlCanvasElement", "MediaRecorder",
