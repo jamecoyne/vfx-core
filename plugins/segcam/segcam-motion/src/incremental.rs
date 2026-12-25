@@ -166,11 +166,15 @@ struct KeptFrame {
 }
 
 /// Renders of neighbouring frames that each check the earlier ones, as every render does in an
-/// export slower than the host's idea of a stream.
-#[derive(Default)]
+/// export slower than the host's idea of a stream. A render that comes soon enough to be a stream
+/// checks nothing. The run goes on after a few of those, but playback ends it.
+#[derive(Clone, Copy, Default)]
 struct SlowRun {
-    last: Option<i64>,
+    /// The last render's frame and when it ended, if it succeeded.
+    last: Option<(i64, Instant)>,
     renders: u32,
+    /// Renders in a row that were part of a stream.
+    streamed: u32,
 }
 
 impl SlowRun {
@@ -181,15 +185,34 @@ impl SlowRun {
     /// a seek.
     const SETTLED: u32 = 3;
 
-    /// Notes a render of `number` that checks, and returns whether it goes on with a settled run.
-    fn note(&mut self, number: i64) -> bool {
-        let neighbour = |last: i64| (1..=Self::MAX_STEP).contains(&last.abs_diff(number));
-        self.renders = match self.last.is_some_and(neighbour) {
-            true => self.renders.saturating_add(1),
-            false => 1,
+    /// The most renders in a row that are part of a stream. More are playback, which people pause
+    /// to edit.
+    const MOST_STREAMED: u32 = 8;
+
+    /// The longest time between two renders of a run. An edit made in between would show late, so
+    /// this is less than a person takes to edit a clip and start the next export.
+    const MAX_GAP: Duration = Duration::from_secs(3);
+
+    /// Starts a render of `number`, which `checks` earlier frames or is part of a stream. Returns
+    /// whether it checks and goes on with a settled run.
+    fn start(&mut self, number: i64, checks: bool) -> bool {
+        let goes_on = self.last.take().is_some_and(|(last, ended)| {
+            (1..=Self::MAX_STEP).contains(&last.abs_diff(number))
+                && ended.elapsed() <= Self::MAX_GAP
+        });
+        self.streamed = match checks {
+            true => 0,
+            false => self.streamed.saturating_add(1),
         };
-        self.last = Some(number);
-        self.renders >= Self::SETTLED
+        if !goes_on || self.streamed > Self::MOST_STREAMED {
+            self.renders = 0;
+        }
+        self.renders = self.renders.saturating_add(u32::from(checks));
+        checks && self.renders >= Self::SETTLED
+    }
+
+    fn end(&mut self, number: i64) {
+        self.last = Some((number, Instant::now()));
     }
 }
 
@@ -574,6 +597,8 @@ impl IncrementalRenderer {
         if !self.full_alone {
             self.atlas.end_eviction();
         }
+        // Drawing the frame again is no new render of the run.
+        let slow_run = self.slow_run;
         let mut rendered = self.render_once(s, texture, source, count, number, out);
         // Other renders held the room this one's windows needed.
         if rendered.is_ok()
@@ -583,12 +608,14 @@ impl IncrementalRenderer {
         {
             self.atlas = AtlasPlacements::default();
             drawer.start_over_alone(entry);
+            self.slow_run = slow_run;
             rendered = self.render_once(s, texture, source, count, number, out);
         }
         self.full_alone = self.atlas.evicted_before.is_some();
         // A frame that changed since the last render may uncover windows whose room went, after
         // this render chose the frames to read. The second render cuts them again.
         if rendered.is_ok() && self.atlas.shows_freed() {
+            self.slow_run = slow_run;
             rendered = self.render_once(s, texture, source, count, number, out);
         }
         if let Some(drawer) = &mut self.drawer {
@@ -734,13 +761,11 @@ impl IncrementalRenderer {
         let (mut checks, mut deferred) = (BTreeSet::new(), Vec::new());
         let (mut all_verified, mut changed) = (false, false);
         let may_start_export = plan.fetch_budget.is_some() && plan.may_be_exported && !plan.fixed;
-        let slow_run = match may_start_export {
-            true => self.slow_run.note(number),
-            false => {
-                self.slow_run = SlowRun::default();
-                false
-            }
-        };
+        // Playback that isn't exported may draw frames it kept from before an edit.
+        if plan.fetch_budget.is_none() || !plan.may_be_exported {
+            self.slow_run = SlowRun::default();
+        }
+        let slow_run = self.slow_run.start(number, may_start_export);
         let frames_to_read = match plan.fetch_budget {
             None if plan.fixed => {
                 self.frames_to_read(s, plan.window_start, number, oldest_held_frame)
@@ -945,8 +970,8 @@ impl IncrementalRenderer {
         if let Some(software) = software {
             drawn = drawn.and(software.finish());
         }
-        if drawn.is_err() {
-            self.slow_run = SlowRun::default();
+        if drawn.is_ok() && plan.may_be_exported {
+            self.slow_run.end(number);
         }
         drawn
     }
@@ -5213,6 +5238,36 @@ mod tests {
                 .collect();
             assert_eq!(matches.iter().position(|&same| same), Some(4));
             assert!(matches[4..].iter().all(|&same| same), "{matches:?}");
+        }
+
+        /// Some renders come soon enough to be a stream, which checks nothing.
+        #[test]
+        fn stream_renders_keep_trail() {
+            let _lock = gpu_test_lock();
+            let frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..45 {
+                let fixed = [3, 4].contains(&(n % 5));
+                let pixels = render_from(&mut state, &frames, n, fixed, Some(BUDGET));
+                assert!(pixels == fresh(&frames, n), "at {n}");
+            }
+        }
+
+        /// The next export goes on where the last one ended, after an edit to a frame that its
+        /// first checks don't reach.
+        #[test]
+        fn pause_ends_run() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..40 {
+                slow(&mut state, &frames, n);
+            }
+            frames[25] = frames[0].clone();
+            let (_, ended) = state.slow_run.last.as_mut().expect("a render succeeded");
+            *ended -= SlowRun::MAX_GAP;
+            let kept_nothing = slow(&mut renderer(), &frames, 40);
+            assert!(slow(&mut state, &frames, 40) == kept_nothing);
         }
 
         /// After playback and a pause, the first renders show only what they read.
