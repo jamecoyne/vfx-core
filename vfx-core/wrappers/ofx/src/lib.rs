@@ -891,8 +891,6 @@ struct KeptEffect {
     last_render: std::sync::Mutex<Option<LastRender>>,
     /// Whether the error for this run of failed renders has been shown ([`host::show_error`]).
     error_shown: std::sync::atomic::AtomicBool,
-    /// When a render that may be exported last left windows out ([`note_missing_windows`]).
-    windows_missed: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Why a render action failed.
@@ -946,22 +944,11 @@ fn fail_render(effect: OfxImageEffectHandle, frame: f64, failure: &RenderFailure
     shown
 }
 
-/// How long no frame may have left windows out before a message says so again.
-const MISSING_WINDOWS_REST: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Shows that windows are missing from a frame the host may write to a file, unless they also were
-/// less than [`MISSING_WINDOWS_REST`] ago. The render still succeeds: DaVinci Resolve writes the
-/// plain clip for a failed one, without an error.
-fn note_missing_windows(
-    effect: OfxImageEffectHandle,
-    missed: &std::sync::Mutex<Option<std::time::Instant>>,
-    hint: Option<&str>,
-) {
-    let mut missed = missed.lock().unwrap_or_else(|p| p.into_inner());
-    if !missed_after_rest(&mut missed, std::time::Instant::now()) {
-        return;
-    }
-    drop(missed);
+/// Logs that windows are missing from a frame the host may write to a file. The render still
+/// succeeds: DaVinci Resolve writes the plain clip for a failed one. This doesn't call
+/// [`host::show_error`], because Resolve's dialog holds playback until it is closed and doesn't
+/// show the text.
+fn note_missing_windows(hint: Option<&str>) {
     let name = vfx_host::plugin().info.name;
     let mut text = format!("{name} ran out of graphics memory and left out the oldest windows.");
     if let Some(hint) = hint {
@@ -969,15 +956,6 @@ fn note_missing_windows(
         text += hint;
     }
     LOG.note(&format!("warning: {text}"));
-    if !host::show_error(effect, &text) {
-        LOG.note("warning: the host showed no message for the missing windows");
-    }
-}
-
-/// Keeps `now` in `missed`, and returns whether it's the first time or comes after a rest.
-fn missed_after_rest(missed: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    let last = missed.replace(now);
-    last.is_none_or(|last| now.duration_since(last) >= MISSING_WINDOWS_REST)
 }
 
 /// A frame rendered, when it finished, and where it stood in its stream.
@@ -1124,7 +1102,6 @@ fn create_instance(effect: OfxImageEffectHandle) -> Result<(), OfxStatus> {
         effect: instance,
         last_render: std::sync::Mutex::new(None),
         error_shown: std::sync::atomic::AtomicBool::new(false),
-        windows_missed: std::sync::Mutex::new(None),
     }));
     // SAFETY: an instance handle; the pointer is freed in destroy-instance.
     check_status(unsafe {
@@ -1215,7 +1192,7 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
         if rendered.is_ok() && host_stream.may_be_exported() {
             let report = kept.effect.report();
             if report.atlas_full {
-                note_missing_windows(effect, &kept.windows_missed, report.atlas_hint);
+                note_missing_windows(report.atlas_hint);
             }
         }
         // A report clones what the effect found, so it isn't asked for every frame.
@@ -1616,19 +1593,6 @@ mod tests {
             .position(|pair| pair[1].frame < pair[0].frame)
             .expect("the log loops back")
             + 1
-    }
-
-    mod missing_windows {
-        use super::*;
-
-        /// Windows can go missing on and off through a whole export.
-        #[test]
-        fn shown_after_rest() {
-            let (mut missed, start) = (None, std::time::Instant::now());
-            let shown = [0, 1, 50, 100, 159, 219, 220]
-                .map(|s| missed_after_rest(&mut missed, start + std::time::Duration::from_secs(s)));
-            assert_eq!(shown, [true, false, false, false, false, true, false]);
-        }
     }
 
     mod stream_position {
