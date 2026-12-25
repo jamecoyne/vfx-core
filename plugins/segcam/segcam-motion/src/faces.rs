@@ -1705,6 +1705,8 @@ mod tests {
             use crate::face_inputs::{FaceInputPass, FaceInputReadback};
 
             let _gpu_lock = crate::gpu::gpu_test_lock();
+            // No request goes out before the models have loaded.
+            drop(lock_models());
             let context = crate::gpu::test_context();
             let (device, queue) = (context.swarm.device(), context.swarm.queue());
             let size = (64, 36);
