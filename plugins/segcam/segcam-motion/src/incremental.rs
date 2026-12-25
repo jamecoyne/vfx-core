@@ -966,6 +966,11 @@ impl IncrementalRenderer {
         // their hashes then with pixels that needn't match: Resolve hands over different pixels for
         // a frame in playback than for the same frame otherwise, which would clear the history.
         self.retain_frames(number - retention_radius..=number);
+        // A live render goes on showing windows made under a longer background, since it can't cut
+        // their frames again.
+        if !plan.live {
+            self.drop_products_from_before(number - retention_radius);
+        }
         if swarm {
             self.release_undrawn_data(s, count, number, (w, h), oldest_held_frame);
         }
@@ -2099,7 +2104,6 @@ impl IncrementalRenderer {
 
     fn retain_frames(&mut self, frames: RangeInclusive<i64>) {
         self.kept.retain(|f, _| frames.contains(f));
-        self.drop_products_from_before(*frames.start());
         self.atlas.frames.retain(|f, _| frames.contains(f));
         self.atlas.cut.retain(|f| frames.contains(f));
         self.atlas.evicted.retain(|f| frames.contains(f));
@@ -2931,6 +2935,25 @@ mod tests {
         fn held(&self) -> usize {
             1
         }
+    }
+
+    /// A live render from textures trims what it keeps with nothing else in between. Its windows
+    /// can't be cut again, so they outlive a shorter Background.
+    #[test]
+    fn trimming_keeps_tiles_of_kept_frames() {
+        let _lock = gpu_test_lock();
+        let s = RenderSettings {
+            background_frames: 6,
+            ..swarm_settings()
+        };
+        let frames = crossing();
+        let last = frames.len() - 1;
+        let mut state = renderer();
+        render_budgeted(&mut state, &s, &frames, last, frames.len());
+        let newest = last as i64;
+        state.retain_frames(newest - 2..=newest);
+        let has_tiles = |f: i64| state.kept[&f].record.tiles.is_some();
+        assert!((newest - 2..=newest).all(has_tiles));
     }
 
     /// A stream that dropped frames reads only what it renders, and the first check after it
