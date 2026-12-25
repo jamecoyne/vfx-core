@@ -580,7 +580,10 @@ impl Video {
         let decoder = gpu.and_then(|gpu| gpu_decoder(&info, gpu));
         #[cfg(gpu_input)]
         {
-            info.nv12 = info.file().is_none() && !info.fit && gpu.is_some_and(is_hardware);
+            info.nv12 = info.file().is_none()
+                && !info.fit
+                && nv12_fills_pixels(info.size)
+                && gpu.is_some_and(is_hardware);
         }
         let video = Self {
             info,
@@ -877,6 +880,12 @@ impl Drop for Video {
             let _ = child.wait();
         }
     }
+}
+
+/// Whether an NV12 frame of `size` ends on a whole pixel of a buffer with four bytes in each.
+#[cfg(gpu_input)]
+fn nv12_fills_pixels((width, height): (u32, u32)) -> bool {
+    (width * height).is_multiple_of(8)
 }
 
 /// Whether `gpu` is a graphics card, not the system's software renderer.
@@ -1314,6 +1323,15 @@ mod tests {
                 assert!(share < 0.02 || arm, "nv12: {share} over a level off");
             }
         }
+    }
+
+    #[cfg(gpu_input)]
+    #[test]
+    fn nv12_needs_whole_pixels() {
+        for size in [(1280, 720), (640, 480), (1920, 1080), (750, 1332)] {
+            assert!(nv12_fills_pixels(size), "{size:?}");
+        }
+        assert!(!nv12_fills_pixels((750, 1334)));
     }
 
     #[cfg(gpu_input)]
