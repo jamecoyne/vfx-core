@@ -867,6 +867,7 @@ impl Effects {
         let rgba = img.to_rgba32f();
         let size = rgba.dimensions();
         self.set_size(gpu, size);
+        self.clear_history(gpu);
         self.frame_rate = None;
         let frame = Frame::new(gpu, size.0, size.1, FRAME_FORMAT);
         frame.write(gpu, bytemuck::cast_slice(rgba.as_raw()));
@@ -969,6 +970,7 @@ impl Effects {
         }
         if self.loaded_source.take().is_some() {
             self.set_size(gpu, self.pattern_size);
+            self.clear_history(gpu);
         }
     }
 
@@ -1302,6 +1304,38 @@ mod tests {
         assert!(effects.last_outcome().finished);
         // segcam's first render shows its input.
         assert!(first.iter().all(|v| (v - 0.75).abs() < 0.01));
+    }
+
+    #[test]
+    fn image_starts_without_history() {
+        let (_turn, gpu) = crate::test_gpu();
+        segcam_motion::gpu::status().expect("an adapter for segcam");
+        let name = format!("vfx-preview-image-{}.png", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let grey = image::Rgba([191, 191, 191, 255]);
+        image::RgbaImage::from_pixel(64, 64, grey)
+            .save(&path)
+            .unwrap();
+        let mut effects = Effects::new(&gpu);
+        let (controls, values) = segcam_overlay();
+        effects.start_stream(&gpu, "clip".into(), (64, 64), None);
+        for (f, shade) in [0.25, 0.75, 0.25].into_iter().enumerate() {
+            effects.write_source(&gpu, &vec![shade; 64 * 64 * 4]);
+            render_to_float(&mut effects, &gpu, &controls, &values, f as f64);
+        }
+        effects.load_image(&gpu, &path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let first = render_to_float(&mut effects, &gpu, &controls, &values, 3.0);
+        assert!(effects.last_outcome().finished);
+        // segcam's first render shows its input.
+        let shade = 191.0 / 255.0;
+        assert!(
+            first
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| (p[0] - shade).abs() < 0.01)
+        );
     }
 
     /// A CPU effect goes on after a loss with its source and its history.
