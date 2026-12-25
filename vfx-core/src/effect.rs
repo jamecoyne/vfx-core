@@ -208,6 +208,8 @@ pub struct Report {
     pub gpu_fault: Option<String>,
     /// Whether its tile atlas is full, so it leaves out its oldest windows.
     pub atlas_full: bool,
+    /// A sentence on what to change so that the tile atlas needs less room.
+    pub atlas_hint: Option<&'static str>,
     /// The GPU memory its tile atlas holds. A host that keeps several effects can bound their sum.
     pub atlas_bytes: u64,
     /// Whether the last render drew less than its time and values ask for, because work it

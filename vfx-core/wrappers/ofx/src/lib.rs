@@ -891,6 +891,8 @@ struct KeptEffect {
     last_render: std::sync::Mutex<Option<LastRender>>,
     /// Whether the error for this run of failed renders has been shown ([`host::show_error`]).
     error_shown: std::sync::atomic::AtomicBool,
+    /// When a render that may be exported last left windows out ([`note_missing_windows`]).
+    windows_missed: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Why a render action failed.
@@ -944,12 +946,58 @@ fn fail_render(effect: OfxImageEffectHandle, frame: f64, failure: &RenderFailure
     shown
 }
 
+/// How long no frame may have left windows out before a message says so again.
+const MISSING_WINDOWS_REST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Shows that windows are missing from a frame the host may write to a file, unless they also were
+/// less than [`MISSING_WINDOWS_REST`] ago. The render still succeeds: DaVinci Resolve writes the
+/// plain clip for a failed one, without an error.
+fn note_missing_windows(
+    effect: OfxImageEffectHandle,
+    missed: &std::sync::Mutex<Option<std::time::Instant>>,
+    hint: Option<&str>,
+) {
+    let mut missed = missed.lock().unwrap_or_else(|p| p.into_inner());
+    if !missed_after_rest(&mut missed, std::time::Instant::now()) {
+        return;
+    }
+    drop(missed);
+    let name = vfx_host::plugin().info.name;
+    let mut text = format!("{name} ran out of graphics memory and left out the oldest windows.");
+    if let Some(hint) = hint {
+        text += " ";
+        text += hint;
+    }
+    LOG.note(&format!("warning: {text}"));
+    if !host::show_error(effect, &text) {
+        LOG.note("warning: the host showed no message for the missing windows");
+    }
+}
+
+/// Keeps `now` in `missed`, and returns whether it's the first time or comes after a rest.
+fn missed_after_rest(missed: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    let last = missed.replace(now);
+    last.is_none_or(|last| now.duration_since(last) >= MISSING_WINDOWS_REST)
+}
+
 /// A frame rendered, when it finished, and where it stood in its stream.
 #[derive(Clone, Copy)]
 struct LastRender {
     frame: i64,
     finished: std::time::Instant,
     stream: StreamPosition,
+}
+
+impl LastRender {
+    /// What the next render goes by. Nothing after a failed one, which may have checked no earlier
+    /// frame, so that the next one checks them all.
+    fn ended(frame: i64, stream: StreamPosition, succeeded: bool) -> Option<Self> {
+        succeeded.then(|| Self {
+            frame,
+            finished: std::time::Instant::now(),
+            stream,
+        })
+    }
 }
 
 /// Where a render stands among the renders before it.
@@ -1076,6 +1124,7 @@ fn create_instance(effect: OfxImageEffectHandle) -> Result<(), OfxStatus> {
         effect: instance,
         last_render: std::sync::Mutex::new(None),
         error_shown: std::sync::atomic::AtomicBool::new(false),
+        windows_missed: std::sync::Mutex::new(None),
     }));
     // SAFETY: an instance handle; the pointer is freed in destroy-instance.
     check_status(unsafe {
@@ -1163,6 +1212,12 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
                 Err(failure.status())
             }
         };
+        if rendered.is_ok() && host_stream.may_be_exported() {
+            let report = kept.effect.report();
+            if report.atlas_full {
+                note_missing_windows(effect, &kept.windows_missed, report.atlas_hint);
+            }
+        }
         // A report clones what the effect found, so it isn't asked for every frame.
         if last.is_none() || frame.rem_euclid(FRAMES_PER_REPORT) == 0 {
             let report = kept.effect.report();
@@ -1176,11 +1231,8 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
                 LOG.note(&format!("warning: the GPU didn't draw: {fault}"));
             }
         }
-        *kept.last_render.lock().unwrap_or_else(|p| p.into_inner()) = Some(LastRender {
-            frame,
-            finished: std::time::Instant::now(),
-            stream,
-        });
+        *kept.last_render.lock().unwrap_or_else(|p| p.into_inner()) =
+            LastRender::ended(frame, stream, rendered.is_ok());
         return rendered;
     }
     let fresh = vfx_host::CpuInstance::new(vfx_host::plugin().make, false).ok_or(kOfxStatFailed)?;
@@ -1566,8 +1618,34 @@ mod tests {
             + 1
     }
 
+    mod missing_windows {
+        use super::*;
+
+        /// Windows can go missing on and off through a whole export.
+        #[test]
+        fn shown_after_rest() {
+            let (mut missed, start) = (None, std::time::Instant::now());
+            let shown = [0, 1, 50, 100, 159, 219, 220]
+                .map(|s| missed_after_rest(&mut missed, start + std::time::Duration::from_secs(s)));
+            assert_eq!(shown, [true, false, false, false, false, true, false]);
+        }
+    }
+
     mod stream_position {
         use super::*;
+
+        /// The position of a render straight after one that checked everything, or failed.
+        fn straight_after(succeeded: bool) -> StreamPosition {
+            let last = LastRender::ended(100, StreamPosition::default(), succeeded);
+            stream_position(last, 101, std::time::Instant::now())
+        }
+
+        /// Frames edited before a failed render are still unchecked after it.
+        #[test]
+        fn failure_checks_all() {
+            assert!(straight_after(true).after_check);
+            assert!(!straight_after(false).earlier_unchanged());
+        }
 
         #[test]
         fn only_forward_steps_continue() {

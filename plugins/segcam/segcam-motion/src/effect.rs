@@ -299,7 +299,9 @@ impl CpuEffect for SegcamMotion {
     }
 
     fn report(&self) -> Report {
-        self.renderer.lock().report()
+        let mut report = self.renderer.lock().report();
+        report.atlas_hint = Some("Lowering Trail frames or Swarm max tiles helps.");
+        report
     }
 
     fn device_lost(&mut self) {
@@ -318,6 +320,15 @@ mod tests {
     use super::*;
     use vfx_core::ParamKind;
     use vfx_core::cpu::{Argb, History, ViewMut};
+
+    #[test]
+    fn atlas_hint_uses_labels() {
+        let hint = SegcamMotion::default().report().atlas_hint.unwrap();
+        for name in ["trail", "max_tiles"] {
+            let label = PARAMS.iter().find(|p| p.name == name).unwrap().label;
+            assert!(hint.contains(label), "{label}");
+        }
+    }
 
     #[test]
     fn default_params_match_segcam_1_1() {
