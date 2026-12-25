@@ -16,12 +16,12 @@ use std::ops::{RangeBounds, RangeInclusive};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::LazyLock;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use vfx_core::cpu::{FrameSource, Image};
 use vfx_core::{Reading, RenderError, Report};
 use vfx_plugin::vfx_host::by_rows;
+use web_time::Instant;
 
 use crate::analysed_frame::{AnalysedFrames, FinishedFrame};
 use crate::faces::{AnalysedImage, LiveFaces};
