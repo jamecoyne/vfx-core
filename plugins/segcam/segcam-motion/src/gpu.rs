@@ -26,6 +26,7 @@ use crate::render::RenderSettings;
 use crate::swarm::{ShadowKernel, Tile};
 pub use crate::swarm_pass::{AtlasAllocation, Slot};
 use crate::swarm_pass::{DrawError, DrawFrame, Layers, SwarmPass, SwarmPipelines};
+use crate::tile_gate::Entry;
 
 /// Holds segcam's pipelines on one device, along with that device's loss and error record.
 pub struct GpuContext {
@@ -469,6 +470,25 @@ impl Drawer {
             self.errors_at_render_start = self.dev.error_count();
         }
         tiles_lost
+    }
+
+    /// See [`SwarmPass::enter_gate`].
+    pub(crate) fn enter_gate(&mut self, entry: Entry) {
+        self.pass.enter_gate(entry);
+    }
+
+    pub(crate) fn leave_gate(&mut self) {
+        self.pass.leave_gate();
+    }
+
+    /// See [`SwarmPass::room_refused`].
+    pub(crate) fn room_refused(&self) -> bool {
+        self.pass.room_refused()
+    }
+
+    /// See [`SwarmPass::start_over_alone`].
+    pub(crate) fn start_over_alone(&mut self, entry: Entry) {
+        self.pass.start_over_alone(entry);
     }
 
     /// Widens the tile atlas so a tile `canvas_width` wide fits.

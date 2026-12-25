@@ -26,6 +26,7 @@ pub mod render;
 pub mod swarm;
 pub mod swarm_pass;
 mod tile_cut;
+mod tile_gate;
 #[cfg(target_arch = "wasm32")]
 mod web_faces;
 

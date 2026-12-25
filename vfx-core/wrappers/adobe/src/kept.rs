@@ -196,8 +196,6 @@ struct Slot<K, E> {
     key: K,
     /// `None` while a render has the effect.
     effect: Option<E>,
-    /// The GPU memory the effect held when it was last put back.
-    bytes: u64,
     /// When the effect was put back.
     idle_since: Instant,
 }
@@ -244,8 +242,6 @@ pub(crate) struct KeptEffects<K, E> {
 impl<K: Copy + PartialEq, E> KeptEffects<K, E> {
     /// The most keys with an effect. The one idle longest goes first.
     const CAPACITY: usize = 8;
-    /// The most GPU memory the effects hold while one of them is idle.
-    const BYTES: u64 = 2 << 30;
     /// How long an effect stays idle, and a key refused.
     const LIFETIME: Duration = Duration::from_secs(10);
     /// How long a render waits before it makes an effect of its own. The
@@ -306,7 +302,6 @@ impl<K: Copy + PartialEq, E> KeptEffects<K, E> {
                     slots.slots.push(Slot {
                         key,
                         effect: None,
-                        bytes: 0,
                         idle_since: Instant::now(),
                     });
                 }
@@ -428,31 +423,23 @@ impl<K: Copy + PartialEq, E> Lent<'_, K, E> {
         slots.refused.push((self.key, Instant::now()));
     }
 
-    fn put_back(mut self, bytes: u64) {
+    fn put_back(mut self) {
         if !self.has_slot {
             return;
         }
         let mut slots = self.effects.slots();
         if let Some(slot) = slots.slot(&self.key) {
             slot.effect = self.effect.take();
-            slot.bytes = bytes;
             slot.idle_since = Instant::now();
         }
-        let mut dropped = Vec::new();
-        while slots.slots.iter().map(|slot| slot.bytes).sum::<u64>() > KeptEffects::<K, E>::BYTES
-            && let Some(oldest) = slots.take_oldest(&self.key)
-        {
-            dropped.push(oldest);
-        }
-        drop(slots);
     }
 }
 
 impl<K: Copy + PartialEq + Send, E: Send> Lent<'static, K, E> {
-    /// Keeps the effect, which holds `bytes` of GPU memory, for later renders.
-    pub(crate) fn keep(self, bytes: u64) {
+    /// Keeps the effect for later renders.
+    pub(crate) fn keep(self) {
         let effects = self.effects;
-        self.put_back(bytes);
+        self.put_back();
         effects.start_expiring();
     }
 }
@@ -585,7 +572,7 @@ mod tests {
     fn shut_down_ends_expiry_thread() {
         static EFFECTS: Effects = Effects::new();
         let make = || Ok::<_, !>(1);
-        EFFECTS.take('a', 10, make).unwrap().keep(0);
+        EFFECTS.take('a', 10, make).unwrap().keep();
         assert!(EFFECTS.slots().expiry.is_some());
         EFFECTS.shut_down();
         assert!(EFFECTS.slots().expiry.is_none());
@@ -595,7 +582,7 @@ mod tests {
     #[test]
     fn put_back_keeps_effect_of_key() {
         let effects = Effects::new();
-        lend(&effects, 'a', 10, 1).put_back(0);
+        lend(&effects, 'a', 10, 1).put_back();
         assert_eq!(*lend(&effects, 'b', 10, 2), 2);
         assert_eq!(*lend(&effects, 'a', 10, 3), 1);
     }
@@ -614,7 +601,7 @@ mod tests {
         let first = lend(&effects, 'a', 11, 2);
         let second = lend(&effects, 'a', 12, 3);
         assert_eq!((*first, *second), (2, 3));
-        first.put_back(0);
+        first.put_back();
         assert_eq!(*lend(&effects, 'a', 13, 4), 4);
     }
 
@@ -624,8 +611,8 @@ mod tests {
         let first = lend(&effects, 'a', 10, 1);
         let second = lend(&effects, 'a', 11, 2);
         assert_eq!(*second, 2);
-        first.put_back(0);
-        second.put_back(0);
+        first.put_back();
+        second.put_back();
         assert_eq!(*lend(&effects, 'a', 12, 3), 1);
     }
 
@@ -641,13 +628,13 @@ mod tests {
                     let make = || Ok::<_, !>(2);
                     let lent = effects.lend('a', frame, Duration::from_secs(60), make);
                     sender.send(frame).unwrap();
-                    lent.unwrap().put_back(0);
+                    lent.unwrap().put_back();
                 });
                 while effects.slots().waiting.len() <= waiting {
                     std::thread::yield_now();
                 }
             }
-            first.put_back(0);
+            first.put_back();
         });
         assert_eq!(order.try_iter().collect::<Vec<_>>(), [11, 12, 13]);
     }
@@ -656,35 +643,16 @@ mod tests {
     fn new_key_past_capacity_drops_oldest() {
         let effects = Effects::new();
         for key in ('a'..).take(Effects::CAPACITY + 1) {
-            lend(&effects, key, 0, 1).put_back(0);
+            lend(&effects, key, 0, 1).put_back();
         }
         assert_eq!(effects.slots().slots.len(), Effects::CAPACITY);
         assert_eq!(*lend(&effects, 'a', 0, 2), 2);
     }
 
     #[test]
-    fn put_back_past_byte_limit_drops_oldest() {
-        let effects = Effects::new();
-        for key in ['a', 'b', 'c'] {
-            lend(&effects, key, 0, 1).put_back(Effects::BYTES / 2);
-        }
-        assert_eq!(*lend(&effects, 'a', 0, 2), 2);
-        assert_eq!(*lend(&effects, 'b', 0, 2), 1);
-    }
-
-    #[test]
-    fn effect_past_byte_limit_stays_alone() {
-        let effects = Effects::new();
-        lend(&effects, 'a', 0, 1).put_back(1);
-        lend(&effects, 'b', 0, 1).put_back(Effects::BYTES + 1);
-        assert_eq!(effects.slots().slots.len(), 1);
-        assert_eq!(*lend(&effects, 'b', 0, 2), 1);
-    }
-
-    #[test]
     fn expire_drops_idle_effects() {
         let effects = Effects::new();
-        lend(&effects, 'a', 10, 1).put_back(0);
+        lend(&effects, 'a', 10, 1).put_back();
         let now = Instant::now();
         effects.expire(now);
         assert_eq!(effects.slots().slots.len(), 1);

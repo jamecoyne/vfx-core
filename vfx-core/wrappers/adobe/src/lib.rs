@@ -229,11 +229,10 @@ const SECOND_LAYER_CHECKOUT_ID: i32 = 1;
 /// read it. After Effects hands out the pixels of each checkout once.
 const READ_AGAIN: i32 = 1 << 16;
 /// How often a render can read one earlier frame: to render, and again after a
-/// lost device.
-const READS: i32 = 2;
-/// The same for a render with a kept effect, which also compares frames and
-/// renders again after a full atlas.
-const KEYED_READS: i32 = 4;
+/// lost device, a full GPU, or a changed frame that uncovers windows.
+const READS: i32 = 4;
+/// The same for a render with a kept effect, which also compares frames.
+const KEYED_READS: i32 = READS + 1;
 const EFFECT_LAYER_PARAM_INDEX: i32 = 0;
 
 fn specs() -> &'static [ParamSpec] {
@@ -878,6 +877,10 @@ impl<C: CpuDepth> FrameSource for LayerFrames<'_, C> {
     fn fixed(&self) -> bool {
         self.keyed
     }
+
+    fn many_at_once(&self) -> bool {
+        true
+    }
 }
 
 fn channel_bits<C: CpuDepth>() -> i16 {
@@ -1013,27 +1016,19 @@ fn render_kept(
         }
         Err(e) => {
             if e == ae::Error::InterruptCancel {
-                let bytes = effect.instance.report().atlas_bytes;
-                effect.keep(bytes);
+                effect.keep();
             }
             return Err(e);
         }
     }
-    let mut rendered = render_with(&effect.instance, plan, current, earlier, output);
-    // A render that the GPU gave no room for tiles left out windows. It gets the
-    // room of the idle effects.
-    if rendered.is_ok() && effect.instance.report().atlas_full && KEPT_EFFECTS.clear() {
-        *effect = KeptEffect::new()?;
-        rendered = render_with(&effect.instance, plan, current, earlier, output);
-    }
+    let rendered = render_with(&effect.instance, plan, current, earlier, output);
     // After Effects interrupts a render when the user moves on. The frames it
     // didn't hand over count as missing, so the work on the others is good.
     let usable = matches!(rendered, Ok(()) | Err(ae::Error::InterruptCancel));
-    let report = effect.instance.report();
-    if usable && !report.atlas_full {
+    if usable {
         effect.current_reads.note(frame, current_hash);
         effect.stream.note(frame, Instant::now());
-        effect.keep(report.atlas_bytes);
+        effect.keep();
     }
     rendered
 }
@@ -1045,7 +1040,7 @@ fn render_with(
     earlier: &mut EarlierFrames,
     output: &mut ae::Layer,
 ) -> Result<(), ae::Error> {
-    instance.with(|effect| {
+    let rendered = instance.with(|effect| {
         catch_unwind(AssertUnwindSafe(|| match output.bit_depth() {
             8 => render_at_depth::<u8>(effect, plan, current, earlier, output),
             16 => render_at_depth::<u16>(effect, plan, current, earlier, output),
@@ -1053,7 +1048,13 @@ fn render_with(
             _ => Err(ae::Error::BadCallbackParameter),
         }))
         .unwrap_or(Err(ae::Error::BadCallbackParameter))
-    })
+    });
+    // An export must not leave windows out.
+    if rendered.is_ok() && instance.report().atlas_full {
+        LOG.note("error: the GPU has too little memory for this frame's windows");
+        return Err(ae::Error::OutOfMemory);
+    }
+    rendered
 }
 
 fn render_at_depth<C: CpuDepth>(

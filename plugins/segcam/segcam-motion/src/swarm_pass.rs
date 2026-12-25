@@ -25,6 +25,7 @@ use crate::pixel::{Argb, Channel, View, ViewMut};
 use crate::render::{OutputMode, RenderSettings, SwarmBackground};
 use crate::swarm::{ShadowKernel, SwarmMetrics, Tile, TileFrame, TitleBar, window_rect};
 use crate::tile_cut::{self, CutInstance, CutPass, TileCut};
+use crate::tile_gate::{Entry, Pass, TileGate, TileRoom};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
@@ -224,6 +225,8 @@ pub(crate) struct AtlasBudget {
     next_member: AtomicU64,
     /// The atlases of every instance on the device.
     instances: Mutex<Vec<Weak<Mutex<Atlases>>>>,
+    /// Bounds the atlases of exact renders, which the limit doesn't.
+    gate: Arc<TileGate>,
 }
 
 /// What one atlas asks of the budget.
@@ -251,8 +254,15 @@ impl Demand {
 }
 
 impl AtlasBudget {
+    #[cfg(test)]
     fn new(limit: u64) -> Self {
+        Self::with_gate(limit, limit)
+    }
+
+    /// `exact_limit` is what the atlases hold together at most in exact renders.
+    fn with_gate(limit: u64, exact_limit: u64) -> Self {
         Self {
+            gate: TileGate::new(exact_limit),
             limit: AtomicU64::new(limit),
             held: AtomicU64::new(0),
             demands: Mutex::default(),
@@ -267,25 +277,26 @@ impl AtlasBudget {
         instances.push(Arc::downgrade(atlases));
     }
 
-    /// Empties the tile atlases of idle instances, the longest idle first, until `bytes` more
-    /// fit the limit or none is left. An instance whose lock is taken isn't idle.
-    fn empty_idle(&self, device: &wgpu::Device, bytes: u64) {
+    /// Empties the tile atlases of instances idle for `idle_for`, the longest idle first, until
+    /// `enough` or none is left. An instance whose lock is taken isn't idle.
+    fn empty_idle(&self, device: &wgpu::Device, idle_for: Duration, enough: impl Fn() -> bool) {
         let instances: Vec<_> = (lock(&self.instances).iter())
             .filter_map(Weak::upgrade)
             .collect();
         let mut idle: Vec<_> = (instances.iter())
             .filter_map(|instance| {
                 let atlases = instance.try_lock().ok()?;
-                atlases.is_idle().then_some((atlases.last_render, instance))
+                (atlases.is_idle(idle_for)).then_some((atlases.last_render, instance))
             })
             .collect();
         idle.sort_by_key(|&(last_render, _)| last_render);
         for (_, instance) in idle {
-            if self.room() >= bytes {
+            if enough() {
                 return;
             }
             if let Ok(mut atlases) = instance.try_lock()
-                && atlases.is_idle()
+                && atlases.is_idle(idle_for)
+                && atlases.tiles.gives_room()
             {
                 atlases.tiles = atlases.tiles.emptied(device);
                 atlases.tiles_lost = true;
@@ -382,9 +393,13 @@ impl AtlasBudget {
         limit.saturating_sub(self.held.load(Ordering::Acquire))
     }
 
-    #[cfg(test)]
     pub(crate) fn held(&self) -> u64 {
         self.held.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate(&self) -> &TileGate {
+        &self.gate
     }
 
     #[cfg(test)]
@@ -431,6 +446,10 @@ struct Atlas {
     /// It had an exact render, so its host can hand earlier frames over again, as an editor
     /// does. Resolve's playback turns live when it drops a frame.
     rereads: bool,
+    /// An exact render's right to grow it.
+    pass: Option<Pass>,
+    /// The gate or the GPU refused that render a growth.
+    room_refused: bool,
     member: u64,
     /// The layers a shrink keeps. New rects go below it, and the texture shrinks once the
     /// layers above are empty.
@@ -569,6 +588,8 @@ impl Atlas {
             budget,
             exact: false,
             rereads: false,
+            pass: None,
+            room_refused: false,
             drain_to: None,
             shrink_refused: None,
             expected_layers: None,
@@ -585,9 +606,20 @@ impl Atlas {
         atlas
     }
 
+    /// The layers' width and height in an atlas that was emptied.
+    const EMPTIED_SIZE: (u32, u32) = (1024, 1024);
+
+    /// Whether [`Self::emptied`] takes less memory.
+    fn gives_room(&self) -> bool {
+        let (width, height) = Self::EMPTIED_SIZE;
+        let size = (width.min(self.limits.side), height.min(self.limits.side));
+        let emptied = self.bytes(size, atlas_layers(size, 2, self.limits.layers));
+        self.pending_growth.is_some() || self.bytes(self.size, self.layers) > emptied
+    }
+
     /// An empty atlas in this one's place, at the size a new one has.
     fn emptied(&self, device: &wgpu::Device) -> Self {
-        let size = (1024, 1024);
+        let size = Self::EMPTIED_SIZE;
         let budget = self.budget.clone();
         let mut atlas = Self::new(device, self.label, self.format, size, self.limits, budget);
         (atlas.exact, atlas.rereads) = (self.exact, self.rereads);
@@ -848,14 +880,18 @@ impl Atlas {
         let held = self.bytes(self.size, self.layers);
         if let Some(budget) = self.budget.as_ref().filter(|_| !self.exact) {
             let missing = (u64::from(needed) * self.bytes(size, 1)).saturating_sub(held);
-            budget.empty_idle(device, missing);
+            budget.empty_idle(device, Atlases::IDLE_AFTER, || budget.room() >= missing);
         }
         let own_limit = self.limits.bytes.min(self.ceiling);
-        let budgeted =
-            (self.budget.as_ref()).map_or(u64::MAX, |b| b.most_for(self.member, held, self.exact));
+        let budgeted = match (&self.pass, &self.budget) {
+            (Some(pass), _) => pass.most_bytes(),
+            (None, Some(budget)) => budget.most_for(self.member, held, self.exact),
+            (None, None) => u64::MAX,
+        };
         let most_layers = own_limit.min(budgeted) / self.bytes(size, 1);
         if u64::from(needed) * self.bytes(size, 1) > budgeted {
             self.note_refusal();
+            self.room_refused = true;
         }
         let most = u64::from(self.limits.layers).min(most_layers) as u32;
         let layers = atlas_layers(size, wanted.min(most), most);
@@ -869,7 +905,19 @@ impl Atlas {
         let reserved = self.bytes(size, layers).saturating_sub(held);
         if let Some(budget) = &self.budget {
             if self.exact {
-                budget.empty_idle(device, reserved);
+                let enough = || budget.room() >= reserved;
+                budget.empty_idle(device, Atlases::IDLE_AFTER, enough);
+                if let Some(pass) = &mut self.pass
+                    && !pass.take(reserved, budget.held())
+                {
+                    // Every idle atlas goes before a render that runs beside others is refused.
+                    let room = pass.room_for(reserved);
+                    budget.empty_idle(device, Duration::ZERO, || budget.held() <= room);
+                    if !pass.take(reserved, budget.held()) {
+                        self.room_refused = true;
+                        return false;
+                    }
+                }
                 budget.take_unchecked(reserved);
             } else if !budget.take(reserved) {
                 self.note_refusal();
@@ -907,6 +955,7 @@ impl Atlas {
                     (self.layers, self.layers)
                 };
                 if !self.request_layers(device, size, needed, wanted) {
+                    self.room_refused |= self.last_refusal.is_some();
                     return false;
                 }
             }
@@ -1056,10 +1105,43 @@ impl Atlases {
     /// play together don't empty each other's atlases.
     const IDLE_AFTER: Duration = Duration::from_secs(10);
 
-    /// Whether another instance may empty the tile atlas. Never in a live host, which can't hand
-    /// earlier frames over again.
-    fn is_idle(&self) -> bool {
-        self.tiles.rereads && !self.rendering && self.last_render.elapsed() >= Self::IDLE_AFTER
+    /// Whether another instance may empty the tile atlas, `idle_for` after its last render. After
+    /// a live render it isn't idle before [`Self::IDLE_AFTER`]. Never in a live host, which can't
+    /// hand earlier frames over again.
+    fn is_idle(&self, idle_for: Duration) -> bool {
+        let idle_for = match self.tiles.exact {
+            true => idle_for,
+            false => idle_for.max(Self::IDLE_AFTER),
+        };
+        let in_use = self.rendering || self.tiles.pass.is_some();
+        self.tiles.rereads && !in_use && self.last_render.elapsed() >= idle_for
+    }
+}
+
+/// What the gate counts for a render of the instance with `atlases`.
+struct InstanceRoom<'a> {
+    shared: &'a SwarmPipelines,
+    atlases: &'a Mutex<Atlases>,
+}
+
+impl TileRoom for InstanceRoom<'_> {
+    fn held(&self) -> u64 {
+        self.shared.tile_budget.held()
+    }
+
+    fn own(&self) -> u64 {
+        let tiles = &lock(self.atlases).tiles;
+        tiles.bytes(tiles.size, tiles.layers)
+    }
+
+    fn empty_idle(&self, bytes: u64) {
+        let budget = &self.shared.tile_budget;
+        // Its own atlas stays.
+        lock(self.atlases).rendering = true;
+        budget.empty_idle(&self.shared.device, Duration::ZERO, || {
+            budget.held() <= bytes
+        });
+        lock(self.atlases).rendering = false;
     }
 }
 
@@ -1340,7 +1422,10 @@ impl SwarmPipelines {
             cut: TileCut::new(device),
             glyphs: glyph_atlas(device, queue),
             grid: std::sync::OnceLock::new(),
-            tile_budget: Arc::new(AtlasBudget::new(SwarmPass::TILE_BUDGET_BYTES)),
+            tile_budget: Arc::new(AtlasBudget::with_gate(
+                SwarmPass::TILE_BUDGET_BYTES,
+                SwarmPass::gate_limit(vfx_core::device::memory(device)),
+            )),
         })
     }
 
@@ -1850,6 +1935,55 @@ impl SwarmPass {
             time_out_next_readback: false,
             shared,
         }
+    }
+
+    /// What the tile atlases of the renders inside the gate hold at most, on a card with `card`
+    /// bytes: all but a reserve for the host and the face models. At least what one atlas may hold.
+    fn gate_limit(card: Option<u64>) -> u64 {
+        const RESERVE: u64 = 5 << 30;
+        (card.unwrap_or(0).saturating_sub(RESERVE)).max(Self::TILE_BUDGET_BYTES)
+    }
+
+    /// Waits until the card has room for an exact render. The room is the instance's until
+    /// [`Self::leave_gate`].
+    pub(crate) fn enter_gate(&mut self, entry: Entry) {
+        self.leave_gate();
+        let room = InstanceRoom {
+            shared: &self.shared,
+            atlases: &self.atlases,
+        };
+        let pass = self.shared.tile_budget.gate.enter(entry, &room);
+        let tiles = &mut lock(&self.atlases).tiles;
+        (tiles.pass, tiles.room_refused) = (Some(pass), false);
+    }
+
+    /// Whether the render was refused room it might get if it runs alone.
+    pub(crate) fn room_refused(&self) -> bool {
+        lock(&self.atlases).tiles.room_refused
+    }
+
+    pub(crate) fn leave_gate(&mut self) {
+        let mut atlases = lock(&self.atlases);
+        let held = atlases.tiles.bytes(atlases.tiles.size, atlases.tiles.layers);
+        let pass = atlases.tiles.pass.take();
+        atlases.rendering = false;
+        atlases.last_render = Instant::now();
+        drop(atlases);
+        if let Some(pass) = pass {
+            pass.note_need(held);
+        }
+    }
+
+    /// Drops every tile and waits to be the only render, for one that found no room.
+    pub(crate) fn start_over_alone(&mut self, entry: Entry) {
+        self.leave_gate();
+        let mut atlases = lock(&self.atlases);
+        atlases.tiles = atlases.tiles.emptied(&self.shared.device);
+        drop(atlases);
+        self.enter_gate(Entry {
+            alone: true,
+            ..entry
+        });
     }
 
     /// The GPU memory the tile and title bar atlases hold, with the textures they move to.
@@ -4468,6 +4602,29 @@ mod tests {
             std::iter::from_fn(|| atlas.place(device, queue, 1024, 1024)).collect()
         }
 
+        /// An idle instance gives its room once. After that emptying it again gains nothing.
+        #[test]
+        fn empty_idle_skips_emptied_atlas() {
+            let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+            let budget = Arc::new(AtlasBudget::new(4 * LAYER));
+            let mut tiles = budgeted_atlas(&device, &budget);
+            fill(&device, &queue, &mut tiles);
+            (tiles.exact, tiles.rereads) = (true, true);
+            let idle = Arc::new(Mutex::new(Atlases {
+                bars: budgeted_atlas(&device, &budget),
+                tiles,
+                rendering: false,
+                last_render: Instant::now(),
+                tiles_lost: false,
+            }));
+            budget.register(&idle);
+            for emptied in [true, false] {
+                lock(&idle).tiles_lost = false;
+                budget.empty_idle(&device, Duration::ZERO, || false);
+                assert_eq!(lock(&idle).tiles_lost, emptied);
+            }
+        }
+
         #[test]
         fn growth_stops_at_limit() {
             let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
@@ -4920,6 +5077,15 @@ mod tests {
         }
         assert!(atlas.shelves.is_empty());
         assert!(atlas.rows.iter().all(|rows| rows.is_whole(1024)));
+    }
+
+    #[test]
+    fn gate_limit_by_card() {
+        let limit = |gib: u64| SwarmPass::gate_limit(Some(gib << 30)) >> 30;
+        assert_eq!([4, 6, 8, 12, 24].map(limit), [2, 2, 3, 7, 19]);
+        // An integrated GPU reports the memory it may share, here half of 32 GiB.
+        assert_eq!(limit(16), 11);
+        assert_eq!(SwarmPass::gate_limit(None) >> 30, 2, "a card that doesn't tell");
     }
 
     /// The windows of a trail differ in height. The atlas holds at most twice their texels.

@@ -38,6 +38,7 @@ use crate::render::{
 };
 use crate::swarm::{self, SwarmMetrics, Tile};
 use crate::swarm_pass::{DrawError, DrawFrame, Layers};
+use crate::tile_gate::{Entry, OnThread};
 
 /// The render error for a grid that couldn't be made or read back.
 fn grid_failure(error: GridError) -> RenderError {
@@ -184,6 +185,9 @@ pub struct IncrementalRenderer {
     /// This render may be exported under a fetch budget, so an earlier frame's windows stay out
     /// until its background is all read.
     whole_only: bool,
+    /// The windows of the last render beside others didn't fit the GPU although it drew alone.
+    /// The next ones don't try again until they do.
+    full_alone: bool,
     /// [`RenderPlan::reused_faces_need_windows`] in the last render.
     reused_faces_had_windows: Option<bool>,
     faces_wanted: bool,
@@ -465,13 +469,68 @@ impl IncrementalRenderer {
         number: i64,
         out: &mut ViewMut<C>,
     ) -> Result<(), RenderError> {
+        let exact = s.mode == OutputMode::Swarm && !source.live();
+        if exact && source.many_at_once() && !cfg!(target_arch = "wasm32") {
+            return self.render_beside_others(s, texture, source, count, number, out);
+        }
         self.render_once(s, texture, source, count, number, out)?;
         // A frame that changed since the last render may uncover windows whose room went, after
         // this render chose the frames to read. The second render cuts them again.
-        if s.mode == OutputMode::Swarm && !source.live() && self.atlas.shows_freed() {
+        if exact && self.atlas.shows_freed() {
             self.render_once(s, texture, source, count, number, out)?;
         }
         Ok(())
+    }
+
+    /// [`Self::render`] for a host that renders many frames at once. It waits until the GPU has
+    /// room for this one, and draws again alone if the others left too little after all.
+    fn render_beside_others<C: Depth>(
+        &mut self,
+        s: &RenderSettings,
+        texture: Option<vfx_core::GpuFrame<'_>>,
+        source: &mut dyn FrameSource,
+        count: usize,
+        number: i64,
+        out: &mut ViewMut<C>,
+    ) -> Result<(), RenderError> {
+        let _on_thread = OnThread::new();
+        let canvas = (out.width.unsigned_abs(), out.height.unsigned_abs());
+        // The blended canvas, the host's copy of it and the frame, the depth buffer, and the
+        // frame at 8 bit with its upload.
+        let texel_bytes = 3 * size_of::<Argb<C>>() as u64 + 12;
+        let entry = Entry {
+            canvas,
+            other_bytes: u64::from(canvas.0) * u64::from(canvas.1) * texel_bytes,
+            alone: false,
+        };
+        self.open_drawer();
+        if let Some(drawer) = &mut self.drawer {
+            drawer.enter_gate(entry);
+        }
+        if !self.full_alone {
+            self.atlas.end_eviction();
+        }
+        let mut rendered = self.render_once(s, texture, source, count, number, out);
+        // Other renders held the room this one's windows needed.
+        if rendered.is_ok()
+            && self.atlas.evicted_before.is_some()
+            && !self.full_alone
+            && let Some(drawer) = self.drawer.as_mut().filter(|d| d.room_refused())
+        {
+            self.atlas = AtlasPlacements::default();
+            drawer.start_over_alone(entry);
+            rendered = self.render_once(s, texture, source, count, number, out);
+        }
+        self.full_alone = self.atlas.evicted_before.is_some();
+        // A frame that changed since the last render may uncover windows whose room went, after
+        // this render chose the frames to read. The second render cuts them again.
+        if rendered.is_ok() && self.atlas.shows_freed() {
+            rendered = self.render_once(s, texture, source, count, number, out);
+        }
+        if let Some(drawer) = &mut self.drawer {
+            drawer.leave_gate();
+        }
+        rendered
     }
 
     /// [`Self::render`] without the second render for uncovered windows.
@@ -5443,6 +5502,45 @@ mod tests {
             let expected = render_budgeted(&mut renderer(), &s, &frames, 13, frames.len()).pixels;
             assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
             assert!(!kept.report().atlas_full);
+        }
+
+        /// The frames of a host that renders many at once.
+        struct BesideOthers<'a>(&'a [Vec<Argb<u8>>]);
+
+        impl FrameSource for BesideOthers<'_> {
+            fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
+                let pixels = self.0.get(index);
+                f(pixels.map(|p| Image::U8(View::from_pixels(p, W, H))));
+            }
+
+            fn many_at_once(&self) -> bool {
+                true
+            }
+        }
+
+        /// More renders at once than the card holds tiles for.
+        #[test]
+        fn concurrent_exact_renders_keep_windows() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let (frames, s) = (crossing(), swarm_settings());
+            let expected = render_budgeted(&mut renderer(), &s, &frames, 13, frames.len()).pixels;
+            let budget = dev.swarm.tile_budget();
+            budget.gate().set_limit(budget.held() + 12 * 64 * 64 * 4);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        let mut state = small_atlas(slot_context, &dev, 64);
+                        let mut drawn = vec![Argb::default(); (W * H) as usize];
+                        let out = &mut ViewMut::from_pixels(&mut drawn, W, H);
+                        let start = 13 - crate::previous_frames_needed(&s) as usize;
+                        let mut source = BesideOthers(&frames[start..]);
+                        (state.render_frame(&s, &mut source, 14 - start, 13, out)).unwrap();
+                        assert!(within_gpu_bound(&drawn, &expected));
+                        assert!(!state.report().atlas_full);
+                    });
+                }
+            });
         }
 
         /// A cold render cuts the whole trail before it draws. With a small atlas it matches a

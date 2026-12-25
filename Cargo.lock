@@ -3611,6 +3611,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "libloading 0.9.1",
+ "objc2-metal 0.3.2",
  "pollster",
  "tempfile",
  "thiserror 2.0.21",

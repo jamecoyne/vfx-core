@@ -549,6 +549,50 @@ pub fn luid(adapter: &wgpu::Adapter) -> Option<[u8; 8]> {
     }
 }
 
+/// The bytes of memory `device`'s card has, or on a GPU that shares the machine's memory, the
+/// most it may use. Returns `None` where the backend doesn't tell.
+pub fn memory(device: &wgpu::Device) -> Option<u64> {
+    match device.adapter_info().backend {
+        #[cfg(windows)]
+        wgpu::Backend::Dx12 => {
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+            // SAFETY: the guard and the D3D12 device it lends are used only in this function.
+            let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
+            // SAFETY: a live D3D12 device, and a factory and adapter made here.
+            let desc = unsafe {
+                let luid = hal.raw_device().GetAdapterLuid();
+                let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+                let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid).ok()?;
+                adapter.GetDesc1().ok()?
+            };
+            // An integrated GPU has a small part of its own and shares the rest.
+            let (own, shared) = (desc.DedicatedVideoMemory, desc.SharedSystemMemory);
+            Some(if own < 1 << 30 { own + shared } else { own } as u64)
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        wgpu::Backend::Vulkan => {
+            use ash::vk::MemoryHeapFlags;
+            // SAFETY: the guard and the physical device it lends are used only in this function.
+            let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            let instance = hal.shared_instance().raw_instance();
+            // SAFETY: the physical device belongs to this instance.
+            let memory =
+                unsafe { instance.get_physical_device_memory_properties(hal.raw_physical_device()) };
+            let heaps = memory.memory_heaps_as_slice().iter();
+            let on_card = heaps.filter(|heap| heap.flags.contains(MemoryHeapFlags::DEVICE_LOCAL));
+            on_card.map(|heap| heap.size).max()
+        }
+        #[cfg(target_vendor = "apple")]
+        wgpu::Backend::Metal => {
+            use objc2_metal::MTLDevice;
+            // SAFETY: the guard and the Metal device it lends are used only in this function.
+            let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+            Some(hal.raw_device().recommendedMaxWorkingSetSize())
+        }
+        _ => None,
+    }
+}
+
 /// A device from the slot. It stays open while anyone holds it. The slot drops its handle
 /// once the device is lost.
 pub struct Device {

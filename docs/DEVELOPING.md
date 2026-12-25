@@ -86,7 +86,9 @@ after a panic.
 
 After Effects on Windows keeps one effect for each input layer with its settings (`vfx-ae`'s
 `kept.rs`). Its receipt for the layer (`PF_GetCurrentState`) changes with every edit upstream, and a
-new receipt starts a new effect. Multi-Frame Rendering's threads take turns with it. It is dropped
+new receipt starts a new effect. Multi-Frame Rendering's threads take turns with it. Renders with an
+effect of their own run side by side, and segcam lets them wait until the graphics card has room for
+their windows (`tile_gate.rs`). An effect is dropped
 after 10 s without a render, and when After Effects unloads the plugin.
 
 Some renders still get an effect of their own:

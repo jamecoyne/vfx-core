@@ -393,6 +393,12 @@ pub trait FrameSource {
         false
     }
 
+    /// Whether the host renders many frames at once, each with an effect of its own, and waits
+    /// for them all. Their GPU memory adds up, so an effect may let some of them wait.
+    fn many_at_once(&self) -> bool {
+        false
+    }
+
     /// How many of the newest frames a [fixed](Self::fixed) source still has the pixels of, or
     /// will fetch. Older ones come as `None` for as long as it says so. An effect that keeps work
     /// works those frames out again if the source later stops being fixed.
