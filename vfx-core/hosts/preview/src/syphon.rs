@@ -62,6 +62,8 @@ struct Server {
     uuid: String,
     app: String,
     name: String,
+    /// When it was first heard of.
+    heard: Instant,
 }
 
 impl Server {
@@ -160,9 +162,15 @@ fn on_notification(notification: &NSNotification) {
         uuid,
         app: text("SyphonServerDescriptionAppNameKey").unwrap_or_default(),
         name: text("SyphonServerDescriptionNameKey").unwrap_or_default(),
+        heard: Instant::now(),
     };
     match servers.iter_mut().find(|known| known.uuid == server.uuid) {
-        Some(known) => *known = server,
+        Some(known) => {
+            *known = Server {
+                heard: known.heard,
+                ..server
+            }
+        }
         None => servers.push(server),
     }
 }
@@ -184,6 +192,8 @@ struct ServerState {
     /// A frame came in that wasn't taken yet.
     new_frame: bool,
     arrived: u64,
+    /// When its last message came in.
+    last_message: Option<Instant>,
     /// A message didn't reach the server, so it may not know this client.
     unreached: bool,
 }
@@ -310,6 +320,7 @@ unsafe extern "C-unwind" fn receive(
 ) -> *const CFData {
     // SAFETY: `info` and `data` are as `# Safety` says.
     let (state, data) = unsafe { (&*info.cast::<Mutex<ServerState>>(), data.as_ref()) };
+    lock(state).last_message = Some(Instant::now());
     match message {
         NEW_FRAME => {
             let mut state = lock(state);
@@ -387,37 +398,29 @@ pub struct Receiver {
 /// A server to connect to, again after it restarts.
 struct Chosen {
     server: Server,
-    /// The UUIDs of the servers of the same app and name that ran when it
-    /// stopped, none of which is this one restarted.
-    others: Vec<String>,
+    /// When it was last known to run.
+    alive: Instant,
 }
 
 impl Chosen {
     fn new(server: Server) -> Self {
         Self {
             server,
-            others: Vec::new(),
+            alive: Instant::now(),
         }
     }
 
     /// Where it is in `servers`. A restarted server has a new UUID.
     fn position(&self, servers: &[Server]) -> Option<usize> {
         let same = |s: &Server| s.uuid == self.server.uuid;
-        let restarted = |s: &Server| self.has_same_name(s) && !self.others.contains(&s.uuid);
-        (servers.iter().position(same)).or_else(|| servers.iter().position(restarted))
+        (servers.iter().position(same)).or_else(|| servers.iter().position(|s| self.is_restart(s)))
     }
 
-    fn has_same_name(&self, other: &Server) -> bool {
+    /// Whether `other` is this server started again: of the same app and name, and new when this
+    /// one was last alive. An app may start its new server shortly before it stops the old one.
+    fn is_restart(&self, other: &Server) -> bool {
         (&self.server.app, &self.server.name) == (&other.app, &other.name)
-    }
-
-    /// Takes it out of `servers`, as it stopped.
-    fn stopped(&mut self, servers: &mut Vec<Server>) {
-        servers.retain(|server| server.uuid != self.server.uuid);
-        self.others = (servers.iter())
-            .filter(|server| self.has_same_name(server))
-            .map(|server| server.uuid.clone())
-            .collect();
+            && other.heard + CHECK_INTERVAL > self.alive
     }
 }
 
@@ -564,6 +567,14 @@ impl Receiver {
         self.last_contact = Some(Instant::now());
         // No new frame doesn't mean it stopped: a still picture sends none.
         let running = is_running(&connection.server);
+        let last_message = lock(&connection.state).last_message;
+        if let Some(chosen) = &mut self.chosen {
+            let known = match running {
+                true => Some(Instant::now()),
+                false => last_message,
+            };
+            chosen.alive = known.map_or(chosen.alive, |known| known.max(chosen.alive));
+        }
         if running && !lock(&connection.state).unreached {
             return None;
         }
@@ -572,9 +583,7 @@ impl Receiver {
                 "Waiting for the Syphon server {}, which stopped",
                 connection.label
             ));
-            if let Some(chosen) = &mut self.chosen {
-                chosen.stopped(&mut lock(&SERVERS));
-            }
+            lock(&SERVERS).retain(|server| server.uuid != connection.server.uuid);
         }
         self.connection = None;
         self.imported = None;
@@ -803,6 +812,7 @@ mod tests {
                 uuid,
                 app: "Test".into(),
                 name: name.into(),
+                heard: Instant::now(),
             };
             lock(&SERVERS).push(server.clone());
             Self {
@@ -923,6 +933,7 @@ mod tests {
             uuid: format!("{app}{name}"),
             app: app.into(),
             name: name.into(),
+            heard: Instant::now(),
         };
         let servers = [
             server("Arena", "Composition"),
@@ -951,6 +962,11 @@ mod tests {
         let mut receiver = Receiver::start("Test: twin (2)".into(), 1920);
         eventually("a frame", || receiver.next_frame(&gpu));
         assert_eq!(receiver.connection.as_ref().unwrap().server, second.server);
+        eventually("a later sign of life", || {
+            receiver.next_frame(&gpu);
+            let alive = receiver.chosen.as_ref().unwrap().alive;
+            (alive > first.server.heard + CHECK_INTERVAL).then_some(())
+        });
         drop(second);
         eventually("the disconnect", || {
             assert_eq!(receiver.next_frame(&gpu), None);
@@ -964,6 +980,23 @@ mod tests {
         let connected = &receiver.connection.as_ref().unwrap().server;
         assert_eq!(*connected, restarted.server);
         assert_ne!(*connected, first.server);
+    }
+
+    /// The new server is there before the receiver notices that the old one went.
+    #[test]
+    fn reconnects_after_fast_restart() {
+        let (_turn, gpu) = crate::test_gpu();
+        let old = FakeServer::start("fast");
+        let mut receiver = Receiver::start("fast".into(), 1920);
+        eventually("a frame", || receiver.next_frame(&gpu));
+        std::thread::sleep(CHECK_INTERVAL + Duration::from_millis(100));
+        receiver.next_frame(&gpu);
+        // First beside the old one, as an app that starts its new server first.
+        let new = FakeServer::start("fast");
+        drop(old);
+        assert!(receiver.connection.is_some(), "not noticed yet");
+        eventually("a new frame", || receiver.next_frame(&gpu));
+        assert_eq!(receiver.connection.as_ref().unwrap().server, new.server);
     }
 
     /// The number after a label goes when the server before it does.
