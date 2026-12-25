@@ -2314,11 +2314,13 @@ impl Preview {
     fn feed_layer(&mut self) {
         let size = self.effects.size();
         let refit = match &self.layer {
-            Layer::Video(video) if video.info.size != size => Some(video.info.input.clone()),
+            Layer::Video(video) if video.info.size != size => Some(video.info.clone()),
             _ => None,
         };
-        if let Some(input) = refit {
-            match video::Video::open_fitted(input, size, None) {
+        if let Some(info) = refit {
+            // Closed first: a camera may not open twice.
+            self.layer = Layer::Off;
+            match video::Video::start_fitted(info, size) {
                 Ok(video) => self.layer = Layer::Video(Box::new(video)),
                 Err(e) => {
                     self.message = Some(e.to_string());

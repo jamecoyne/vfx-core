@@ -568,6 +568,11 @@ impl Video {
         Self::start_playing(info, gpu)
     }
 
+    /// As [`Self::open_fitted`] through ffmpeg, for an input probed before.
+    pub fn start_fitted(info: Info, size: (u32, u32)) -> Result<Self, VideoError> {
+        Self::start_playing(info.fitted(size), None)
+    }
+
     #[cfg_attr(not(gpu_input), allow(unused_variables))]
     #[cfg_attr(not(gpu_input), allow(unused_mut))]
     fn start_playing(mut info: Info, gpu: Option<&Gpu>) -> Result<Self, VideoError> {
