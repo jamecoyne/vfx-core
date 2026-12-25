@@ -999,6 +999,10 @@ unsafe fn process_cpu(
             if let Some(error) = interop_error {
                 instance.interop.record_render_error(error);
             }
+            use vfx_core::RenderError::{Gpu, Internal, OutOfMemory};
+            if let vfx_host::CpuRenderError::Render(OutOfMemory | Gpu(_) | Internal(_)) = &e {
+                instance.interop.drop_effect_frames();
+            }
         }
         #[cfg(target_os = "macos")]
         if on_gpu {

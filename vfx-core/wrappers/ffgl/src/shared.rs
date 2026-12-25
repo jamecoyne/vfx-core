@@ -34,6 +34,8 @@ const SETUP_GPU_WAIT: Duration = Duration::from_secs(5);
 /// How long after a failure that may clear (a device short of memory, a hang) setup is tried again.
 /// An FFGL instance can live a whole show, and a try costs a stall on the host's render thread.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The shortest time between two drops of the frames a CPU effect reads and draws into.
+const FRAME_DROP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Why the interop can't be used.
 #[derive(Debug)]
@@ -777,6 +779,32 @@ impl SetupOnThread {
     }
 }
 
+/// The frames a CPU effect reads and draws into, each made when first asked for.
+#[derive(Default)]
+struct EffectFrames {
+    /// The effect's copy of the input image, which it samples.
+    input: OnceLock<Frame>,
+    /// Compares the input image with `input` before [`Interop::take_input`] copies it over.
+    input_compare: OnceLock<InputCompare>,
+    /// Whether `input` holds the input of an earlier [`Interop::take_input`].
+    input_taken: AtomicBool,
+    output: OnceLock<Frame>,
+    dropped_at: Option<Instant>,
+}
+
+impl EffectFrames {
+    /// Drops the frames, so the next use makes them again, unless the last drop was less than
+    /// [`FRAME_DROP_INTERVAL`] before `now`.
+    fn drop_all(&mut self, now: Instant) {
+        if (self.dropped_at).is_none_or(|at| now.duration_since(at) >= FRAME_DROP_INTERVAL) {
+            *self = Self {
+                dropped_at: Some(now),
+                ..Self::default()
+            };
+        }
+    }
+}
+
 /// The shared images and semaphores of one plugin instance at one frame size.
 ///
 /// One API owns both images at a time, and `device_owns_images` says which. GL owns them
@@ -803,14 +831,7 @@ pub struct Interop {
     /// GPU again, and not only that the interop is back. The line also says whether that frame
     /// went in as a texture.
     first_present_after_reopen: AtomicBool,
-    /// A CPU effect's copy of the input image, which it samples. Made when first asked for.
-    input_frame: OnceLock<Frame>,
-    /// Compares the input image with `input_frame` before [`Self::take_input`] copies it over.
-    input_compare: OnceLock<InputCompare>,
-    /// Whether `input_frame` holds the input of an earlier [`Self::take_input`].
-    input_taken: AtomicBool,
-    /// The frame a CPU effect draws its output into. Made when first asked for.
-    output_frame: OnceLock<Frame>,
+    frames: EffectFrames,
     /// Whether the device owns both images. See the type's doc.
     device_owns_images: AtomicBool,
     /// Last, to drop after what was made on it.
@@ -877,10 +898,7 @@ impl Interop {
                 host_to_canvas,
                 canvas_to_host,
                 first_present_after_reopen: AtomicBool::new(false),
-                input_frame: OnceLock::new(),
-                input_compare: OnceLock::new(),
-                input_taken: AtomicBool::new(false),
-                output_frame: OnceLock::new(),
+                frames: EffectFrames::default(),
                 device_owns_images: AtomicBool::new(false),
             };
             let handoff = {
@@ -958,7 +976,7 @@ impl Interop {
     /// The frame a CPU effect samples, which [`Self::take_input`] fills. In the input image's
     /// format, at this interop's size.
     pub fn input(&self) -> &Frame {
-        self.input_frame.get_or_init(|| {
+        self.frames.input.get_or_init(|| {
             let format = self.input.format.texture_format();
             Frame::new(&self.device.gpu, self.size.0, self.size.1, format)
         })
@@ -966,7 +984,8 @@ impl Interop {
 
     /// The frame a CPU effect draws its output into, which [`Self::present`] shows.
     pub fn output(&self) -> &Frame {
-        self.output_frame
+        self.frames
+            .output
             .get_or_init(|| Frame::new(&self.device.gpu, self.size.0, self.size.1, FRAME_FORMAT))
     }
 
@@ -1000,7 +1019,7 @@ impl Interop {
     /// The host's context must be current and GL must own both images.
     pub unsafe fn take_input(&self) -> Result<bool, InteropError> {
         let input = self.input();
-        let compare = (self.input_compare).get_or_init(|| {
+        let compare = (self.frames.input_compare).get_or_init(|| {
             InputCompare::new(&self.device.gpu, &self.input.texture, &input.texture)
         });
         let _queue = self.lock_queue();
@@ -1008,7 +1027,7 @@ impl Interop {
         // SAFETY: GL owns both images, the queue lock is held, and the context is current.
         unsafe { self.hand_images_to_vulkan() }?;
         self.device_owns_images.store(true, Ordering::Relaxed);
-        let compared = self.input_taken.swap(true, Ordering::Relaxed);
+        let compared = self.frames.input_taken.swap(true, Ordering::Relaxed);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         if compared {
             compare.record(&mut encoder);
@@ -1431,6 +1450,14 @@ impl InteropSlot {
         self.current.as_ref()
     }
 
+    /// Has the interop make the frames for a CPU effect again, after a render that failed with a GPU
+    /// error. The GPU may have refused one of them, and a refused texture stays unusable.
+    pub fn drop_effect_frames(&mut self) {
+        if let Some(interop) = &mut self.current {
+            interop.frames.drop_all(Instant::now());
+        }
+    }
+
     /// The interop at `size`, set up if the instance has none and may try.
     ///
     /// # Safety
@@ -1778,6 +1805,23 @@ mod tests {
     /// Whether the slot is waiting to set up on a new device.
     fn waiting_for_new_device(slot: &InteropSlot) -> bool {
         slot.no_setup_before.is_some() && slot.backoff.is_some() && !slot.disabled
+    }
+
+    /// An error on every render drops the frames once a second, not once a render.
+    #[test]
+    fn effect_frame_drops_pause() {
+        let (gpu, _) = two_devices();
+        let mut frames = EffectFrames::default();
+        let start = Instant::now();
+        let mut dropped_after = |ms| {
+            (frames.output).get_or_init(|| Frame::new(&gpu, 8, 8, FRAME_FORMAT));
+            frames.drop_all(start + Duration::from_millis(ms));
+            frames.output.get().is_none()
+        };
+        assert_eq!(
+            [0, 500, 999, 1000, 1500].map(&mut dropped_after),
+            [true, false, false, true, false]
+        );
     }
 
     /// Effects that share a device: one being lost leaves the other's slot alone, whichever was
