@@ -991,7 +991,7 @@ mod tests {
         eventually("a frame", || receiver.next_frame(&gpu));
         std::thread::sleep(CHECK_INTERVAL + Duration::from_millis(100));
         receiver.next_frame(&gpu);
-        // First beside the old one, as an app that starts its new server first.
+        // Some apps start the new server before they stop the old one.
         let new = FakeServer::start("fast");
         drop(old);
         assert!(receiver.connection.is_some(), "not noticed yet");
