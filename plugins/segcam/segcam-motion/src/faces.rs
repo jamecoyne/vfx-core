@@ -393,6 +393,7 @@ mod models {
                 blobs: Vec::new(),
                 body_time: None,
                 failed: true,
+                load_time: Duration::ZERO,
             };
 
             #[test]
@@ -765,7 +766,7 @@ mod live {
                     generation: self.generation,
                     looked_for_bodies: self.looked_for_bodies,
                     started,
-                    took: started.elapsed(),
+                    took: started.elapsed().saturating_sub(found.load_time),
                     body_time: found.body_time,
                     found_in,
                 });
@@ -1258,6 +1259,20 @@ mod live {
             });
         }
 
+        /// Answers a request for `parts` with what a detection that started at `started`
+        /// found.
+        #[cfg(test)]
+        pub(crate) fn answer_found(
+            &mut self,
+            parts: FaceParts,
+            started: Instant,
+            found: super::Found,
+        ) {
+            self.parts = parts;
+            let (request, _) = self.start_request(parts);
+            request.answer(started, Some((found, no_pixels())));
+        }
+
         /// Leaves an answer as a request sent before the last change of parts would.
         #[cfg(test)]
         pub fn answer_from_earlier_generation(&mut self, blobs: Vec<Blob>) {
@@ -1397,6 +1412,8 @@ pub(crate) struct Found {
         expect(dead_code, reason = "a page only renders live")
     )]
     pub(crate) failed: bool,
+    /// How long the find spent loading models, which says nothing about the next one.
+    pub(crate) load_time: std::time::Duration,
 }
 
 /// The frame an analysis reads: its pixels, or its RGBA8 copy on the GPU. A live detection
@@ -1563,7 +1580,9 @@ fn find_in(frame: &dyn segcam_face::ModelInputs, parts: FaceParts, cells: usize)
             ..Found::default()
         };
     }
+    let started = std::time::Instant::now();
     let reload_planned = models::keep_working(&mut slot);
+    let load_time = started.elapsed();
     let Some(segmenter) = slot.as_mut() else {
         return Found {
             failed: reload_planned,
@@ -1576,6 +1595,7 @@ fn find_in(frame: &dyn segcam_face::ModelInputs, parts: FaceParts, cells: usize)
         blobs,
         body_time,
         failed: segmenter.failed(),
+        load_time,
     }
 }
 
@@ -2181,6 +2201,29 @@ mod tests {
         quick.answer_after(parts, Vec::new(), Duration::ZERO, true);
         quick.exchange(AnalysedImage::Pixels(&view), parts, 1, 0, 0);
         assert_eq!(quick.requests_sent, 1);
+        drop(models);
+    }
+
+    #[test]
+    fn model_load_keeps_request_pace() {
+        let _gpu_lock = crate::gpu::gpu_test_lock();
+        let models = lock_models();
+        let pixels = vec![crate::pixel::Argb::<u8>::default(); 16];
+        let view = View::from_pixels(&pixels, 4, 4);
+        let parts = FaceParts {
+            face: true,
+            ..FaceParts::default()
+        };
+        let load_time = Duration::from_secs(10);
+        let started = std::time::Instant::now().checked_sub(load_time);
+        let found = Found {
+            load_time,
+            ..Found::default()
+        };
+        let mut live = LiveFaces::default();
+        live.answer_found(parts, started.expect("10 s since boot"), found);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 0, 0);
+        assert_eq!(live.requests_sent, 1, "the load held the request back");
         drop(models);
     }
 
