@@ -1123,6 +1123,13 @@ fn stream_position(
         2 if jumped_from == Some(frame - 1) => 1,
         step => step,
     };
+    // Back from an effect above this one reading its trail, to a frame a little past the one before
+    // that. The frames between aren't dropped, and this isn't where playback stopped.
+    let after_trail_read = jumped_from
+        .is_some_and(|from| last.frame < from && (1..=MAX_STREAM_STEP).contains(&(frame - from)));
+    if after_trail_read && step != 1 {
+        return StreamPosition::default();
+    }
     let gap = now.duration_since(last.finished);
     let soon = gap < MAX_STREAM_GAP;
     // Renders carrying on straight after what looked like a stop: playback had
@@ -1920,6 +1927,49 @@ mod tests {
                 .collect();
             let streams = positions(&frames, std::time::Duration::ZERO);
             assert!(streams.iter().all(|p| p.may_be_exported()), "{streams:?}");
+        }
+
+        /// What the lower of two segcams renders where the upper one reads its trail in parts, or
+        /// Resolve opens an export with a swapped pair.
+        #[test]
+        fn trail_read_end_checks_all() {
+            let swapped_pair = [760]
+                .into_iter()
+                .chain(636..=759)
+                .chain([762])
+                .chain(638..=761)
+                .chain(763..=800);
+            let both_read = [760]
+                .into_iter()
+                .chain(636..=759)
+                .chain([762, 761])
+                .chain(637..=760)
+                .chain([763, 762])
+                .chain(764..=800);
+            let in_parts = [1000]
+                .into_iter()
+                .chain(984..=999)
+                .chain([1001])
+                .chain(941..=956)
+                .chain([1002])
+                .chain(957..=972)
+                .chain([1003])
+                .chain(973..=983)
+                .chain(1004..=1040);
+            let orders: [Vec<i64>; 3] = [
+                swapped_pair.collect(),
+                both_read.collect(),
+                in_parts.collect(),
+            ];
+            for frames in orders {
+                let gap = std::time::Duration::from_millis(30);
+                let streams = positions_with_gaps(&frames, std::time::Duration::ZERO, |_| gap);
+                let live = frames
+                    .iter()
+                    .zip(&streams)
+                    .filter(|(_, p)| !p.may_be_exported());
+                assert_eq!(live.map(|(f, _)| f).collect::<Vec<_>>(), Vec::<&i64>::new());
+            }
         }
 
         /// The jump to where the playhead stopped is checked, since that frame stays on screen.
