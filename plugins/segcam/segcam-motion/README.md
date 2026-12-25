@@ -19,6 +19,9 @@ draws it as labelled boxes, mattes or a collage of windows. To install it, read 
 
 **Mirror** flips the picture and the boxes for a selfie camera.
 
+Colour hidden under transparent pixels, such as footage under an After Effects mask, isn't searched.
+Swarm's windows show those parts black.
+
 **Detect** picks Motion, Threshold or Faces only. Threshold finds areas brighter than **Level**, or
 darker with **Invert**. **Auto level** picks the level for each frame. Its segments are labelled
 `blob#…`.
