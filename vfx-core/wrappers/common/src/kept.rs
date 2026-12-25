@@ -170,6 +170,7 @@ pub(crate) fn cpu_effect(make: fn() -> Processor) -> Box<dyn CpuEffect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use vfx_core::ParamSpec;
     use vfx_core::cpu::{Argb, ImageMut, ViewMut};
@@ -276,7 +277,10 @@ mod tests {
         renders: u8,
     }
 
-    static MADE_CLEARS_IN_PLACE: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        /// Per thread, since another test makes this effect too.
+        static MADE_CLEARS_IN_PLACE: Cell<usize> = const { Cell::new(0) };
+    }
 
     impl CpuEffect for ClearsInPlace {
         fn params(&self) -> &[ParamSpec] {
@@ -312,7 +316,7 @@ mod tests {
     }
 
     fn make_clears_in_place() -> Processor {
-        MADE_CLEARS_IN_PLACE.fetch_add(1, Ordering::SeqCst);
+        MADE_CLEARS_IN_PLACE.set(MADE_CLEARS_IN_PLACE.get() + 1);
         Processor::Cpu(Box::new(ClearsInPlace::default()))
     }
 
@@ -320,10 +324,10 @@ mod tests {
     fn clear_history_in_place_skips_rebuild() {
         let kept = CpuInstance::new(make_clears_in_place, true).expect("a CPU effect");
         assert_eq!((render(&kept), render(&kept)), (Some(1), Some(2)));
-        let made = MADE_CLEARS_IN_PLACE.load(Ordering::SeqCst);
+        let made = MADE_CLEARS_IN_PLACE.get();
         kept.clear_history();
         assert_eq!(render(&kept), Some(1));
-        assert_eq!(MADE_CLEARS_IN_PLACE.load(Ordering::SeqCst), made);
+        assert_eq!(MADE_CLEARS_IN_PLACE.get(), made);
     }
 
     /// After Effects fails a render whose windows didn't fit, kept or not.
