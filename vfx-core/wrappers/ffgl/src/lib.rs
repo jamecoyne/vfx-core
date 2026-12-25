@@ -170,6 +170,9 @@ struct CpuEffectState {
     kept_repeats: u64,
     /// How many calls rendered their frame again, logged when the instance is deleted.
     repeats_rendered_again: u64,
+    /// How many renders left windows out for lack of graphics memory, logged when the instance is
+    /// deleted.
+    renders_without_windows: u64,
     /// Whether the last frame went in as a texture, so the next texture input can be compared
     /// with it. Frames through RAM, a new size and a restart clear it.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -325,6 +328,7 @@ impl Instance {
                 shown: None,
                 kept_repeats: 0,
                 repeats_rendered_again: 0,
+                renders_without_windows: 0,
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 last_was_texture: false,
                 newest_slot_unfilled: false,
@@ -588,6 +592,8 @@ unsafe fn dispatch(code: u32, input: FFMixed, instance_ptr: *mut Instance) -> FF
                     LOG.note(&format!(
                         "repeats shown from the kept output: {kept}, rendered again: {again}{number}"
                     ));
+                    let without = cpu.renders_without_windows;
+                    LOG.note(&format!("renders that left windows out: {without}{number}"));
                 }
                 unsafe {
                     instance.output_texture.delete();
@@ -1057,8 +1063,15 @@ unsafe fn process_cpu(
         }
     }
     if !show_kept {
-        let incomplete = cpu.effect.report().incomplete;
-        cpu.repeats.rendered(now, incomplete, call);
+        let report = cpu.effect.report();
+        cpu.repeats.rendered(now, report.incomplete, call);
+        if report.atlas_full {
+            cpu.renders_without_windows += 1;
+            let name = vfx_host::plugin().info.name;
+            LOG.note(&format!(
+                "warning: {name} ran out of graphics memory and left out the oldest windows."
+            ));
+        }
         cpu.shown = Some(this_call);
     }
     if let Some(stage_times) = cpu.stage_times.as_mut() {
