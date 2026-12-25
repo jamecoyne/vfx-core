@@ -165,6 +165,34 @@ struct KeptFrame {
     last_checked: u64,
 }
 
+/// Renders of neighbouring frames that each check the earlier ones, as every render does in an
+/// export slower than the host's idea of a stream.
+#[derive(Default)]
+struct SlowRun {
+    last: Option<i64>,
+    renders: u32,
+}
+
+impl SlowRun {
+    /// The most frames between two neighbours. A swapped pair steps two forward.
+    const MAX_STEP: u64 = 2;
+
+    /// Renders before a run counts as one. The first may follow an edit, and so may the one after
+    /// a seek.
+    const SETTLED: u32 = 3;
+
+    /// Notes a render of `number` that checks, and returns whether it goes on with a settled run.
+    fn note(&mut self, number: i64) -> bool {
+        let neighbour = |last: i64| (1..=Self::MAX_STEP).contains(&last.abs_diff(number));
+        self.renders = match self.last.is_some_and(neighbour) {
+            true => self.renders.saturating_add(1),
+            false => 1,
+        };
+        self.last = Some(number);
+        self.renders >= Self::SETTLED
+    }
+}
+
 /// How long a render that isn't live waits for the next device after a loss, so an editor's
 /// export draws the frame on it instead of failing it. The wait is 30 s, or
 /// `SEGCAM_NEXT_DEVICE_WAIT_MS` milliseconds when that is set. The OpenFX mini host sets it
@@ -193,6 +221,7 @@ pub struct IncrementalRenderer {
     /// Frames checked before it are read oldest first with those to rebuild,
     /// so no frame is redone from an unchecked background frame.
     changes_found_at: u64,
+    slow_run: SlowRun,
     /// Created on the first GPU render after the device opens, not per instance, because hosts
     /// create instances often. A frame's tiles enter the atlas on first GPU draw.
     drawer: Option<Box<Drawer>>,
@@ -704,12 +733,20 @@ impl IncrementalRenderer {
         }
         let (mut checks, mut deferred) = (BTreeSet::new(), Vec::new());
         let (mut all_verified, mut changed) = (false, false);
+        let may_start_export = plan.fetch_budget.is_some() && plan.may_be_exported && !plan.fixed;
+        let slow_run = match may_start_export {
+            true => self.slow_run.note(number),
+            false => {
+                self.slow_run = SlowRun::default();
+                false
+            }
+        };
         let frames_to_read = match plan.fetch_budget {
             None if plan.fixed => {
                 self.frames_to_read(s, plan.window_start, number, oldest_held_frame)
             }
             None => plan.frames_feeding_analysis(),
-            Some(budget) if plan.may_be_exported && !plan.fixed => {
+            Some(budget) if may_start_export && !slow_run => {
                 let reads = self.start_over_within(budget, &plan, oldest_held_frame);
                 (checks, deferred) = (reads.checks, reads.deferred);
                 reads.read
@@ -803,7 +840,8 @@ impl IncrementalRenderer {
         let mut missing = BTreeSet::new();
         let mut drawn = Ok(());
         let mut cut_frames = Vec::new();
-        for frame in frames_to_read {
+        let mut forgotten = Vec::new();
+        for &frame in &frames_to_read {
             let index = (frame - plan.window_start) as usize;
             let before = self.read_before(frame);
             // A fixed source's frames are verified only when they are in `checks`; the rest reuse a
@@ -819,6 +857,11 @@ impl IncrementalRenderer {
                 None
             };
             let read = std::cell::Cell::new(read_known);
+            // An edit since the last render, so what this one doesn't read may be old.
+            if frame == number && slow_run && changed {
+                forgotten = self.forget_unread(&frames_to_read);
+                self.changes_found_at = self.budgeted_render_count;
+            }
             // A frame found unchanged with nothing left to work out needs no pixels, and
             // converting them is most of what a check costs a host that converts. A fixed
             // source lists only frames it needs, besides checks. Decided here, after
@@ -846,11 +889,14 @@ impl IncrementalRenderer {
                     // The newest frame, so every other one is analysed. Marked before the draw,
                     // or it would show windows found against part of a background.
                     self.mark_deferred_stale(&plan, &deferred);
+                    self.mark_deferred_stale(&plan, &forgotten);
                     drawn = self.draw(s, count, number, view, out);
                 }
             };
             source.with_frame_if_wanted(index, &mut wanted, &mut use_frame);
-            changed |= verify && before.is_some() && read.get().is_some_and(|r| Some(r) != before);
+            let differs = |r| Some(r) != before;
+            // Frames of a clip that got shorter are gone.
+            changed |= verify && before.is_some() && read.get().map_or(slow_run, differs);
             // A frame the host didn't hand over goes to the back too, or it would take the
             // budget every render.
             if plan.fetch_budget.is_some()
@@ -898,6 +944,9 @@ impl IncrementalRenderer {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(software) = software {
             drawn = drawn.and(software.finish());
+        }
+        if drawn.is_err() {
+            self.slow_run = SlowRun::default();
         }
         drawn
     }
@@ -1882,7 +1931,8 @@ impl IncrementalRenderer {
         }
     }
 
-    /// The reads of a render that may start an export: the newest `budget` of the earlier frames
+    /// The reads of a render that may start an export, unless it goes on with a [`SlowRun`], whose
+    /// renders check in turn what they keep: the newest `budget` of the earlier frames
     /// it needs, all of them checked. What was kept of any other frame goes, because an edit may
     /// have changed it and this render can't tell. The renders after it read the rest.
     fn start_over_within(
@@ -1900,11 +1950,7 @@ impl IncrementalRenderer {
         let checks = read.clone();
         let deferred: Vec<i64> = wanted.difference(&read).copied().collect();
         read.insert(plan.number);
-        self.kept.retain(|f, _| read.contains(f));
-        self.atlas.frames.retain(|f, _| read.contains(f));
-        self.atlas.cut.retain(|f| read.contains(f));
-        self.atlas.freed.retain(|f| read.contains(f));
-        self.atlas.evicted.retain(|f| read.contains(f));
+        self.forget_unread(&read);
         // What was worked out from a frame this render doesn't read goes too, the current
         // frame's own included.
         if let Some(newest) = deferred.last() {
@@ -1920,6 +1966,17 @@ impl IncrementalRenderer {
             checks,
             deferred,
         }
+    }
+
+    /// Drops what was kept of every frame not in `read`, and returns those frames.
+    fn forget_unread(&mut self, read: &BTreeSet<i64>) -> Vec<i64> {
+        let unread = self.kept.extract_if(.., |f, _| !read.contains(f));
+        let unread = unread.map(|(f, _)| f).collect();
+        self.atlas.frames.retain(|f, _| read.contains(f));
+        self.atlas.cut.retain(|f| read.contains(f));
+        self.atlas.freed.retain(|f| read.contains(f));
+        self.atlas.evicted.retain(|f| read.contains(f));
+        unread
     }
 
     /// The frames a render of `number` reads under a budget of `budget` earlier
@@ -5025,6 +5082,155 @@ mod tests {
             }
         }
         differing
+    }
+
+    /// An export past the memory limit whose renders come too far apart to be a stream, so each
+    /// one checks earlier frames.
+    mod slow_export {
+        use super::*;
+
+        const BUDGET: usize = 8;
+
+        fn settings() -> RenderSettings {
+            RenderSettings {
+                background_frames: 2,
+                trail_frames: 24,
+                ..swarm_settings()
+            }
+        }
+
+        /// A small square that moves on every frame, so each has a window of its own.
+        fn moving_square(count: usize) -> Vec<Vec<Argb<u8>>> {
+            let grey = |level| Argb {
+                alpha: 255,
+                red: level,
+                green: level,
+                blue: level,
+            };
+            let mut frames = vec![vec![grey(20); (W * H) as usize]; count];
+            for (f, pixels) in frames.iter_mut().enumerate() {
+                let (left, top) = (f * 5 % (W as usize - 12), f * 3 % (H as usize - 12));
+                for row in pixels.chunks_mut(W as usize).skip(top).take(10) {
+                    row[left..left + 10].fill(grey(230));
+                }
+            }
+            frames
+        }
+
+        fn render_from(
+            state: &mut IncrementalRenderer,
+            frames: &[Vec<Argb<u8>>],
+            n: usize,
+            fixed: bool,
+            budget: Option<usize>,
+        ) -> Vec<Argb<u8>> {
+            let s = settings();
+            let needed = crate::previous_frames_needed(&s) as usize;
+            let clip = &frames[n.saturating_sub(needed)..=n];
+            let mut source = Steps {
+                frames: clip,
+                fixed,
+                budget,
+                exported: true,
+            };
+            let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+            let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+            state
+                .render_frame(&s, &mut source, clip.len(), n as i64, out)
+                .unwrap();
+            pixels
+        }
+
+        fn slow(
+            state: &mut IncrementalRenderer,
+            frames: &[Vec<Argb<u8>>],
+            n: usize,
+        ) -> Vec<Argb<u8>> {
+            render_from(state, frames, n, false, Some(BUDGET))
+        }
+
+        fn fresh(frames: &[Vec<Argb<u8>>], n: usize) -> Vec<Argb<u8>> {
+            render_from(&mut renderer(), frames, n, false, None)
+        }
+
+        /// The renders of `order` that differ from a fresh one.
+        fn differing(order: impl IntoIterator<Item = usize>) -> Vec<usize> {
+            let frames = moving_square(60);
+            let mut state = renderer();
+            order
+                .into_iter()
+                .filter(|&n| slow(&mut state, &frames, n) != fresh(&frames, n))
+                .collect()
+        }
+
+        #[test]
+        fn keeps_trail() {
+            let _lock = gpu_test_lock();
+            assert_eq!(differing(0..45), Vec::<usize>::new());
+        }
+
+        #[test]
+        fn swapped_pairs_keep_trail() {
+            let _lock = gpu_test_lock();
+            let order = (0..30).chain([31, 30, 32, 34, 33, 35, 36]);
+            assert_eq!(differing(order), Vec::<usize>::new());
+        }
+
+        /// From mid clip the trail fills up over the first renders.
+        #[test]
+        fn trail_fills_from_in_point() {
+            let _lock = gpu_test_lock();
+            let differing = differing(30..50);
+            assert!(differing.iter().all(|&n| n < 36), "{differing:?}");
+        }
+
+        /// Everything moving is gone after the edit, so any window is an old one.
+        #[test]
+        fn edit_drops_kept_windows() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..40 {
+                slow(&mut state, &frames, n);
+            }
+            let still = frames[0].clone();
+            frames.fill(still);
+            assert!(slow(&mut state, &frames, 40) == fresh(&frames, 40));
+        }
+
+        /// An edit to one frame that the checks reach last. Its old window shows until then.
+        #[test]
+        fn edit_to_old_frame_shows_late() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..40 {
+                slow(&mut state, &frames, n);
+            }
+            frames[25] = frames[0].clone();
+            let matches: Vec<bool> = (40..50)
+                .map(|n| slow(&mut state, &frames, n) == fresh(&frames, n))
+                .collect();
+            assert_eq!(matches.iter().position(|&same| same), Some(4));
+            assert!(matches[4..].iter().all(|&same| same), "{matches:?}");
+        }
+
+        /// After playback and a pause, the first renders show only what they read.
+        #[test]
+        fn starts_from_nothing_kept() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut played = renderer();
+            for n in 0..=30 {
+                render_from(&mut played, &frames, n, n > 0, Some(BUDGET));
+            }
+            frames[15] = frames[0].clone();
+            let mut new = renderer();
+            for n in [31, 32] {
+                let kept_nothing = slow(&mut new, &frames, n);
+                assert!(slow(&mut played, &frames, n) == kept_nothing, "at {n}");
+            }
+        }
     }
 
     /// Renders of a stream, after a settled pause, an edit to earlier frames

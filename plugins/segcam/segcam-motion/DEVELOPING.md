@@ -36,7 +36,8 @@ hash a frame without converting it, and only frames that need analysis get conve
 While Resolve streams, a render reads the current frame and the frames not yet analysed. An edit is
 caught when its frame renders, or at the next full check. A full check runs on the render after a
 pause or a jump. If the next render comes within 100 ms and asks for another frame, it trusts that
-check. A slower one checks again. So does the render after a failed one. A frame the host couldn't hand over counts as empty for that render and is read
+check. A slower one checks again. So does the render after a failed one. The step back of a swapped pair
+within a second doesn't. A frame the host couldn't hand over counts as empty for that render and is read
 again on the next. In the OpenFX mini host, renders run forwards, backwards, shuffled and cold give
 the same output ([OpenFX](#openfx)). After Effects keeps the work between
 renders until something upstream changes ([host guide](../../../docs/DEVELOPING.md)). Multi Frame Rendering on and off give the same frames.

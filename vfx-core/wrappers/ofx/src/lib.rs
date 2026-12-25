@@ -985,7 +985,8 @@ struct StreamPosition {
     /// render itself takes says nothing about this.
     follows: bool,
     /// It follows, and so did the last, so earlier frames are taken as unchanged. The render that
-    /// breaks a stream and the next check them: an export can still step back after it.
+    /// breaks a stream and the next check them: an export can still step back after it. The step
+    /// back to a frame [`Self::skipped_after_run`] went over breaks none.
     continues: bool,
     /// How many renders in a row have stepped one frame. Any other step starts the count over, so
     /// a retimed clip's steps can't add up to look like playback dropping frames. From the first
@@ -1051,10 +1052,14 @@ fn stream_position(
     // a hitch or wrapped to the start of its loop. The check that stop made
     // leaves it where it was, so it goes on without another.
     let resumes = last.stream.possible_stop && gap < MAX_RESUME_GAP && step >= 1;
-    let follows = resumes || soon && (1..=MAX_STREAM_STEP).contains(&step);
+    // The second frame of a swapped pair in an export. The run before it vouches for the earlier
+    // frames, and nobody edits a clip between the two.
+    let fills_skip = soon && step == -1 && last.stream.skipped_after_run;
+    let follows = resumes || fills_skip || soon && (1..=MAX_STREAM_STEP).contains(&step);
     let continues = follows && (resumes || last.stream.follows);
     let skips = step > 1 && last.stream.single_steps >= RUN_BEFORE_DROPS;
     let frames_dropped = continues
+        && !fills_skip
         && (resumes
             || last.stream.frames_dropped
             || last.stream.skipped_after_run
@@ -1666,7 +1671,19 @@ mod tests {
             let frames = [&run[..], &[13, 12, 14, 15, 16]].concat();
             let streams = positions(&frames, std::time::Duration::ZERO);
             assert!(streams.iter().all(|p| p.may_be_exported()), "{streams:?}");
-            assert!(!streams[13].earlier_unchanged(), "the step back checks");
+        }
+
+        /// The run before a swapped pair checked its frames, so the step back and the frame after
+        /// it don't, which past the memory limit would cost them their trail.
+        #[test]
+        fn swapped_pair_trusts_run() {
+            let run: Vec<i64> = (0..12).collect();
+            let frames = [&run[..], &[13, 12, 14, 15]].concat();
+            let gap = std::time::Duration::from_millis(500);
+            let streams = positions_with_gaps(&frames, std::time::Duration::ZERO, |_| gap);
+            let after = &streams[13..];
+            let unchecked = |p: &StreamPosition| p.earlier_unchanged() && p.may_be_exported();
+            assert!(after.iter().all(unchecked), "{after:?}");
         }
 
         /// The jump to where the playhead stopped is checked, since that frame stays on screen.
