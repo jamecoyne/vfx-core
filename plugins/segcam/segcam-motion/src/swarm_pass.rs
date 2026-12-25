@@ -1965,7 +1965,9 @@ impl SwarmPass {
 
     pub(crate) fn leave_gate(&mut self) {
         let mut atlases = lock(&self.atlases);
-        let held = atlases.tiles.bytes(atlases.tiles.size, atlases.tiles.layers);
+        let held = atlases
+            .tiles
+            .bytes(atlases.tiles.size, atlases.tiles.layers);
         let pass = atlases.tiles.pass.take();
         atlases.rendering = false;
         atlases.last_render = Instant::now();
@@ -5089,7 +5091,11 @@ mod tests {
         assert_eq!([4, 6, 8, 12, 24].map(limit), [2, 2, 3, 7, 19]);
         // An integrated GPU reports the memory it may share, here half of 32 GiB.
         assert_eq!(limit(16), 11);
-        assert_eq!(SwarmPass::gate_limit(None) >> 30, 2, "a card that doesn't tell");
+        assert_eq!(
+            SwarmPass::gate_limit(None) >> 30,
+            2,
+            "a card that doesn't tell"
+        );
     }
 
     /// The windows of a trail differ in height. The atlas holds at most twice their texels.

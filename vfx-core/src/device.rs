@@ -555,7 +555,9 @@ pub fn memory(device: &wgpu::Device) -> Option<u64> {
     match device.adapter_info().backend {
         #[cfg(windows)]
         wgpu::Backend::Dx12 => {
-            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4,
+            };
             // SAFETY: the guard and the D3D12 device it lends are used only in this function.
             let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
             // SAFETY: a live D3D12 device, and a factory and adapter made here.
@@ -576,8 +578,9 @@ pub fn memory(device: &wgpu::Device) -> Option<u64> {
             let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
             let instance = hal.shared_instance().raw_instance();
             // SAFETY: the physical device belongs to this instance.
-            let memory =
-                unsafe { instance.get_physical_device_memory_properties(hal.raw_physical_device()) };
+            let memory = unsafe {
+                instance.get_physical_device_memory_properties(hal.raw_physical_device())
+            };
             let heaps = memory.memory_heaps_as_slice().iter();
             let on_card = heaps.filter(|heap| heap.flags.contains(MemoryHeapFlags::DEVICE_LOCAL));
             on_card.map(|heap| heap.size).max()

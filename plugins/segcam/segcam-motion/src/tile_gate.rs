@@ -300,7 +300,9 @@ mod tests {
     }
 
     fn enters(passes: &Receiver<Pass>) -> Pass {
-        passes.recv_timeout(Duration::from_secs(10)).expect("a pass")
+        passes
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a pass")
     }
 
     #[test]
@@ -337,7 +339,10 @@ mod tests {
         let alone = enter_later(&gate, true);
         assert!(still_waits(&alone));
         let next = enter_later(&gate, false);
-        assert!(still_waits(&next), "passed the render that waits to be alone");
+        assert!(
+            still_waits(&next),
+            "passed the render that waits to be alone"
+        );
         drop(first);
         drop(enters(&alone));
         enters(&next);

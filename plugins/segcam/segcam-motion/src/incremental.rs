@@ -1321,8 +1321,11 @@ impl IncrementalRenderer {
         if !plan.live && plan.fetch_budget.is_none() {
             self.free_buried(plan, frame);
         }
-        let tiles = (self.kept.get(&frame).and_then(|kept| kept.record.tiles.as_ref()))
-            .map_or(&[][..], |cut| &cut.tiles);
+        let tiles = (self
+            .kept
+            .get(&frame)
+            .and_then(|kept| kept.record.tiles.as_ref()))
+        .map_or(&[][..], |cut| &cut.tiles);
         let Some(drawer) = self.drawer.as_deref_mut() else {
             return false;
         };
@@ -1338,7 +1341,9 @@ impl IncrementalRenderer {
     fn free_buried(&mut self, plan: &RenderPlan<'_>, newest: i64) {
         let (s, number) = (plan.s, plan.number);
         let used = analysis_frames_used(s, number, plan.window_start).filter(|&f| f <= newest);
-        let pile = pile_of(&self.kept, s, used, plan.window_start, plan.canvas, |_| true);
+        let pile = pile_of(&self.kept, s, used, plan.window_start, plan.canvas, |_| {
+            true
+        });
         let visible = pile.visible_entries().map(|p| p.frame).collect();
         self.atlas.free_hidden(newest, &visible);
     }
@@ -2402,9 +2407,14 @@ fn build_pile<'a>(
         return Pile::new(width, height, s.max_tiles);
     }
     let frames = analysis_frames_used(s, number, window_start);
-    pile_of(kept, s, frames, window_start, (width, height), |(frame, products)| {
-        !whole_only || !products.stale || *frame == number
-    })
+    pile_of(
+        kept,
+        s,
+        frames,
+        window_start,
+        (width, height),
+        |(frame, products)| !whole_only || !products.stale || *frame == number,
+    )
 }
 
 /// The pile of `frames`, oldest first, of those that `shown` takes.
@@ -5578,7 +5588,10 @@ mod tests {
             assert!(state.atlas.freed.len() > 2);
             for n in [12, 10] {
                 let fresh = render(&mut renderer(), n);
-                assert!(within_gpu_bound(&render(&mut state, n), &fresh), "frame {n}");
+                assert!(
+                    within_gpu_bound(&render(&mut state, n), &fresh),
+                    "frame {n}"
+                );
             }
         }
 
