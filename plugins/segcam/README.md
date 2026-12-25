@@ -85,10 +85,11 @@ those. **Mirror** flips the picture for a selfie camera. Every control is listed
 [Parameters](segcam-motion/README.md#parameters).
 
 In After Effects a frame renders the same however you get to it, and in Resolve an export from the
-start of a clip does too. Resolve reads earlier frames a few at a time, which keeps its GPU memory
-in bounds. After a jump, or a change to earlier frames, the trail fills in over the next frames as
-you step or play, and a paused frame shows the trail read up to then. An export that starts in the
-middle of a clip can show a shorter trail in its first frames: start it a second earlier and trim.
+start of a clip does too. When Resolve's playback has skipped frames or jumped ahead, segcam reads at
+most 1 GB of earlier frames a render, and the trail fills in over the next frames. A paused frame or
+an export reads all the frames it needs, up to a memory limit. An export that starts in the middle of
+a clip and needs more than that can show a shorter trail in its first frames: start it a second
+earlier and trim.
 During playback, Resolve skips any dropped frames to keep up, and playback can differ from an
 export.
 

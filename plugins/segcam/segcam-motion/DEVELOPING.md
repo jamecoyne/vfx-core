@@ -34,8 +34,9 @@ with the motion and tiles that depend on them. `FrameSource::with_frame_if_wante
 hash a frame without converting it, and only frames that need analysis get converted.
 
 While Resolve streams, a render reads the current frame and the frames not yet analysed. An edit is
-caught when its frame renders, or at the next full check, which runs on the first two renders after
-a pause or a jump. A frame the host couldn't hand over counts as empty for that render and is read
+caught when its frame renders, or at the next full check. A full check runs on the render after a
+pause or a jump. If the next render comes within 100 ms and asks for another frame, it trusts that
+check. A slower one checks again. So does the render after a failed one. A frame the host couldn't hand over counts as empty for that render and is read
 again on the next. In the OpenFX mini host, renders run forwards, backwards, shuffled and cold give
 the same output ([OpenFX](#openfx)). After Effects keeps the work between
 renders until something upstream changes ([host guide](../../../docs/DEVELOPING.md)). Multi Frame Rendering on and off give the same frames.
