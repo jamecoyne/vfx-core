@@ -232,7 +232,8 @@ it was saved with. The files are named `segcam`, and its logs are
 cargo vfx preview -p segcam-motion -- clip.mp4
 ```
 
-opens the preview on segcam, with test patterns, images, video files or a webcam. On the web build,
+opens the preview on segcam, with test patterns, images, video files, a webcam, or Spout or Syphon
+input. On the web build,
 add `?effect=segcam` to the page's address.
 
 The preview hands segcam one frame per render. A new time adds the input to its history. The same

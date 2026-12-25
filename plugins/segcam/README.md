@@ -106,8 +106,9 @@ nothing to install, in a current Chrome, Edge or Safari. It draws with WebGPU wh
 it, and falls back to WebGL2 where it doesn't. Drop a video on the page, open one from the source
 menu, or pick the webcam there.
 
-The preview app runs it on a test pattern, an image, a video file, a webcam or, on Windows, a Spout
-sender such as TouchDesigner's, with a panel for every control, and records the result to an MP4. On
+The preview app runs it on a test pattern, an image, a video file, a webcam, or another app's Spout
+(Windows) or Syphon (macOS) output, such as TouchDesigner's. It has a panel for every control and
+records the result to an MP4. On
 Windows it draws with D3D12. It [builds from a clone](../../docs/DEVELOPING.md#building-and-running):
 
 ```bash

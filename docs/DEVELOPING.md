@@ -317,7 +317,8 @@ Each plugin writes a line of notes about which render path ran to
 ## The preview
 
 The preview runs one effect on a test pattern, image, video, webcam, or another app's Spout
-(Windows) or Syphon (macOS) output. It builds the control panel from the effect's parameters. Every float and integer parameter has an
+(Windows) or Syphon (macOS) output. It decodes H.264 and H.265 files on the GPU where it can. It
+builds the control panel from the effect's parameters. Every float and integer parameter has an
 expression box (`sin(time/4)`, `bass * 2`, face tracking). Record saves the live output as a video.
 
 The preview links the effects it offers, so the same build runs on the desktop and in the browser.
@@ -328,8 +329,8 @@ Its build script lists every effect crate as a dependency. For segcam Motion, th
 Another crate's effect can use the preview as a library:
 `vfx_preview::run(vec![Entry::plugin(&my_effect::VFX_PLUGIN)])`.
 
-[The preview's README](../vfx-core/hosts/preview/README.md) lists its keys and flags, and what
-Spout and Syphon input take. The browser build uses WebGPU where the browser has it. Otherwise it
+[The preview's README](../vfx-core/hosts/preview/README.md) lists its keys and flags, which video
+files the GPU decodes, and what Spout and Syphon input take. The browser build uses WebGPU where the browser has it. Otherwise it
 falls back to WebGL2. Record needs WebGPU in the browser. The first browser build downloads ONNX
 Runtime Web from npm, for segcam's faces.
 
