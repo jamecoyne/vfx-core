@@ -1951,6 +1951,8 @@ pub struct SwarmPass {
     /// Draws left until the atlases shrink to what they used since the trail got shorter or
     /// the canvas smaller.
     draws_until_drain: Option<u32>,
+    /// The atlas that last had no room for a cut has asked the GPU for a larger texture.
+    growth_awaited: bool,
     /// How many frames of the trail have tiles since the canvas or the output mode changed.
     filled_trail: u32,
     /// The longest filled trail the atlases had room for at their size.
@@ -2062,6 +2064,7 @@ impl SwarmPass {
             instances: None,
             last_trail: None,
             draws_until_drain: None,
+            growth_awaited: false,
             filled_trail: 0,
             fitting_trail: 0,
             last_layers: 0,
@@ -2324,6 +2327,12 @@ impl SwarmPass {
                 if let Some(at) = bar_at {
                     atlases.bars.free(at, bar.width as u32);
                 }
+                // The tile's atlas decides: a growth of the title bars' brings it no room.
+                let full = match tile_at.is_some() == has_pixels {
+                    true => &atlases.bars,
+                    false => &atlases.tiles,
+                };
+                self.growth_awaited = full.pending_growth.as_ref().is_some_and(|g| !g.granted);
                 placed_all = false;
                 break;
             };
@@ -2570,13 +2579,10 @@ impl SwarmPass {
         lock(&self.atlases).give_up_unused(&self.shared.device);
     }
 
-    /// Whether an atlas is waiting for the GPU to answer a request to grow
+    /// Whether the last cut without room waits for the GPU to answer a request to grow
     /// (browsers).
     pub fn atlas_growing(&self) -> bool {
-        let atlases = lock(&self.atlases);
-        let unanswered =
-            |atlas: &Atlas| (atlas.pending_growth.as_ref()).is_some_and(|next| !next.granted);
-        unanswered(&atlases.tiles) || unanswered(&atlases.bars)
+        self.growth_awaited
     }
 
     /// Texels in use and texels held, for the tile atlas and the bar atlas.
@@ -4536,6 +4542,25 @@ mod tests {
             }
             row(path, &mut times);
         }
+    }
+
+    /// The tile atlas is full and may not grow while the title bars' atlas does, so a cut without
+    /// room has nothing to wait for.
+    #[test]
+    fn bar_growth_brings_tiles_no_room() {
+        let context = gpu::test_context();
+        let mut pass = SwarmPass::new(context.swarm.clone());
+        let size = (320, 180);
+        let tiles = trail_tiles(size, 1, 1, false);
+        pass.start_growth();
+        assert!(cut_tiles(&mut pass, &tiles, size).is_none());
+        assert!(pass.atlas_growing());
+        let mut atlases = lock(&pass.atlases);
+        atlases.bars.pending_growth = atlases.tiles.pending_growth.take();
+        drop(atlases);
+        pass.refuse_growth();
+        assert!(cut_tiles(&mut pass, &tiles, size).is_none());
+        assert!(!pass.atlas_growing());
     }
 
     #[test]
