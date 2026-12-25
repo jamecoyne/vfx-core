@@ -144,6 +144,9 @@ struct Preview {
     /// A file pick, dropped file or camera request the browser hasn't answered yet.
     #[cfg(target_arch = "wasm32")]
     web_pending: web_media::Pending,
+    /// When the page first showed the effect's output.
+    #[cfg(target_arch = "wasm32")]
+    first_picture: Option<Instant>,
     /// Samples the bottom bar's numbers.
     stats: stats::Sampler,
     counts: stats::Counts,
@@ -659,6 +662,8 @@ impl Preview {
             web_video: None,
             #[cfg(target_arch = "wasm32")]
             web_pending,
+            #[cfg(target_arch = "wasm32")]
+            first_picture: None,
             stats: stats::Sampler::new(),
             counts: stats::Counts::default(),
             picture_awaiting_present: false,
@@ -825,14 +830,12 @@ impl Preview {
             }
         }
         let Some(video) = &mut self.web_video else {
-            segcam_motion::faces::hold_load(true);
             self.variables =
                 modulation::variable_values(self.time, None, [0.0; 5], modulation::FACE_NONE);
             return self.time;
         };
         // Until the browser knows its size the previous source stays up.
         if let Some(size) = video.size() {
-            segcam_motion::faces::hold_load(false);
             let current = self.effects.source_name() == Some(video.name.as_str())
                 && self.effects.size() == size;
             if !current {
@@ -856,6 +859,25 @@ impl Preview {
             modulation::FACE_NONE,
         );
         video.frame_time()
+    }
+
+    /// Loads the face models ahead of anyone switching faces on, once segcam has drawn, and not
+    /// while a video loads. A browser that saves data loads them when segcam looks for a face
+    /// in a video.
+    #[cfg(target_arch = "wasm32")]
+    fn load_face_models(&self) {
+        let video_ready = (self.web_video.as_ref()).map(|video| video.size().is_some());
+        if web_media::saves_data() {
+            segcam_motion::faces::hold_load(video_ready != Some(true));
+            return;
+        }
+        let second = std::time::Duration::from_secs(1);
+        let drawn = (self.first_picture).is_some_and(|shown| shown.elapsed() >= second);
+        let held = !drawn || video_ready == Some(false);
+        segcam_motion::faces::hold_load(held);
+        if !held && self.effects.slug() == "segcam" {
+            segcam_motion::faces::start();
+        }
     }
 
     /// Starts recording, or stops and saves when the browser has finished the file.
@@ -944,6 +966,8 @@ impl Preview {
         let mut frame_time = self.time;
         #[cfg(target_arch = "wasm32")]
         let frame_time = self.feed_web_video();
+        #[cfg(target_arch = "wasm32")]
+        self.load_face_models();
         #[cfg(target_arch = "wasm32")]
         {
             self.effect_report = self.effects.report();
@@ -1583,6 +1607,10 @@ impl Preview {
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.counts.screen += u64::from(self.picture_awaiting_present);
+        #[cfg(target_arch = "wasm32")]
+        if self.picture_awaiting_present {
+            self.first_picture.get_or_insert_with(Instant::now);
+        }
         self.picture_awaiting_present = false;
     }
 }

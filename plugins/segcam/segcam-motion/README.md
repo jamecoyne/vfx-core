@@ -44,10 +44,10 @@ Resolume, the preview and the browser never wait for faces. They draw without th
 render then uses the newest faces. In After Effects and Resolve a render may be part of an export,
 so it waits for the models and finds that frame's own faces.
 
-The browser finds faces with the same models as Windows. The page downloads them the first time
-segcam looks for a face in a video or the webcam: about 7 MB, and 4 MB more for bodies. On a test
-pattern, or with all four parts off, it downloads nothing. A browser that can't run the models draws without faces and says why in its
-console.
+The browser finds faces with the same models as Windows. The page downloads them in the
+background once segcam has drawn its first pictures: about 7 MB, and 4 MB more when **Body** is
+switched on. In a browser set to save data, it waits until segcam looks for a face in a video or the
+webcam. A browser that can't run the models draws without faces and says why in its console.
 
 On a slow GPU, live playback finds faces and bodies less often, to leave the GPU more time for the
 picture. Exports still find every frame's faces.

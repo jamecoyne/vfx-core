@@ -12,7 +12,7 @@ const options = { executionProviders: ["wasm"], logSeverityLevel: 3 };
 const sessions = new Map();
 
 async function download(name) {
-  const response = await fetch(new URL(`${name}.onnx`, import.meta.url));
+  const response = await fetch(new URL(`${name}.onnx`, import.meta.url), { priority: "low" });
   if (!response.ok) throw new Error(`${name}.onnx: HTTP ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
 }

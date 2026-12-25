@@ -1,5 +1,5 @@
 //! The face models of a page, which every instance on it shares. They download on the first
-//! render that wants faces. A browser that can't run them says so in its console, and
+//! render that wants faces, or when the page calls [`start`]. A browser that can't run them says so in its console, and
 //! segcam goes on without faces.
 
 use std::cell::{Cell, RefCell};
@@ -35,7 +35,7 @@ thread_local! {
 }
 
 /// While `held`, no load starts, and segcam draws without faces. A page holds the download
-/// until it shows a picture that may have a face in it.
+/// while it would be in the way.
 pub fn hold_load(held: bool) {
     HELD.set(held);
 }

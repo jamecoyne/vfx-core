@@ -58,6 +58,16 @@ pub enum WebError {
     CameraDenied(String),
 }
 
+/// Whether the browser asks pages to save data (`navigator.connection.saveData`, which only
+/// some browsers have).
+pub fn saves_data() -> bool {
+    let property = |of: &JsValue, name: &str| js_sys::Reflect::get(of, &name.into()).ok();
+    web_sys::window()
+        .and_then(|window| property(&window.navigator(), "connection"))
+        .and_then(|connection| property(&connection, "saveData"))
+        .is_some_and(|saves| saves.is_truthy())
+}
+
 /// A `<video>` element playing a file or the camera.
 pub struct WebVideo {
     video: HtmlVideoElement,
