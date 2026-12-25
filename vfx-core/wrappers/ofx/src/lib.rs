@@ -1023,6 +1023,8 @@ impl LastRender {
 /// Where a render stands among the renders before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct StreamPosition {
+    /// The frame before the last step back.
+    jumped_from: Option<i64>,
     /// It follows the last render: a short step forward, soon after that one finished. How long a
     /// render itself takes says nothing about this.
     follows: bool,
@@ -1087,7 +1089,12 @@ fn stream_position(
     let Some(last) = last else {
         return StreamPosition::default();
     };
-    let step = frame - last.frame;
+    // Resolve still has the frame it rendered before a trail was read, and doesn't ask for it again.
+    let jumped_from = last.stream.jumped_from;
+    let step = match frame - last.frame {
+        2 if jumped_from == Some(frame - 1) => 1,
+        step => step,
+    };
     let gap = now.duration_since(last.finished);
     let soon = gap < MAX_STREAM_GAP;
     // Renders carrying on straight after what looked like a stop: playback had
@@ -1120,13 +1127,20 @@ fn stream_position(
         0
     };
     StreamPosition {
+        jumped_from: if step < 0 {
+            Some(last.frame)
+        } else {
+            jumped_from
+        },
         follows,
         continues,
         single_steps,
         skipped_after_run,
         frames_dropped,
         possible_stop: soon
-            && step.abs() > MAX_STREAM_STEP
+            // A jump back after steps of one frame each may also be an effect above this one that
+            // reads its trail again. Only playback that already fell behind is sure to loop.
+            && (step > MAX_STREAM_STEP || step < -MAX_STREAM_STEP && last.stream.frames_dropped)
             && last.stream.single_steps >= RUN_BEFORE_DROPS,
         after_check: !last.stream.continues
             && last.stream.may_be_exported()
@@ -1816,6 +1830,32 @@ mod tests {
             assert!(after.iter().all(unchecked), "{after:?}");
         }
 
+        /// An export from mid clip with a segcam above this one, which reads its trail twice as
+        /// Resolve asks for the first frame twice.
+        #[test]
+        fn trail_reads_drop_no_frames() {
+            let frames: Vec<i64> = (540..=600).chain(540..=620).collect();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            assert!(streams.iter().all(|p| p.may_be_exported()), "{streams:?}");
+            assert!(!streams[61].earlier_unchanged(), "the jump back checks");
+        }
+
+        /// What the lower of two segcams rendered in an export from frame 688 in Resolve 21. Before each
+        /// of its first frames the upper one reads its trail, and Resolve has the last frame it asked
+        /// for already.
+        #[test]
+        fn frames_resolve_has_are_not_dropped() {
+            let frames: Vec<i64> = [688]
+                .into_iter()
+                .chain(564..=687)
+                .chain([689])
+                .chain(566..=688)
+                .chain(690..=707)
+                .collect();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            assert!(streams.iter().all(|p| p.may_be_exported()), "{streams:?}");
+        }
+
         /// The jump to where the playhead stopped is checked, since that frame stays on screen.
         #[test]
         fn stop_jump_breaks() {
@@ -1981,7 +2021,7 @@ mod tests {
         #[test]
         fn wrap_past_start_keeps_frames_dropped() {
             let run: Vec<i64> = (0..=40).collect();
-            let frames = [&run[..], &[42, 6, 15, 24]].concat();
+            let frames = [&run[..], &[42, 44, 6, 15, 24]].concat();
             let streams = positions(&frames, std::time::Duration::ZERO);
             let [wrapped, resumed, next] = streams[streams.len() - 3..] else {
                 unreachable!()
