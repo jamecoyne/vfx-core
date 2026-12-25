@@ -21,5 +21,5 @@ an announcement. Requirements and their status are in [SPEC.md](SPEC.md).
 - A live only build option for effects that keep feedback, so they skip the After Effects and
   OpenFX builds (NicoWasHere's idea).
 - Keeping work between renders in After Effects on adjustment layers.
-- Frames staying on the host's GPU, which also moves Overlay to the GPU.
+- Frames staying on the host's GPU.
 - Windows code signing.
