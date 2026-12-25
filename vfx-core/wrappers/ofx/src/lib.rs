@@ -1148,7 +1148,8 @@ fn stream_position(
     // that. The frames between aren't dropped, and this isn't where playback stopped.
     let after_trail_read = jumped_from
         .is_some_and(|from| last.frame < from && (1..=MAX_STREAM_STEP).contains(&(frame - from)));
-    if after_trail_read && step != 1 {
+    // Playback that drops frames also passes the place it was sought back from.
+    if after_trail_read && step != 1 && last.stream.may_be_exported() {
         return StreamPosition::default();
     }
     let gap = now.duration_since(last.finished);
@@ -2008,6 +2009,19 @@ mod tests {
                     .filter(|(_, p)| !p.may_be_exported());
                 assert_eq!(live.map(|(f, _)| f).collect::<Vec<_>>(), Vec::<&i64>::new());
             }
+        }
+
+        /// Playback drops frames where it passes the frame it was sought back from.
+        #[test]
+        fn seek_back_keeps_frames_dropped() {
+            let frames: Vec<i64> = (0..=40).chain(5..=20).chain((23..=50).step_by(3)).collect();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            let dropping = streams.iter().zip(&frames).filter(|(_, f)| **f > 40);
+            assert!(
+                dropping
+                    .map(|(p, _)| p)
+                    .all(|p| p.continues && p.frames_dropped)
+            );
         }
 
         /// The jump to where the playhead stopped is checked, since that frame stays on screen.
