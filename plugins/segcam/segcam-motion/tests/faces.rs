@@ -349,7 +349,8 @@ fn masked_face_is_not_found() {
         ..FaceParts::default()
     };
     let find = |pixels: &[Argb<u8>]| {
-        segcam_motion::faces::find(&View::from_pixels(pixels, W, H), parts, cells, true)
+        let view = View::from_pixels(pixels, W, H);
+        segcam_motion::faces::find(&view, parts, cells, true, || false).expect("an answer")
     };
     assert!(!find(&visible).is_empty(), "the portrait has no face");
     assert!(find(&masked).is_empty());

@@ -188,6 +188,7 @@ pub(crate) async fn find(
         Ok(found) => found.map(|found| Found {
             blobs: blobs(&found.segments, cells),
             body_time: found.body_time,
+            ..Found::default()
         }),
         Err(error) => {
             stopped(&error);

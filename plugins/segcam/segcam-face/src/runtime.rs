@@ -424,6 +424,7 @@ pub struct OrtYuNet {
     pub nms_threshold: f32,
     pub max_faces: usize,
     failed_runs: u32,
+    failed: bool,
 }
 
 impl OrtYuNet {
@@ -446,6 +447,7 @@ impl OrtYuNet {
             nms_threshold: yunet::NMS_THRESHOLD,
             max_faces: yunet::MAX_FACES,
             failed_runs: 0,
+            failed: false,
         };
         detector.run()?;
         Ok(detector)
@@ -465,17 +467,23 @@ impl OrtYuNet {
 impl Detector for OrtYuNet {
     /// Faces in `frame`, best first. An unusable frame or a failed run gives none.
     fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Face> {
+        self.failed = false;
         let Some(scale) = frame.fill_yunet(&mut self.input) else {
             return Vec::new();
         };
         let Ok(outputs) = self.run() else {
             self.failed_runs += 1;
+            self.failed = true;
             return Vec::new();
         };
         self.failed_runs = 0;
         let maps: [&[f32]; 12] = std::array::from_fn(|i| outputs[i].as_slice());
         let (score, nms, max) = (self.score_threshold, self.nms_threshold, self.max_faces);
         yunet::faces(&maps, frame.frame_size(), scale, score, nms, max)
+    }
+
+    fn failed(&self) -> bool {
+        self.failed
     }
 
     fn failing(&self) -> bool {
@@ -492,6 +500,7 @@ pub struct OrtPicoDet {
     /// People covering more of the frame than this are left out as close-ups.
     pub max_area: f64,
     failed_runs: u32,
+    failed: bool,
 }
 
 impl OrtPicoDet {
@@ -504,6 +513,7 @@ impl OrtPicoDet {
             nms_threshold: picodet::NMS_THRESHOLD,
             max_area: picodet::MAX_AREA,
             failed_runs: 0,
+            failed: false,
         };
         detector.run()?;
         Ok(detector)
@@ -524,11 +534,13 @@ impl OrtPicoDet {
 impl BodyDetector for OrtPicoDet {
     /// People in `frame`, best first. An unusable frame or a failed run gives none.
     fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Body> {
+        self.failed = false;
         if frame.fill_picodet(&mut self.input).is_none() {
             return Vec::new();
         }
         let Ok(outputs) = self.run() else {
             self.failed_runs += 1;
+            self.failed = true;
             return Vec::new();
         };
         self.failed_runs = 0;
@@ -541,6 +553,10 @@ impl BodyDetector for OrtPicoDet {
         )
     }
 
+    fn failed(&self) -> bool {
+        self.failed
+    }
+
     fn failing(&self) -> bool {
         self.failed_runs >= FAILING_AFTER_RUNS
     }
@@ -550,6 +566,7 @@ impl BodyDetector for OrtPicoDet {
 pub struct OrtFaceMesh {
     session: ModelSession,
     input: Vec<f32>,
+    failed: bool,
 }
 
 impl OrtFaceMesh {
@@ -559,6 +576,7 @@ impl OrtFaceMesh {
         let mut mesh = Self {
             session: ModelSession::new(model, device)?,
             input,
+            failed: false,
         };
         mesh.run()?;
         Ok(mesh)
@@ -579,10 +597,17 @@ impl OrtFaceMesh {
 
 impl Landmarker for OrtFaceMesh {
     fn landmarks(&mut self, frame: &dyn ModelInputs, face: &Face) -> Option<Vec<(f64, f64)>> {
+        self.failed = false;
         let crop = mesh::crop(frame.frame_size(), face);
         frame.fill_mesh(&crop, &mut self.input)?;
-        let (points, presence) = self.run().ok()?;
+        let run = self.run();
+        self.failed = run.is_err();
+        let (points, presence) = run.ok()?;
         mesh::landmarks_from(&points, presence, &crop, frame.frame_size())
+    }
+
+    fn failed(&self) -> bool {
+        self.failed
     }
 }
 

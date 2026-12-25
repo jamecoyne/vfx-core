@@ -302,6 +302,19 @@ impl Segmenter {
         }
     }
 
+    /// Whether a model's run failed in the last [`Segmenter::find`], which can then lack
+    /// segments. Vision doesn't report a failed request.
+    pub fn failed(&self) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Vision(_) => false,
+            #[cfg(feature = "onnx")]
+            Self::Ort(segmenter, _) => segmenter.failed,
+            #[cfg(not(any(target_os = "macos", feature = "onnx")))]
+            _ => false,
+        }
+    }
+
     /// How long finding bodies took in the last [`Segmenter::find`] that looked for them. The body
     /// detector runs beside the faces. None before the first such find, and from Vision, which
     /// finds everything in one request.
@@ -340,6 +353,11 @@ impl Segmenter {
 pub trait Detector {
     fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Face>;
 
+    /// Whether the model's run failed in the last [`Detector::detect`].
+    fn failed(&self) -> bool {
+        false
+    }
+
     /// Whether its last few runs all failed.
     fn failing(&self) -> bool {
         false
@@ -349,11 +367,21 @@ pub trait Detector {
 /// Face landmarks normalized to the frame, indexed as MediaPipe Face Mesh's.
 pub trait Landmarker {
     fn landmarks(&mut self, frame: &dyn ModelInputs, face: &Face) -> Option<Vec<(f64, f64)>>;
+
+    /// Whether the model's run failed in the last [`Landmarker::landmarks`].
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 /// Finds people in a frame, best first.
 pub trait BodyDetector: Send {
     fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Body>;
+
+    /// Whether the model's run failed in the last [`BodyDetector::detect`].
+    fn failed(&self) -> bool {
+        false
+    }
 
     /// Whether its last few runs all failed.
     fn failing(&self) -> bool {
@@ -369,6 +397,8 @@ pub struct FaceSegmenter<D, M, B> {
     segments: Vec<Segment>,
     /// How long the body detector took in the last find that ran it.
     pub body_time: Option<Duration>,
+    /// Whether a model's run failed in the last find, which can then lack segments.
+    pub failed: bool,
 }
 
 /// Face boxes are square, as tall as YuNet's box and moved down by this fraction of its height.
@@ -409,6 +439,7 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
             bodies,
             segments: Vec::new(),
             body_time: None,
+            failed: false,
         }
     }
 
@@ -418,11 +449,18 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
         let mut bodies = self.bodies.take();
         let mut found = Vec::new();
         let mut body_time = None;
+        let (mut faces_failed, mut bodies_failed) = (false, false);
         let mut find_faces = || {
             if parts.face || parts.eyes || parts.mouth {
-                for face in &self.detector.detect(frame) {
+                let faces = self.detector.detect(frame);
+                faces_failed = self.detector.failed();
+                for face in &faces {
                     let mesh = self.mesh.as_mut().filter(|_| parts.eyes || parts.mouth);
-                    let outline = mesh.and_then(|mesh| mesh.landmarks(frame, face));
+                    let outline = mesh.and_then(|mesh| {
+                        let outline = mesh.landmarks(frame, face);
+                        faces_failed |= mesh.failed();
+                        outline
+                    });
                     let size = frame.frame_size();
                     push_face(&mut self.segments, size, face, parts, outline.as_deref());
                 }
@@ -437,6 +475,7 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
                         let started = Instant::now();
                         let detect = std::panic::AssertUnwindSafe(|| bodies.detect(frame));
                         found = std::panic::catch_unwind(detect).unwrap_or_default();
+                        bodies_failed = bodies.failed();
                         body_time = Some(started.elapsed());
                     };
                     match &*BODY_WORKER {
@@ -456,6 +495,7 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
         // The body detector goes back before a face detector's panic carries on to the caller,
         // which would otherwise lose it for the rest of the process.
         self.bodies = bodies;
+        self.failed = faces_failed || bodies_failed;
         if body_time.is_some() {
             self.body_time = body_time;
         }
@@ -656,6 +696,46 @@ mod tests {
         assert_eq!(kinds(segmenter.find(&image, all)), [Kind::Face]);
         assert!(segmenter.bodies.is_some());
         assert_eq!(kinds(segmenter.find(&image, all)), [Kind::Face, Kind::Body]);
+    }
+
+    /// Finds nothing on its first run, which fails, and one face after.
+    #[derive(Default)]
+    struct FailsOnce {
+        runs: u32,
+    }
+    impl Detector for FailsOnce {
+        fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Face> {
+            self.runs += 1;
+            match self.runs {
+                1 => Vec::new(),
+                _ => OneFace.detect(frame),
+            }
+        }
+
+        fn failed(&self) -> bool {
+            self.runs == 1
+        }
+    }
+
+    #[test]
+    fn failed_holds_for_one_find() {
+        let pixels = [0u8; 4 * 4 * 4];
+        let image = Image {
+            pixels: Pixels::Argb8(&pixels),
+            width: 4,
+            height: 4,
+            stride: 4,
+        };
+        let face = Parts {
+            face: true,
+            ..Parts::default()
+        };
+        let mut segmenter =
+            FaceSegmenter::new(FailsOnce::default(), None::<NoMesh>, None::<PanicsOnce>);
+        assert!(segmenter.find(&image, face).is_empty());
+        assert!(segmenter.failed, "a failed run counts as no face");
+        assert_eq!(segmenter.find(&image, face).len(), 1);
+        assert!(!segmenter.failed);
     }
 
     /// Panics on every run.

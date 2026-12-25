@@ -224,11 +224,12 @@ impl SlowRun {
 }
 
 /// How long a render that isn't live waits for the next device after a loss, so an editor's
-/// export draws the frame on it instead of failing it. The wait is 30 s, or
+/// export draws the frame on it instead of failing it. Face models that stop working get as
+/// long to load again. The wait is 30 s, or
 /// `SEGCAM_NEXT_DEVICE_WAIT_MS` milliseconds when that is set. The OpenFX mini host sets it
 /// to test a device that doesn't come back.
 #[cfg(not(target_arch = "wasm32"))]
-fn next_device_wait() -> Duration {
+pub(crate) fn next_device_wait() -> Duration {
     static WAIT: LazyLock<Duration> = LazyLock::new(|| {
         let ms = std::env::var("SEGCAM_NEXT_DEVICE_WAIT_MS").ok();
         let ms = ms.and_then(|ms| ms.trim().parse().ok());
@@ -1129,6 +1130,7 @@ impl IncrementalRenderer {
                     key,
                     Some(image),
                     &BTreeSet::new(),
+                    &|| false,
                 );
                 let kept = self.kept.entry(analysed.number).or_default();
                 if let Some(analysis) = parts.analysis {
@@ -1431,7 +1433,10 @@ impl IncrementalRenderer {
             return false;
         }
         let image = view.map(AnalysedImage::Pixels);
-        let analysed = (self.analyser).analyse(plan, &self.kept, frame, key, image, missing);
+        let drawer = self.drawer.as_deref();
+        let device_lost = || drawer.is_none_or(Drawer::lost);
+        let analysed =
+            (self.analyser).analyse(plan, &self.kept, frame, key, image, missing, &device_lost);
         let kept = self.kept.entry(frame).or_default();
         if let Some(analysis) = analysed.analysis {
             kept.record.analysis = Some(analysis);
@@ -2152,6 +2157,13 @@ impl Analyser {
     /// the face source `key` names its grid and, if that entry isn't `stale`,
     /// its analysis. `missing` frames have no grid. Gives an analysis unless a
     /// fresh one is kept, and the swarm's tiles for a frame of `image`'s size.
+    /// Gives neither if the face models failed and `device_lost` says the
+    /// drawer's device is gone, so the draw fails too. The analysis would lack
+    /// faces, and the render on the next device would take it as kept.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call for each kind of source"
+    )]
     fn analyse<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
@@ -2160,12 +2172,21 @@ impl Analyser {
         key: AnalysisKey,
         image: Option<AnalysedImage<'_, C>>,
         missing: &BTreeSet<i64>,
+        device_lost: &dyn Fn() -> bool,
     ) -> RecordParts {
         let kept_analysis = KeptProducts::of(kept, frame, &key, plan.s.mirror).fresh_analysis();
-        let analysis = kept_analysis.is_none().then(|| Analysis {
-            key,
-            segments: self.find_segments(plan, kept, frame, &key, image, missing),
-        });
+        let analysis = if kept_analysis.is_some() {
+            None
+        } else {
+            let found = self.find_segments(plan, kept, frame, &key, image, missing, device_lost);
+            let Some(segments) = found else {
+                return RecordParts {
+                    analysis: None,
+                    tiles: None,
+                };
+            };
+            Some(Analysis { key, segments })
+        };
         let frame_size = image.map(|image| image.size());
         let segments = match &analysis {
             Some(found) => Some(&found.segments),
@@ -2177,7 +2198,9 @@ impl Analyser {
         RecordParts { analysis, tiles }
     }
 
-    /// `frame`'s segments: what moved or passed the threshold, then its faces.
+    /// `frame`'s segments: what moved or passed the threshold, then its faces. `None` if
+    /// [`crate::faces::find`] gives none for `device_lost`.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of `analyse`")]
     fn find_segments<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
@@ -2186,7 +2209,8 @@ impl Analyser {
         key: &AnalysisKey,
         image: Option<AnalysedImage<'_, C>>,
         missing: &BTreeSet<i64>,
-    ) -> Segmentation {
+        device_lost: &dyn Fn() -> bool,
+    ) -> Option<Segmentation> {
         let s = plan.s;
         let empty = LumaGrid::default();
         let grid = kept_grid(kept, frame).unwrap_or(&empty);
@@ -2238,12 +2262,12 @@ impl Analyser {
             } else if let AnalysedImage::Pixels(view) = image {
                 // Any other render may be exported, so it has this frame's own
                 // faces, however long they take.
-                motion
-                    .blobs
-                    .extend(crate::faces::find(view, s.faces, cells, s.hidden_color));
+                let (parts, hidden_color) = (s.faces, s.hidden_color);
+                let faces = crate::faces::find(view, parts, cells, hidden_color, device_lost)?;
+                motion.blobs.extend(faces);
             }
         }
-        motion
+        Some(motion)
     }
 
     /// Lays out the windows of `frame`, of `frame_size`, to be cut from it.
@@ -4761,6 +4785,43 @@ mod tests {
                 "{:?}",
                 loss.after_loss.map(|_| "a picture")
             );
+        }
+
+        /// A render that lost its device while the face models failed on it, then the same
+        /// render on the next device.
+        #[test]
+        fn loss_drops_failed_face_answer() {
+            const N: usize = 8;
+            let _lock = lock_with_models();
+            let slot_context = gpu::unshared_slot_context();
+            let first = gpu::wait_for_context(slot_context);
+            let frames = crossing();
+            let mut state = IncrementalRenderer {
+                test_slot_context: Some(slot_context),
+                test_next_device_wait: Some(Duration::ZERO),
+                ..Default::default()
+            };
+            let mut source = Frames(&frames[..N]);
+            face_detection_calls_in(&mut state, &mut source, N, N as i64 - 1);
+
+            first.device.destroy();
+            crate::faces::FAILED_FINDS.set(1);
+            let clip = &frames[..=N];
+            let s = with_faces(ALL_PARTS);
+            let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+            let view = &mut ViewMut::from_pixels(&mut out, W, H);
+            let lost = state.render_frame(&s, &mut Frames(clip), clip.len(), N as i64, view);
+            assert_eq!(
+                crate::faces::FAILED_FINDS.take(),
+                0,
+                "no face was looked for"
+            );
+            assert!(matches!(lost, Err(RenderError::DeviceLost)), "{lost:?}");
+
+            drop(first);
+            gpu::wait_for_context(slot_context);
+            let calls = face_detection_calls_in(&mut state, &mut Frames(clip), N + 1, N as i64);
+            assert_eq!(calls, 1, "the failed answer was kept");
         }
 
         #[test]

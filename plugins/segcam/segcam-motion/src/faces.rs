@@ -19,6 +19,8 @@ mod models {
     use vfx_core::ReopenBackoff;
     use vfx_core::background::{self, StopToken};
 
+    use super::Found;
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Phase {
         Unloaded,
@@ -149,6 +151,9 @@ mod models {
         had: Option<(bool, bool)>,
         /// Loads in a row that came up short of `had`.
         short_loads: u32,
+        /// A [`find_through_loss`] ran out of time, and the later ones don't wait. It ends when
+        /// models that lasted [`ReopenBackoff::STABLE_AFTER`] stop working, as a new loss.
+        gave_up: bool,
     }
 
     /// How many short loads to try before keeping what loads: a model that doesn't come back after
@@ -204,9 +209,11 @@ mod models {
             optional: impl Fn(&T) -> (bool, bool),
             release: impl Fn(T),
         ) {
-            if let Some(loaded_at) = self.loaded_at.take() {
-                self.backoff.lost(loaded_at.elapsed());
+            let lived = self.loaded_at.take().map(|at| at.elapsed());
+            if let Some(lived) = lived {
+                self.backoff.lost(lived);
             }
+            self.gave_up &= lived.is_some_and(|lived| lived < ReopenBackoff::STABLE_AFTER);
             self.had.get_or_insert(optional(&old));
             release(old);
             self.next_try = Some(Instant::now() + self.backoff.next_delay());
@@ -228,7 +235,7 @@ mod models {
             && runs_on.ends_with(&format!("({})", adapter.name))
     }
 
-    static RELOAD: LazyLock<Mutex<Reload>> = LazyLock::new(Default::default);
+    pub(super) static RELOAD: LazyLock<Mutex<Reload>> = LazyLock::new(Default::default);
 
     fn reload() -> MutexGuard<'static, Reload> {
         RELOAD.lock().unwrap_or_else(|e| e.into_inner())
@@ -238,15 +245,60 @@ mod models {
         let _ = catch_unwind(AssertUnwindSafe(move || drop(old)));
     }
 
-    /// See [`Reload::keep_working`]. The caller holds the models' lock.
-    pub(super) fn keep_working(models: &mut Option<Segmenter>) {
-        reload().keep_working(
+    /// See [`Reload::keep_working`]. The caller holds the models' lock. Returns whether
+    /// another load is planned.
+    pub(super) fn keep_working(models: &mut Option<Segmenter>) -> bool {
+        let mut reload = reload();
+        reload.keep_working(
             models,
             Segmenter::failing,
             Segmenter::optional_models,
             release,
             new_segmenter,
         );
+        reload.next_try.is_some()
+    }
+
+    /// The wait between two finds while the models don't work.
+    const FIND_AGAIN_AFTER: Duration = Duration::from_millis(10);
+
+    /// Repeats `find` until no model fails in it, for up to `wait`. That gives the models time to
+    /// load again after a driver reset. If the time runs out, it returns what `find` still
+    /// found, and until the next loss a failed find is returned at once. So models that never
+    /// work again cost one wait.
+    ///
+    /// Returns `None` if `device_lost` says the render's own device is gone. The models can't
+    /// load on that GPU while the render holds it.
+    pub(super) fn find_through_loss(
+        reload: &Mutex<Reload>,
+        wait: Duration,
+        mut find: impl FnMut() -> Found,
+        device_lost: impl Fn() -> bool,
+    ) -> Option<Found> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let found = find();
+            if !found.failed {
+                return Some(found);
+            }
+            if device_lost() {
+                return None;
+            }
+            {
+                let mut reload = reload.lock().unwrap_or_else(|e| e.into_inner());
+                reload.gave_up |= Instant::now() >= deadline;
+                if reload.gave_up {
+                    return Some(found);
+                }
+            }
+            std::thread::sleep(FIND_AGAIN_AFTER);
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// How many of this thread's next finds fail as a lost device makes them fail.
+        pub(crate) static FAILED_FINDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     /// Releases the models on a thread of its own if they run with DirectML on `adapter`'s
@@ -327,9 +379,95 @@ mod models {
 
     #[cfg(test)]
     mod tests {
-        use super::{Reload, SHORT_LOADS_TO_TRY};
+        use super::{Found, Reload, SHORT_LOADS_TO_TRY, find_through_loss};
         use std::cell::Cell;
+        use std::sync::Mutex;
         use std::time::{Duration, Instant};
+
+        /// Finds that fail, as those of models on a lost device.
+        mod failed_find {
+            use super::*;
+            use crate::motion::Blob;
+
+            const FAILED: Found = Found {
+                blobs: Vec::new(),
+                body_time: None,
+                failed: true,
+            };
+
+            #[test]
+            fn repeats_until_models_work() {
+                let mut finds = 0;
+                let find = || {
+                    finds += 1;
+                    match finds {
+                        1..=3 => FAILED,
+                        _ => Found {
+                            blobs: vec![Blob::default()],
+                            ..Found::default()
+                        },
+                    }
+                };
+                let wait = Duration::from_secs(60);
+                let found = find_through_loss(&Mutex::default(), wait, find, || false);
+                assert_eq!(found.expect("the device is there").blobs.len(), 1);
+            }
+
+            #[test]
+            fn ends_on_lost_device() {
+                let wait = Duration::from_secs(60);
+                let found = find_through_loss(&Mutex::default(), wait, || FAILED, || true);
+                assert!(found.is_none());
+            }
+
+            /// Models that don't come back cost one wait, and the renders after it go on without
+            /// faces.
+            #[test]
+            fn waits_once() {
+                let reload = Mutex::default();
+                let found = find_through_loss(&reload, Duration::ZERO, || FAILED, || false);
+                assert!(found.is_some_and(|found| found.blobs.is_empty()));
+                let mut finds = 0;
+                let find = || {
+                    finds += 1;
+                    FAILED
+                };
+                let wait = Duration::from_secs(60);
+                assert!(find_through_loss(&reload, wait, find, || false).is_some());
+                assert_eq!(finds, 1, "waited again");
+            }
+        }
+
+        /// On a PC where no models load, a find has nothing to wait for.
+        #[test]
+        fn models_never_loaded_plan_no_load() {
+            let mut reload = Reload::default();
+            let mut models = None::<i32>;
+            let optional = |_: &i32| (true, true);
+            reload.keep_working(&mut models, |_| false, optional, drop, || panic!("loaded"));
+            assert!(reload.next_try.is_none());
+        }
+
+        /// Whether finds go on skipping the wait once models that loaded `lived` ago are lost.
+        fn gave_up_after(lived: Duration) -> bool {
+            let mut reload = Reload {
+                gave_up: true,
+                loaded_at: Instant::now().checked_sub(lived),
+                ..Reload::default()
+            };
+            reload.release_lost(1, |_| (true, true), drop);
+            reload.gave_up
+        }
+
+        #[test]
+        fn lasting_models_get_new_wait() {
+            assert!(!gave_up_after(Duration::from_secs(120)));
+        }
+
+        #[test]
+        fn short_lived_models_skip_wait() {
+            assert!(gave_up_after(Duration::from_secs(1)));
+        }
 
         /// Models that keep failing go at once, and new ones load, retrying until they do.
         #[test]
@@ -1181,6 +1319,8 @@ pub fn lock_models() -> std::sync::MutexGuard<'static, Option<segcam_face::Segme
 }
 
 pub use live::LiveFaces;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use models::FAILED_FINDS;
 #[cfg(not(target_arch = "wasm32"))]
 pub use models::{ready, runs_on, start, wait};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1194,6 +1334,11 @@ pub use crate::web_faces::{hold_load, ready, runs_on, start};
 /// render checks [`ready`] first and draws without faces until then. With `hidden_color` the
 /// models see colour weighted by alpha ([`RenderSettings::hidden_color`]).
 ///
+/// Models that stop working get as long as a lost device ([`next_device_wait`]) to load again.
+/// If they don't, the answer is what was found without them. Returns `None`, which is not an
+/// answer to keep, if they fail and `device_lost` says the render's device is gone too.
+///
+/// [`next_device_wait`]: crate::incremental::next_device_wait
 /// [`RenderSettings::hidden_color`]: crate::RenderSettings::hidden_color
 #[cfg(not(target_arch = "wasm32"))]
 pub fn find<C: Channel>(
@@ -1201,9 +1346,10 @@ pub fn find<C: Channel>(
     parts: FaceParts,
     cells: usize,
     hidden_color: bool,
-) -> Vec<Blob> {
+    device_lost: impl Fn() -> bool,
+) -> Option<Vec<Blob>> {
     if !parts.any() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     wait();
     // The models read rows of one slice, and a host's rows may have gaps between them.
@@ -1217,7 +1363,9 @@ pub fn find<C: Channel>(
         }
     }
     let image = packed_image(&pixels, frame.width, frame.height);
-    find_in(&image, parts, cells).blobs
+    let find = || find_in(&image, parts, cells);
+    let wait = crate::incremental::next_device_wait();
+    models::find_through_loss(&models::RELOAD, wait, find, device_lost).map(|found| found.blobs)
 }
 
 /// A frame of tightly packed rows as the models read it. The models sample the pixels at
@@ -1243,6 +1391,12 @@ fn packed_image<C: Channel>(pixels: &[Argb<C>], width: i32, height: i32) -> segc
 pub(crate) struct Found {
     pub(crate) blobs: Vec<Blob>,
     pub(crate) body_time: Option<std::time::Duration>,
+    /// Faces may be missing: a model's run failed, or the models wait to load again.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "a page only renders live")
+    )]
+    pub(crate) failed: bool,
 }
 
 /// The frame an analysis reads: its pixels, or its RGBA8 copy on the GPU. A live detection
@@ -1401,13 +1555,28 @@ fn find_in(frame: &dyn segcam_face::ModelInputs, parts: FaceParts, cells: usize)
     let Some(mut slot) = models::lock() else {
         return Found::default();
     };
-    models::keep_working(&mut slot);
+    #[cfg(test)]
+    if let Some(left) = models::FAILED_FINDS.get().checked_sub(1) {
+        models::FAILED_FINDS.set(left);
+        return Found {
+            failed: true,
+            ..Found::default()
+        };
+    }
+    let reload_planned = models::keep_working(&mut slot);
     let Some(segmenter) = slot.as_mut() else {
-        return Found::default();
+        return Found {
+            failed: reload_planned,
+            ..Found::default()
+        };
     };
     let blobs = blobs(segmenter.find(frame, wanted_parts(parts)), cells);
     let body_time = segmenter.body_time().filter(|_| parts.body);
-    Found { blobs, body_time }
+    Found {
+        blobs,
+        body_time,
+        failed: segmenter.failed(),
+    }
 }
 
 pub(crate) fn wanted_parts(parts: FaceParts) -> segcam_face::Parts {
@@ -1458,8 +1627,9 @@ pub fn find<C: Channel>(
     _parts: FaceParts,
     _cells: usize,
     _hidden_color: bool,
-) -> Vec<Blob> {
-    Vec::new()
+    _device_lost: impl Fn() -> bool,
+) -> Option<Vec<Blob>> {
+    Some(Vec::new())
 }
 
 /// The browser's models don't run on the page's GPU device.
