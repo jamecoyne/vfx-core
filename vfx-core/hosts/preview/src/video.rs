@@ -209,6 +209,8 @@ pub enum VideoError {
     FrameSizeChanged,
     #[error("ffmpeg failed ({0})")]
     EncodeFailed(std::process::ExitStatus),
+    #[error("nothing was recorded")]
+    NothingRecorded,
     #[error("couldn't wait for ffmpeg: {0}")]
     EncodeWait(#[source] std::io::Error),
 }
@@ -906,6 +908,25 @@ impl Encoder {
             Err(e) => Err(VideoError::EncodeWait(e)),
         }
     }
+
+    /// As [`Encoder::finish`], but keeps `out` where ffmpeg failed and it still plays, and gives why
+    /// it failed. Removes `out` and fails where it doesn't play, or no frame was `written`.
+    pub fn finish_playable(
+        self,
+        out: &Path,
+        written: bool,
+    ) -> Result<Option<VideoError>, VideoError> {
+        let failure = match self.finish() {
+            Ok(()) if written => return Ok(None),
+            Ok(()) => VideoError::NothingRecorded,
+            Err(e) => e,
+        };
+        if written && Info::probe(Input::File(out.to_path_buf()), u32::MAX).is_ok() {
+            return Ok(Some(failure));
+        }
+        let _ = std::fs::remove_file(out);
+        Err(failure)
+    }
 }
 
 impl Drop for Encoder {
@@ -1204,7 +1225,8 @@ mod tests {
 
 #[cfg(test)]
 mod record_tests {
-    use super::Encoder;
+    use super::{Encoder, Info, Input, VideoError};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn encoder_records_mp4() {
@@ -1222,5 +1244,63 @@ mod record_tests {
         let len = std::fs::metadata(&out).expect("file written").len();
         assert!(len > 0, "{len}");
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// A recording called `name` with `frames` frames, more than the pipe holds from 6 on, so
+    /// ffmpeg is up by then.
+    fn recording(name: &str, frames: u32) -> (Encoder, PathBuf) {
+        let name = format!("vfx-preview-{name}-{}.mp4", std::process::id());
+        let out = std::env::temp_dir().join(name);
+        let mut encoder = Encoder::record((64, 48), &out).expect("ffmpeg starts");
+        let frame = vec![vfx_core::cpu::Argb::<u8>::default(); 64 * 48];
+        for _ in 0..frames {
+            encoder.write(&frame).expect("frame written");
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        (encoder, out)
+    }
+
+    fn played_size(out: &Path) -> Option<(u32, u32)> {
+        let info = Info::probe(Input::File(out.to_path_buf()), 1920);
+        info.ok().map(|info| info.size)
+    }
+
+    #[test]
+    fn early_stop_keeps_file() {
+        let (encoder, out) = recording("early-stop", 8);
+        assert!(matches!(encoder.finish_playable(&out, true), Ok(None)));
+        assert_eq!(played_size(&out), Some((64, 48)));
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// ffmpeg told to stop finishes the file, then exits with an error.
+    #[cfg(unix)]
+    #[test]
+    fn stopped_ffmpeg_keeps_file() {
+        let (encoder, out) = recording("stopped", 20);
+        let pid = encoder.child.id().to_string();
+        let status = std::process::Command::new("kill").arg(pid).status();
+        assert!(status.expect("kill runs").success());
+        let failure = encoder.finish_playable(&out, true);
+        assert!(matches!(failure, Ok(Some(VideoError::EncodeFailed(_)))));
+        assert_eq!(played_size(&out), Some((64, 48)));
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// A killed ffmpeg leaves a file with no index, which nothing plays.
+    #[test]
+    fn unplayable_file_is_removed() {
+        let (mut encoder, out) = recording("killed", 20);
+        encoder.child.kill().expect("killed");
+        assert!(encoder.finish_playable(&out, true).is_err());
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn empty_file_is_removed() {
+        let (encoder, out) = recording("empty", 0);
+        let failure = encoder.finish_playable(&out, false);
+        assert!(matches!(failure, Err(VideoError::NothingRecorded)));
+        assert!(!out.exists());
     }
 }

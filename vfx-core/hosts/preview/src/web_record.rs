@@ -291,15 +291,10 @@ impl WebRecorder {
         }
     }
 
-    /// Stops without saving, since the canvas size no longer matches.
-    pub fn discard(self) {
-        self.file.recorder.borrow_mut().take();
-        self.recorder.set_ondataavailable(None);
-        self.recorder.set_onstop(None);
-        self.recorder.set_onerror(None);
-        if self.recorder.state() != RecordingState::Inactive {
-            let _ = self.recorder.stop();
-        }
+    /// As [`WebRecorder::finish`], where nobody asked to stop: the result says why.
+    pub fn stop_early(self, why: &str) {
+        *self.file.failure.borrow_mut() = Some(why.to_owned());
+        self.finish();
     }
 
     /// Whether the recording ended by itself and its file is dealt with.

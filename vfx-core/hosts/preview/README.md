@@ -59,6 +59,9 @@ through ffmpeg, at 30 fps from the render loop. In a browser it uses `canvas.cap
 `MediaRecorder`, and downloads the result. The browser's format is H.264 in MP4 where it can record
 that (Chrome 126 and later, Safari). Otherwise it is WebM. Recordings have no sound.
 
+A recording has one frame size. If the size changes, as when another video opens, Record stops and saves
+what it has.
+
 Record doesn't work in the browser on the WebGL2 fallback yet. It needs WebGPU.
 
 ## Keys
