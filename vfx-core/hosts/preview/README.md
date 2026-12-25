@@ -61,7 +61,7 @@ that (Chrome 126 and later, Safari). Otherwise it is WebM. Recordings have no so
 
 A recording has one frame size. If the size changes, as when another video opens, Record stops and keeps
 what it has. On the desktop that file goes to your Videos folder (Movies on a Mac), and the Record section
-shows its path.
+shows its path. Quitting while recording asks where to save. If you cancel that, the file goes to the same folder.
 
 Record doesn't work in the browser on the WebGL2 fallback yet. It needs WebGPU.
 

@@ -21,12 +21,22 @@ pub struct Recording {
 
 /// A recording's file, whole.
 pub struct Finished {
-    pub path: PathBuf,
+    path: PathBuf,
     final_path: bool,
     /// As the panel shows it.
-    pub length: String,
+    length: String,
     /// Why it ended, where nobody asked it to.
     stopped: Option<VideoError>,
+}
+
+/// A recording couldn't go where the user chose.
+#[derive(Debug, thiserror::Error)]
+#[error("Couldn't save {}: {source}. {kept}", .chosen.display())]
+pub struct SaveError {
+    chosen: PathBuf,
+    source: std::io::Error,
+    /// Where it is instead, as [`Recording::keep`] says it.
+    kept: String,
 }
 
 impl Recording {
@@ -95,11 +105,57 @@ impl Finished {
         (self.stopped.as_ref()).map_or_else(String::new, |e| format!("Recording stopped: {e}. "))
     }
 
+    /// Saves to the file the user `chose` and returns what to tell them. With none chosen the
+    /// recording is discarded, or kept as [`Recording::keep`] does when `quitting`: a key meant for
+    /// the window can cancel the dialog then. It is also kept where saving fails.
+    pub fn save(self, chose: Option<&Path>, quitting: bool) -> Result<String, SaveError> {
+        self.save_or_move(chose, quitting, videos_folder().as_deref())
+    }
+
+    fn save_or_move(
+        self,
+        chose: Option<&Path>,
+        quitting: bool,
+        folder: Option<&Path>,
+    ) -> Result<String, SaveError> {
+        let stopped = self.stopped();
+        let Some(out) = chose else {
+            if quitting {
+                return Ok(self.keep_in(folder));
+            }
+            let _ = std::fs::remove_file(&self.path);
+            return Ok(format!("{stopped}Recording discarded"));
+        };
+        let replaces = out.exists();
+        // A copy, since the temporary folder may be on another drive.
+        if let Err(source) = std::fs::copy(&self.path, out) {
+            if !replaces {
+                let _ = std::fs::remove_file(out);
+            }
+            return Err(SaveError {
+                chosen: out.to_owned(),
+                source,
+                kept: self.keep_in(folder),
+            });
+        }
+        let _ = std::fs::remove_file(&self.path);
+        Ok(format!(
+            "{stopped}Saved {}, {} long",
+            out.display(),
+            self.length
+        ))
+    }
+
     fn keep(self) -> String {
+        self.keep_in(videos_folder().as_deref())
+    }
+
+    /// Without a `folder` that takes it, the file stays where it is.
+    fn keep_in(self, folder: Option<&Path>) -> String {
         let stopped = self.stopped();
         let moved = match self.final_path {
             true => None,
-            false => videos_folder().and_then(|folder| move_into(&self.path, &folder).ok()),
+            false => folder.and_then(|folder| move_into(&self.path, folder).ok()),
         };
         let path = moved.unwrap_or(self.path);
         format!("{stopped}Kept {}, {} long", path.display(), self.length)
@@ -188,6 +244,69 @@ mod tests {
         assert!(move_into(&file, &folder.join("missing")).is_err());
         assert!(file.exists());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A finished recording in a temporary folder, and that folder.
+    fn finished(name: &str) -> (Finished, PathBuf) {
+        let folder = temp_folder(name);
+        let path = folder.join("recording.tmp");
+        std::fs::write(&path, "recording").unwrap();
+        let finished = Finished {
+            path,
+            final_path: false,
+            length: "0:06".into(),
+            stopped: None,
+        };
+        (finished, folder)
+    }
+
+    mod save {
+        use super::*;
+
+        const KEPT: &str = "VFX Preview recording 1.mp4";
+
+        #[test]
+        fn moves_to_chosen_file() {
+            let (finished, folder) = finished("chosen");
+            let (temporary, out) = (finished.path.clone(), folder.join("chosen.mp4"));
+            let text = finished.save_or_move(Some(&out), true, Some(&folder));
+            assert_eq!(text.unwrap(), format!("Saved {}, 0:06 long", out.display()));
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "recording");
+            assert!(!temporary.exists());
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        #[test]
+        fn cancel_discards() {
+            let (finished, folder) = finished("cancel");
+            let text = finished.save_or_move(None, false, Some(&folder));
+            assert_eq!(text.unwrap(), "Recording discarded");
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        #[test]
+        fn cancel_on_quit_keeps() {
+            let (finished, folder) = finished("cancel-quit");
+            let text = finished.save_or_move(None, true, Some(&folder)).unwrap();
+            assert!(text.contains(KEPT), "{text}");
+            assert!(folder.join(KEPT).exists());
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        #[test]
+        fn failure_keeps() {
+            let (finished, folder) = finished("failure");
+            let out = folder.join("missing").join("chosen.mp4");
+            let error = finished.save_or_move(Some(&out), false, Some(&folder));
+            let text = error.unwrap_err().to_string();
+            assert!(
+                text.starts_with("Couldn't save") && text.contains(KEPT),
+                "{text}"
+            );
+            assert!(folder.join(KEPT).exists());
+            let _ = std::fs::remove_dir_all(&folder);
+        }
     }
 
     #[test]

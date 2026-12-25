@@ -1148,7 +1148,7 @@ impl Preview {
                 let path = std::env::temp_dir().join(name);
                 self.use_recording(Recording::start(self.effects.size(), path, false));
             }
-            Some(recording) => self.finish_recording(recording),
+            Some(recording) => self.finish_recording(recording, false),
         }
     }
 
@@ -1164,39 +1164,38 @@ impl Preview {
     }
 
     /// Finishes a recording the user ended, then asks where to keep it. Cancelling the save discards
-    /// it.
+    /// it, but not when `quitting`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish_recording(&mut self, recording: Recording) {
+    fn finish_recording(&mut self, recording: Recording, quitting: bool) {
         if recording.has_final_path() {
             self.record_result = Some(recording.keep(None));
             return;
         }
-        let finished = match recording.finish(None) {
-            Ok(finished) => finished,
-            Err(e) => {
-                self.record_result = Some(format!("Recording failed: {e}"));
-                return;
+        let saved = match recording.finish(None) {
+            Ok(finished) => {
+                let chosen = rfd::FileDialog::new()
+                    .set_title(format!("{}Save the recording", finished.stopped()))
+                    .set_file_name("recording.mp4")
+                    .add_filter("MP4 video", &["mp4"])
+                    .save_file();
+                (finished.save(chosen.as_deref(), quitting)).map_err(|e| e.to_string())
             }
+            Err(e) => Err(format!("Recording failed: {e}")),
         };
-        let stopped = finished.stopped();
-        let path = finished.path;
-        let Some(out) = rfd::FileDialog::new()
-            .set_title(format!("{stopped}Save the recording"))
-            .set_file_name("recording.mp4")
-            .add_filter("MP4 video", &["mp4"])
-            .save_file()
-        else {
-            let _ = std::fs::remove_file(&path);
-            self.record_result = Some(format!("{stopped}Recording discarded"));
-            return;
-        };
-        // Copy, then remove: the temporary folder may be on another drive.
-        self.record_result = Some(
-            match std::fs::copy(&path, &out).and_then(|_| std::fs::remove_file(&path)) {
-                Ok(()) => format!("{stopped}Saved {}, {} long", out.display(), finished.length),
-                Err(e) => format!("Couldn't save {}: {e}", out.display()),
-            },
-        );
+        if quitting {
+            // The panel closes before anybody reads it.
+            let (Ok(text) | Err(text)) = &saved;
+            eprintln!("preview: {text}");
+            if saved.is_err() {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("VFX Preview")
+                    .set_description(text)
+                    .show();
+            }
+        }
+        let (Ok(text) | Err(text)) = saved;
+        self.record_result = Some(text);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1934,6 +1933,7 @@ impl ApplicationHandler<GpuSetup> for App {
             WindowEvent::KeyboardInput { event, .. }
                 if !consumed
                     && event.state == ElementState::Pressed
+                    && !event.repeat
                     && event.logical_key == Key::Named(NamedKey::Escape) =>
             {
                 preview.finish_recording_on_quit();
@@ -2738,10 +2738,10 @@ impl Preview {
     }
 
     /// Finishes a running recording, which quitting would otherwise cut off with no index, and asks
-    /// where to keep it as Stop does.
+    /// where to keep it.
     fn finish_recording_on_quit(&mut self) {
         if let Some(recording) = self.recording.take() {
-            self.finish_recording(recording);
+            self.finish_recording(recording, true);
         }
     }
 
