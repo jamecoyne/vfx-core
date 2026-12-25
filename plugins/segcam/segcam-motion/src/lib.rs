@@ -13,6 +13,7 @@ mod chrome;
 pub mod effect;
 mod face_inputs;
 pub mod faces;
+mod first_use;
 pub mod font;
 pub mod gpu;
 pub mod grid_pass;

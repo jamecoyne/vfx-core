@@ -19,6 +19,7 @@ use vfx_core::wgpu;
 use web_time::Instant;
 
 use crate::chrome;
+use crate::first_use::FirstUse;
 use crate::font;
 use crate::output_pass::{Backdrop, MARK_ATTRIBUTES, MarkInstance, Marks};
 use crate::pixel::{Argb, Channel, View, ViewMut};
@@ -493,6 +494,8 @@ struct PendingGrowth {
     size: (u32, u32),
     layers: u32,
     granted: bool,
+    /// The texture's first use, off the render thread. A growth that tiles need right away has none.
+    first_use: FirstUse,
     /// The layers whose texels it lacks, among them those with a tile placed since their copy.
     uncopied: BTreeSet<u32>,
     /// The layers no tile was in, which wgpu would otherwise all clear in the first draw.
@@ -828,6 +831,9 @@ impl Atlas {
             if !started {
                 return;
             }
+            if let Some(next) = &mut self.pending_growth {
+                next.first_use = FirstUse::start(&next.texture);
+            }
         }
         let shrinks = (self.pending_growth.as_ref()).is_some_and(|next| next.layers < self.layers);
         let step = if shrinks {
@@ -899,6 +905,7 @@ impl Atlas {
             size,
             layers,
             granted: false,
+            first_use: FirstUse::default(),
             left: uncopied.len(),
             uncopied,
             uncleared,
@@ -1067,6 +1074,10 @@ impl Atlas {
         let next = (self.pending_growth.as_mut()).expect("the caller requested a texture");
         let mut refusal = None;
         if !next.granted {
+            if cleared && !next.first_use.is_over() {
+                return Poll::Pending;
+            }
+            next.first_use.wait();
             let answer = (next.refusal.as_mut()).poll(&mut Context::from_waker(Waker::noop()));
             let Poll::Ready(answer) = answer else {
                 return Poll::Pending;
@@ -2203,6 +2214,7 @@ impl SwarmPass {
             size,
             layers,
             granted: false,
+            first_use: FirstUse::default(),
             uncopied: BTreeSet::new(),
             uncleared: Vec::new(),
             left: 0,
@@ -4702,6 +4714,7 @@ mod tests {
             size,
             layers,
             granted: false,
+            first_use: FirstUse::default(),
             uncopied: BTreeSet::new(),
             uncleared: Vec::new(),
             left: 0,
@@ -5023,6 +5036,7 @@ mod tests {
                 size,
                 layers,
                 granted: false,
+                first_use: FirstUse::default(),
                 uncopied: (0..2).collect(),
                 uncleared: Vec::new(),
                 left: 2,
