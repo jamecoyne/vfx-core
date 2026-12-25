@@ -919,6 +919,8 @@ enum RenderFailure {
     Host(OfxStatus),
     /// The effect's render failed.
     Effect(vfx_host::CpuRenderError),
+    /// The effect's render failed, and it lacked a frame that the host didn't hand over.
+    EffectAndRead(vfx_host::CpuRenderError),
     /// The render found no device, and an earlier render in this outage already waited and
     /// timed out. It fails right away without showing a message, because the outage already
     /// showed one.
@@ -935,7 +937,7 @@ impl RenderFailure {
     fn status(&self) -> OfxStatus {
         match self {
             Self::Host(status) => *status,
-            Self::Effect(_) | Self::StillNoDevice(_) => kOfxStatFailed,
+            Self::Effect(_) | Self::EffectAndRead(_) | Self::StillNoDevice(_) => kOfxStatFailed,
         }
     }
 
@@ -944,12 +946,13 @@ impl RenderFailure {
     /// the device keeps only the last error.
     fn may_pass(&self) -> bool {
         use vfx_core::RenderError::{Gpu, OutOfMemory, Timeout};
+        use vfx_host::CpuRenderError::Render;
         match self {
             Self::Host(status) => *status == kOfxStatErrMemory,
-            Self::Effect(vfx_host::CpuRenderError::Render(error)) => {
+            Self::Effect(Render(error)) | Self::EffectAndRead(Render(error)) => {
                 matches!(error, OutOfMemory | Timeout | Gpu(_))
             }
-            Self::Effect(_) | Self::StillNoDevice(_) => false,
+            Self::Effect(_) | Self::EffectAndRead(_) | Self::StillNoDevice(_) => false,
         }
     }
 
@@ -958,7 +961,15 @@ impl RenderFailure {
     fn keeps_frames(&self) -> bool {
         match self {
             Self::Effect(vfx_host::CpuRenderError::Render(error)) => !error.needs_device(),
-            Self::Host(_) | Self::Effect(_) | Self::StillNoDevice(_) => false,
+            _ => false,
+        }
+    }
+
+    /// This failure as one of a render that lacked a frame.
+    fn after_failed_read(self) -> Self {
+        match self {
+            Self::Effect(error) => Self::EffectAndRead(error),
+            failure => failure,
         }
     }
 }
@@ -972,18 +983,28 @@ const RETRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Calls `render` again while its failure [may pass](RenderFailure::may_pass), after each of
 /// [`RETRY_DELAYS_MS`]. `wait` sleeps and returns the time since the first failure.
+///
+/// Resolve holds every frame it hands over until this action returns, so a new try goes on at
+/// `stream` and reads little. Once a read has failed, each try reads the whole trail again, and so
+/// does the render after a last failure.
 fn retry(
     mut failure: RenderFailure,
-    mut render: impl FnMut() -> Result<(), RenderFailure>,
+    mut stream: StreamPosition,
+    mut render: impl FnMut(StreamPosition) -> Result<(), RenderFailure>,
     mut wait: impl FnMut(std::time::Duration) -> std::time::Duration,
 ) -> Result<(), RenderFailure> {
     for delay in RETRY_DELAYS_MS.map(std::time::Duration::from_millis) {
         if !failure.may_pass() || wait(delay) >= RETRY_LIMIT {
             break;
         }
-        match render() {
+        let keeps_frames = failure.keeps_frames();
+        if !keeps_frames {
+            stream = StreamPosition::default();
+        }
+        match render(stream) {
             Ok(()) => return Ok(()),
-            Err(next) => failure = next,
+            Err(next) if keeps_frames => failure = next,
+            Err(next) => failure = next.after_failed_read(),
         }
     }
     Err(failure)
@@ -1002,7 +1023,7 @@ fn fail_render(effect: OfxImageEffectHandle, frame: f64, failure: &RenderFailure
             ));
             return false;
         }
-        RenderFailure::Effect(error) => error,
+        RenderFailure::Effect(error) | RenderFailure::EffectAndRead(error) => error,
     };
     let text = format!("{name} couldn't render frame {frame}: {error}");
     LOG.note(&format!("warning: {text}"));
@@ -1280,15 +1301,10 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
             } else {
                 LOG.note("a render failed: trying the frame again");
                 let failed = std::time::Instant::now();
-                // Resolve holds every frame it hands over until this action returns, so a new try
-                // reads the whole trail again only where a read failed.
-                let start = match failure.keeps_frames() {
-                    true => host_stream,
-                    false => StreamPosition::default(),
-                };
                 let retried = retry(
                     failure,
-                    || render_cpu_effect(&kept.effect, effect, in_args, start),
+                    host_stream,
+                    |stream| render_cpu_effect(&kept.effect, effect, in_args, stream),
                     |delay| {
                         std::thread::sleep(delay);
                         failed.elapsed()
@@ -1532,6 +1548,7 @@ impl CpuRender<'_> {
             frames.release();
             rendered.map_err(|error| match next_device {
                 Some(vfx_host::NextDevice::StillOut) => RenderFailure::StillNoDevice(error),
+                _ if frames.error.is_some() => RenderFailure::EffectAndRead(error),
                 _ => RenderFailure::Effect(error),
             })?;
             let render = started.map(|s| s.elapsed());
@@ -1749,7 +1766,7 @@ mod tests {
         ) -> (bool, usize, Duration) {
             let clock = std::cell::Cell::new(Duration::ZERO);
             let mut tries = 0;
-            let render = || {
+            let render = |_| {
                 tries += 1;
                 clock.set(clock.get() + render_time);
                 match tries == succeeds {
@@ -1761,7 +1778,8 @@ mod tests {
                 clock.set(clock.get() + delay);
                 clock.get()
             };
-            let succeeded = super::super::retry(first, render, wait).is_ok();
+            let succeeded =
+                super::super::retry(first, StreamPosition::default(), render, wait).is_ok();
             (succeeded, tries, clock.get())
         }
 
@@ -1769,6 +1787,26 @@ mod tests {
         fn stops_at_success() {
             let (succeeded, tries, _) = run(failed(RenderError::OutOfMemory), 3, Duration::ZERO);
             assert_eq!((succeeded, tries), (true, 3));
+        }
+
+        /// The second try lacks a frame, so no later one trusts what is kept.
+        #[test]
+        fn failed_read_ends_stream() {
+            let run: Vec<i64> = (0..12).collect();
+            let stream = *positions(&run, Duration::ZERO).last().unwrap();
+            let mut trusted = Vec::new();
+            let render = |start: StreamPosition| {
+                trusted.push(start.earlier_unchanged());
+                let failure = failed(RenderError::OutOfMemory);
+                Err(match trusted.len() {
+                    2 => failure.after_failed_read(),
+                    _ => failure,
+                })
+            };
+            let first = failed(RenderError::OutOfMemory);
+            let last = super::super::retry(first, stream, render, |_| Duration::ZERO);
+            assert_eq!(trusted, [true, true, false, false, false]);
+            assert!(LastRender::ended(11, stream, last.err().as_ref()).is_none());
         }
 
         #[test]

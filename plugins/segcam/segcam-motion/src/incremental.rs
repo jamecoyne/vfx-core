@@ -1395,8 +1395,8 @@ impl IncrementalRenderer {
         if self.read_before(frame) != Some(read) {
             // A fixed source's frame read without a check can't have changed what later
             // frames computed from it; in other sources, and in a check, an uncached frame
-            // may have.
-            if verify {
+            // may have. So may one that was missing before.
+            if verify || self.is_known_missing(frame) {
                 self.invalidate_frame(plan, frame);
             }
             let kept = self.kept.entry(frame).or_default();
@@ -5477,6 +5477,26 @@ mod tests {
             fn fetch_budget(&self) -> Option<usize> {
                 self.0.fetch_budget()
             }
+        }
+
+        /// The frame that a stream's render lacks comes back for the next try.
+        #[test]
+        fn frame_after_failed_read_has_windows() {
+            let _lock = gpu_test_lock();
+            let frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..10 {
+                render_from(&mut state, &frames, n, n > 0, Some(60));
+            }
+            let steps = Steps {
+                frames: &frames[..=10],
+                fixed: true,
+                budget: Some(60),
+                exported: true,
+            };
+            render_source(&mut state, &mut LosingSteps(steps, 10), 11, 10);
+            let retried = render_from(&mut state, &frames, 10, true, Some(60));
+            assert!(retried == fresh(&frames, 10));
         }
 
         /// Renders 27 and 28, one of them, `loses`, without a frame it reads. After an edit to an
