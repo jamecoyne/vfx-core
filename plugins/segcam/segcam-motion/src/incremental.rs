@@ -2502,8 +2502,8 @@ impl<'a> KeptProducts<'a> {
 const MAX_ANALYSIS_AGE: i64 = 2;
 
 /// Returns the newest frame up to `plan`'s, at most [`MAX_ANALYSIS_AGE`] analysis steps
-/// behind, whose analysis is kept, with that analysis. It may come from before a setting
-/// changed, so the marks stay until the next analysis.
+/// behind, whose analysis is kept, with that analysis. One under the current settings goes first.
+/// Without one it comes from before a setting changed, so the marks stay until the next analysis.
 /// Returns `plan`'s frame and an empty analysis when there is none. A live render from
 /// textures shows this; [`IncrementalRenderer::displayed_analysis`]
 /// looks for the analysis of `plan`'s own frame, which arrives a render later there.
@@ -2515,12 +2515,20 @@ fn newest_analysis<'a>(
     let step = s.analysis_step;
     let oldest =
         step.analysis_frame(plan.number, plan.window_start) - MAX_ANALYSIS_AGE * step.every;
-    kept.range(oldest..=plan.number)
-        .rev()
-        .find_map(|(&frame, entry)| {
+    let newest = || kept.range(oldest..=plan.number).rev();
+    let of_settings = newest().find_map(|(&frame, _)| {
+        let key = analysis_key(s, frame, plan.window_start_of(frame));
+        let analysis = KeptProducts::of(kept, frame, &key, s.mirror).analysis;
+        analysis.map(|motion| (frame, motion))
+    });
+    let of_any = || {
+        newest().find_map(|(&frame, entry)| {
             let analysis = KeptProducts::of_any_settings(entry).analysis;
             analysis.map(|motion| (frame, motion))
         })
+    };
+    of_settings
+        .or_else(of_any)
         .unwrap_or((plan.number, &NO_SEGMENTS))
 }
 
@@ -7300,6 +7308,31 @@ mod tests {
             segments: Segmentation::default(),
         });
         let plan = RenderPlan::new(&after, &Frames(&[]), 12, 11, (W, H));
+        assert_eq!(newest_analysis(&kept, &plan).0, 10);
+    }
+
+    /// A held frame was analysed under another setting, which then went back.
+    #[test]
+    fn newest_analysis_prefers_current_settings() {
+        let current = RenderSettings {
+            mode: OutputMode::Overlay,
+            analysis_step: AnalysisStep {
+                every: 2,
+                ..AnalysisStep::EVERY_FRAME
+            },
+            ..RenderSettings::default()
+        };
+        let mut other = current;
+        other.motion.sensitivity += 5.0;
+        let mut kept = BTreeMap::new();
+        for (frame, s) in [(10, &current), (11, &other)] {
+            let entry: &mut KeptFrame = kept.entry(frame).or_default();
+            entry.record.analysis = Some(Analysis {
+                key: analysis_key(s, frame, 0),
+                segments: Segmentation::default(),
+            });
+        }
+        let plan = RenderPlan::new(&current, &Frames(&[]), 12, 11, (W, H));
         assert_eq!(newest_analysis(&kept, &plan).0, 10);
     }
 
