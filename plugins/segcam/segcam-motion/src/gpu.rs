@@ -536,7 +536,7 @@ impl Drawer {
         self.pass.atlas_bytes()
     }
 
-    /// Whether the atlas is waiting for the GPU to answer a request to grow (browsers).
+    /// See [`SwarmPass::atlas_growing`].
     pub(crate) fn atlas_growing(&self) -> bool {
         self.pass.atlas_growing()
     }

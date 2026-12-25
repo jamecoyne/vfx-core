@@ -454,6 +454,10 @@ struct Atlas {
     /// It had an exact render, so its host can hand earlier frames over again, as an editor
     /// does. Resolve's playback turns live when it drops a frame.
     rereads: bool,
+    /// The render may wait without a limit for the first use of a pending texture. A live one waits
+    /// up to [`Self::LIVE_FIRST_USE_WAIT`], once a texture, and then leaves the tiles without room
+    /// for a later render.
+    waits_for_first_use: bool,
     /// An exact render's right to grow it.
     pass: Option<Pass>,
     /// The gate or the GPU refused that render a growth.
@@ -569,6 +573,9 @@ impl Atlas {
     /// A full atlas doubles its layers up to this many more, so a large one
     /// doesn't hold twice what its tiles need.
     const MOST_LAYERS_ADDED: u32 = 8;
+    /// How long a live render waits for a pending texture's first use. More than one takes on a
+    /// healthy GPU, since the windows of a frame the host gives once are lost after it.
+    const LIVE_FIRST_USE_WAIT: Duration = Duration::from_millis(100);
     const GROWTH_RETRY_AFTER: Duration = Duration::from_secs(60);
     const SHRINK_RETRY_AFTER: Duration = Duration::from_secs(5);
     /// The most bytes one render copies to a smaller texture. Tests copy a layer a render, so a
@@ -604,6 +611,7 @@ impl Atlas {
             budget,
             exact: false,
             rereads: false,
+            waits_for_first_use: false,
             pass: None,
             room_refused: false,
             drain_to: None,
@@ -635,6 +643,7 @@ impl Atlas {
         let (size, budget) = (self.start_size, self.budget.clone());
         let mut atlas = Self::new(device, self.label, self.format, size, self.limits, budget);
         (atlas.exact, atlas.rereads) = (self.exact, self.rereads);
+        atlas.waits_for_first_use = self.waits_for_first_use;
         atlas
     }
 
@@ -995,8 +1004,9 @@ impl Atlas {
 
     /// Grows the layers to fit `width` x `rows`, dropping empty ones the limits
     /// leave no room for, or adds layers when they already fit. `false` at the
-    /// limit, after a refusal, or while the GPU's answer is pending. A growth
-    /// under way is finished at once, since a tile waits for it.
+    /// limit, after a refusal, or while the GPU's answer is pending or, in a
+    /// live render, the texture's first use is overdue. Any other growth under way is
+    /// finished at once, since a tile waits for it.
     fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, rows: u32) -> bool {
         loop {
             if self.pending_growth.is_none() {
@@ -1066,7 +1076,8 @@ impl Atlas {
     }
 
     /// Copies up to `step` bytes of layers to the pending texture, and moves the atlas to it
-    /// once it has them all, with `cleared` only once its empty layers are cleared too.
+    /// once it has them all, with `cleared` only once its empty layers are cleared too. Only
+    /// without `cleared` it waits for the texture's first use, as long as the render may.
     /// `Ready(false)` when the GPU refused the texture.
     fn move_to_pending(
         &mut self,
@@ -1079,10 +1090,17 @@ impl Atlas {
         let next = (self.pending_growth.as_mut()).expect("the caller requested a texture");
         let mut refusal = None;
         if !next.granted {
-            if cleared && !next.first_use.is_over() {
+            let over = if cleared {
+                next.first_use.is_over()
+            } else if self.waits_for_first_use {
+                next.first_use.wait();
+                true
+            } else {
+                next.first_use.wait_timeout(Self::LIVE_FIRST_USE_WAIT)
+            };
+            if !over {
                 return Poll::Pending;
             }
-            next.first_use.wait();
             let answer = (next.refusal.as_mut()).poll(&mut Context::from_waker(Waker::noop()));
             let Poll::Ready(answer) = answer else {
                 return Poll::Pending;
@@ -2153,6 +2171,8 @@ impl SwarmPass {
         atlases.tiles.exact = exact && !cfg!(target_arch = "wasm32");
         atlases.tiles.rereads |= atlases.tiles.exact;
         atlases.bars.rereads = atlases.tiles.rereads;
+        atlases.tiles.waits_for_first_use = exact;
+        atlases.bars.waits_for_first_use = exact;
         if exact {
             // The GPU may have the room by now.
             (atlases.tiles.last_refusal, atlases.tiles.ceiling) = (None, u64::MAX);
@@ -2620,8 +2640,8 @@ impl SwarmPass {
         lock(&self.atlases).give_up_unused(&self.shared.device);
     }
 
-    /// Whether the last cut without room waits for the GPU to answer a request to grow
-    /// (browsers).
+    /// Whether the last cut without room waits for a larger texture: for the GPU to answer the
+    /// request (browsers), or for the texture's overdue first use (live renders on macOS).
     pub fn atlas_growing(&self) -> bool {
         self.growth_awaited
     }
@@ -5242,6 +5262,107 @@ mod tests {
             }
         }
 
+        /// The pending texture's first use still runs when the tiles need its room.
+        mod during_first_use {
+            use std::sync::atomic::AtomicBool;
+            use std::sync::mpsc::Sender;
+
+            use super::*;
+
+            /// Starts a first use of `atlas`'s pending texture. It ends once the sender is dropped,
+            /// or after 5 s, and then sets the flag.
+            fn start_first_use(atlas: &mut Atlas) -> (Sender<()>, Arc<AtomicBool>) {
+                let (end, ends) = std::sync::mpsc::channel::<()>();
+                let over = Arc::new(AtomicBool::new(false));
+                let sets = over.clone();
+                let next = atlas.pending_growth.as_mut().expect("a pending texture");
+                next.first_use = FirstUse::spawn(move || {
+                    let _ = ends.recv_timeout(Duration::from_secs(5));
+                    sets.store(true, Ordering::SeqCst);
+                });
+                (end, over)
+            }
+
+            /// An atlas without a free layer, whose larger texture is pending.
+            fn full_atlas() -> (wgpu::Device, wgpu::Queue, Atlas) {
+                let (device, queue, mut atlas) = test_atlas((1024, 1024), LIMITS);
+                for _ in 0..atlas.layers {
+                    let placed = atlas.place(&device, &queue, 1024, 1024);
+                    assert!(placed.is_some());
+                }
+                let layers = 2 * atlas.layers;
+                atlas.request_texture(&device, (1024, 1024), layers, 0);
+                (device, queue, atlas)
+            }
+
+            #[test]
+            fn live_tile_waits_briefly() {
+                let (device, queue, mut atlas) = full_atlas();
+                let (end, over) = start_first_use(&mut atlas);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(10));
+                    drop(end);
+                });
+                assert!(atlas.place(&device, &queue, 1024, 1024).is_some());
+                assert!(
+                    over.load(Ordering::SeqCst),
+                    "the texture was used too early"
+                );
+            }
+
+            /// Later renders don't wait for it again, and get room once it is over.
+            #[test]
+            fn overdue_costs_one_wait() {
+                let (device, queue, mut atlas) = full_atlas();
+                let (end, over) = start_first_use(&mut atlas);
+                let mut place_timed = || {
+                    let started = Instant::now();
+                    let placed = atlas.place(&device, &queue, 1024, 1024);
+                    assert!(placed.is_none());
+                    started.elapsed()
+                };
+                assert!(place_timed() >= Atlas::LIVE_FIRST_USE_WAIT);
+                let later: Duration = (0..10).map(|_| place_timed()).sum();
+                assert!(later < Atlas::LIVE_FIRST_USE_WAIT, "waited {later:?} more");
+                assert!(!over.load(Ordering::SeqCst), "waited without a limit");
+                assert!(atlas.pending_growth.as_ref().is_some_and(|g| !g.granted));
+                drop(end);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while atlas.place(&device, &queue, 1024, 1024).is_none() {
+                    assert!(Instant::now() < deadline, "the growth never ended");
+                    std::thread::yield_now();
+                }
+            }
+
+            #[test]
+            fn exact_tile_waits() {
+                let (device, queue, mut atlas) = full_atlas();
+                atlas.waits_for_first_use = true;
+                let (end, over) = start_first_use(&mut atlas);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    drop(end);
+                });
+                assert!(atlas.place(&device, &queue, 1024, 1024).is_some());
+                assert!(
+                    over.load(Ordering::SeqCst),
+                    "the texture was used too early"
+                );
+            }
+
+            #[test]
+            fn cancelled_shrink_returns_at_once() {
+                let (device, queue, mut atlas, placed) = filled(30);
+                atlas.free(placed[29], 1024);
+                atlas.drain_to = Some(29);
+                atlas.request_texture(&device, (1024, 1024), 29, 0);
+                let (_end, over) = start_first_use(&mut atlas);
+                assert!(atlas.place(&device, &queue, 1024, 1024).is_some());
+                assert!(atlas.pending_growth.is_none(), "the shrink goes on");
+                assert!(!over.load(Ordering::SeqCst), "the render waited");
+            }
+        }
+
         #[test]
         fn shrink_waits_for_upper_layers() {
             let (device, queue, mut atlas, placed) = filled(30);
@@ -5523,8 +5644,18 @@ mod tests {
             let pixels = scene::frame_pixels::<u8>(w, h, 0);
             let view = View::from_pixels(&pixels, w, h);
             let burst = vec![tile; 4 * layers];
-            let placed = (swarm.pass).cut_tiles(&burst, Some(&view), None, false, h);
-            assert_eq!(placed.expect("room for all").slots.len(), burst.len());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let placed = loop {
+                let placed = (swarm.pass).cut_tiles(&burst, Some(&view), None, false, h);
+                match placed {
+                    Some(placed) => break placed,
+                    // Only an overdue first use on macOS leaves a live cut without room.
+                    None => assert!(swarm.pass.atlas_growing(), "no room for all"),
+                }
+                assert!(Instant::now() < deadline, "the growth never ended");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(placed.slots.len(), burst.len());
         }
 
         /// The swarm comes back from Overlay with the same trail, which starts over.

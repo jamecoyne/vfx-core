@@ -2468,8 +2468,8 @@ impl AtlasPlacements {
     /// Cuts frame `frame`'s tiles into `drawer`'s atlas with `cut_tiles`, a call of
     /// [`Drawer::cut_tiles`] or [`Drawer::cut_tiles_from_texture`]. When the atlas can't
     /// grow, hidden frames give up their room first ([`Self::hidden_to_free`]). With none
-    /// left it evicts the oldest frames, or this one if it is the oldest. While a browser's
-    /// atlas grows, the frame stays uncut for a later render. A render that isn't `live` logs the first eviction of the
+    /// left it evicts the oldest frames, or this one if it is the oldest. While the atlas waits
+    /// for a larger texture, the frame stays uncut for a later render. A render that isn't `live` logs the first eviction of the
     /// process.
     fn cut(
         &mut self,
