@@ -120,8 +120,11 @@ without one draws in software, which is much slower.
 
 ## Known limits
 
-- After Effects renders every frame from scratch, which makes segcam slower there than in Resolve
-  or Resolume.
+- After Effects renders each frame from scratch on an adjustment layer, on a layer that plays
+  backwards, and while one of segcam's controls is animated. That is much slower.
+- If a frame's windows don't fit on the graphics card, After Effects fails the render with an error.
+  Resolve leaves out the oldest windows and shows a message. Lowering Trail frames or Swarm max tiles
+  helps.
 - Detect starts on Motion in the browser build. Its faces run on the CPU, so on a slow machine
   their windows appear less often. The picture keeps its frame rate.
 - Record doesn't work in the browser build on WebGL2 yet. It works on WebGPU.

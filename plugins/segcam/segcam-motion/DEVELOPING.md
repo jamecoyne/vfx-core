@@ -192,7 +192,9 @@ Other cases:
 - A Swarm render fails when no device opens at all, and with `RenderError::OutOfMemory` for a
   canvas larger than the device supports.
 - A full tile atlas gives up the oldest frames' windows, and the report says so. The first
-  editor render that gives windows up writes one line to the log.
+  editor render that gives windows up writes one line to the log. After Effects fails such a render,
+  since an export must not leave windows out. OpenFX shows a message for a render that may be
+  exported, and again only after a minute without such a frame.
 - In a browser, a Swarm render that can't draw into the host's texture fails, and the page shows
   its input.
 

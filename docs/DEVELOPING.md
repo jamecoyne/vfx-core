@@ -457,7 +457,10 @@ conversions. Each host also has a harness that runs the effects:
     as an export render, so the effect also waits for its own pipelines. A GPU effect's render goes
     through `vfx_host::pipeline::render_for_editor`, which does all of this.
   - On After Effects' own Metal device the render fails without a second try, because the plugin
-    can't open that device again. Later frames go through RAM.
+    can't open that device again. Later frames go through RAM, until After Effects sets a device up.
+  - If a GPU effect's render runs out of GPU memory in an editor, the pool's idle instances are freed
+    and the frame renders once more. An instance goes back into the pool only after a render without
+    errors.
   - If the frame fails again, the render fails. OpenFX returns `kOfxStatFailed` and shows one
     error through the message suite. After Effects returns an error code.
   - Once a wait has timed out, later renders that find no device fail right away, and OpenFX
