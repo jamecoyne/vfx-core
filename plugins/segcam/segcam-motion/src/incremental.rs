@@ -3402,7 +3402,7 @@ mod tests {
             }
 
             /// Starts the source over: the next frame rendered is frame 0 again.
-            fn restart(&mut self) {
+            pub(super) fn restart(&mut self) {
                 self.history = vfx_core::cpu::History::default();
                 self.history.resize(self.size.0, self.size.1);
             }
@@ -6284,6 +6284,36 @@ mod tests {
                 state.drawer.as_mut().expect("a drawer").make_idle();
                 assert!(budget.held() <= limit, "{} of {limit} held", budget.held());
             }
+        }
+
+        /// Two clips take turns under a budget for one. The first starts its trail over when it
+        /// comes back, as a new instance would.
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn stopped_live_trail_restarts() {
+            let _lock = gpu_test_lock();
+            let mut renders = texture_faces::TextureRenders::new((W, H));
+            let (s, frames) = (swarm_settings(), crossing());
+            let mut stopped = IncrementalRenderer::default();
+            renders.render(&mut stopped, &s, Some(&frames[0]));
+            stopped.clear_history();
+            renders.restart();
+            // Small layers, so the trail makes the atlas grow.
+            (stopped.drawer.as_mut().expect("a drawer")).limit_tile_atlas(64, 64);
+            for frame in &frames {
+                renders.render(&mut stopped, &s, Some(frame));
+            }
+            let shown = |state: &IncrementalRenderer| state.atlas.frames.len();
+            assert!(shown(&stopped) > 1, "no trail");
+            let drawer = stopped.drawer.as_mut().expect("a drawer");
+            drawer.make_idle();
+            drawer.empty_stopped();
+            for (n, frame) in (1..=4).zip(&frames) {
+                renders.render(&mut stopped, &s, Some(frame));
+                assert!(shown(&stopped) <= n, "render {n} shows {}", shown(&stopped));
+            }
+            assert!(shown(&stopped) > 1, "no trail after the return");
+            assert!(!stopped.report().atlas_full);
         }
 
         /// An edit to the frame whose window covers frame 0's.

@@ -281,7 +281,12 @@ impl AtlasBudget {
 
     /// Empties the tile atlases of instances idle for `idle_for`, the longest idle first, until
     /// `enough` or none is left. An instance whose lock is taken isn't idle.
-    fn empty_idle(&self, device: &wgpu::Device, idle_for: Duration, enough: impl Fn() -> bool) {
+    pub(crate) fn empty_idle(
+        &self,
+        device: &wgpu::Device,
+        idle_for: Duration,
+        enough: impl Fn() -> bool,
+    ) {
         let instances: Vec<_> = (lock(&self.instances).iter())
             .filter_map(Weak::upgrade)
             .collect();
@@ -1217,16 +1222,22 @@ impl Atlases {
     /// play together don't empty each other's atlases.
     const IDLE_AFTER: Duration = Duration::from_secs(10);
 
-    /// Whether another instance may empty the tile atlas, `idle_for` after its last render. After
-    /// a live render it isn't idle before [`Self::IDLE_AFTER`]. Never in a live host, which can't
-    /// hand earlier frames over again.
+    /// How long after its last render an instance in a live host counts as stopped: its clip isn't
+    /// playing, it is bypassed, or its picture holds still. A live host can't hand earlier frames
+    /// over again, so its trail starts over once another instance needed the room.
+    const STOPPED_AFTER: Duration = Duration::from_secs(3);
+
+    /// Whether another instance may empty the tile atlas, `idle_for` after its last render. In an
+    /// editor it isn't idle before [`Self::IDLE_AFTER`] once that render was live. In a live host
+    /// it is after [`Self::STOPPED_AFTER`].
     fn is_idle(&self, idle_for: Duration) -> bool {
-        let idle_for = match self.tiles.exact {
-            true => idle_for,
-            false => idle_for.max(Self::IDLE_AFTER),
+        let idle_for = match (self.tiles.exact, self.tiles.rereads) {
+            (true, _) => idle_for,
+            (false, true) => idle_for.max(Self::IDLE_AFTER),
+            (false, false) => Self::STOPPED_AFTER,
         };
         let in_use = self.rendering || self.tiles.pass.is_some();
-        self.tiles.rereads && !in_use && self.last_render.elapsed() >= idle_for
+        !in_use && self.last_render.elapsed() >= idle_for
     }
 }
 
@@ -4800,6 +4811,40 @@ mod tests {
                 budget.empty_idle(&device, Duration::ZERO, || false);
                 assert_eq!(lock(&idle).tiles_lost, emptied);
             }
+        }
+
+        /// A live instance fills the budget and last rendered `stopped_for` ago. Returns whether a
+        /// second one takes its room, and how many layers that one fills.
+        fn beside_stopped(stopped_for: Duration) -> (bool, usize) {
+            let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+            let budget = Arc::new(AtlasBudget::new(20 * LAYER));
+            let mut tiles = budgeted_atlas(&device, &budget);
+            fill(&device, &queue, &mut tiles);
+            budget.update(tiles.member, |d| d.last_render = ago(stopped_for));
+            let first = Arc::new(Mutex::new(Atlases {
+                bars: budgeted_atlas(&device, &Arc::new(AtlasBudget::new(LAYER))),
+                tiles,
+                rendering: false,
+                last_render: ago(stopped_for),
+                tiles_lost: false,
+            }));
+            budget.register(&first);
+            let mut second = budgeted_atlas(&device, &budget);
+            let placed = fill(&device, &queue, &mut second).len();
+            (lock(&first).tiles_lost, placed)
+        }
+
+        #[test]
+        fn stopped_live_atlas_gives_room() {
+            let (lost, placed) = beside_stopped(Atlases::STOPPED_AFTER);
+            assert!(lost);
+            assert!(placed >= 16, "{placed} layers");
+        }
+
+        #[test]
+        fn running_live_atlas_keeps_room() {
+            let (lost, _) = beside_stopped(Duration::ZERO);
+            assert!(!lost);
         }
 
         #[test]

@@ -523,6 +523,12 @@ impl Drawer {
         self.pass.make_idle();
     }
 
+    /// Empties every atlas on the device that another instance may, this one's included.
+    #[cfg(test)]
+    pub(crate) fn empty_stopped(&self) {
+        (self.dev.swarm.tile_budget()).empty_idle(&self.dev.device, Duration::ZERO, || false);
+    }
+
     /// Fills the tile atlas and starts growing it, as in a browser, where the growth ends
     /// in a later render.
     #[cfg(test)]
