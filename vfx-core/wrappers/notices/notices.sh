@@ -17,8 +17,8 @@ face="$root/plugins/segcam/segcam-face"
 print() { cat "$@" | tr -d '\r'; }
 
 intro() {
-  printf '%s\n\n' "$1 is licensed under MIT or Apache 2.0, whichever you prefer. Both
-texts come first, then the notices for the third party software in it.
+  printf '%s\n\n' "$1 under MIT or Apache 2.0, whichever you prefer.
+Both texts come first, then the notices for the third party software in this download.
 https://github.com/jamecoyne/vfx-core"
   print "$root/LICENSE-MIT"
   echo
@@ -35,7 +35,7 @@ crates() {
 
 # missing FILE: the crates on stdin that FILE doesn't list.
 missing() {
-  comm -23 <(sort -u) <(print "$1" | sed -nE 's/^  ([^ ]+ [0-9][^ ]*)  .*/\1/p' | sort -u)
+  sort -u | comm -23 - <(print "$1" | sed -nE 's/^  ([^ ]+ [0-9][^ ]*)(  http.*)?$/\1/p' | sort -u)
 }
 
 plugin_crates() {
@@ -73,17 +73,18 @@ generate() {
 
 case "${1:-}" in
   windows)
-    intro "segcam and vfx-core"
+    intro "segcam and vfx-core are licensed"
+    printf '\n%s\n' "The licences of dxcompiler.dll are in the DXC-*.txt files beside it."
     print "$here/onnxruntime.txt" "$here/directml.txt" "$here/models.txt" "$face/models/YUNET-LICENSE"
     echo
     print "$here/plugin-headers.txt" "$here/rust.txt" "$here/crates.txt"
     ;;
   macos)
-    intro "segcam and vfx-core"
+    intro "segcam and vfx-core are licensed"
     print "$here/plugin-headers.txt" "$here/rust.txt" "$here/crates.txt"
     ;;
   web)
-    intro "This page, vfx-core's preview,"
+    intro "This page is vfx-core's preview, licensed"
     print "$here/onnxruntime.txt" "$here/models.txt" "$face/models/YUNET-LICENSE"
     echo
     print "$here/rust.txt" "$here/crates-web.txt"
