@@ -727,7 +727,7 @@ impl IncrementalRenderer {
             if self.held_faces_need_answer(&plan) {
                 self.analyser.live_faces.forget_asked();
             }
-            let drawn = self.render_from_texture::<C>(&plan, frame.frame, count);
+            let drawn = self.render_from_texture::<C>(&plan, frame.frame);
             self.last_texture_frame = Some(number);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(software) = software {
@@ -989,10 +989,9 @@ impl IncrementalRenderer {
         &mut self,
         plan: &RenderPlan<'_>,
         frame: &vfx_core::Frame,
-        count: usize,
     ) -> Result<(), RenderError> {
         let mut drawer = self.drawer.take().expect("from_texture checked the drawer");
-        let drawn = self.analyse_and_draw::<C>(&mut drawer, plan, frame, count);
+        let drawn = self.analyse_and_draw::<C>(&mut drawer, plan, frame);
         self.drawer = Some(drawer);
         self.note_draw_failure(&drawn);
         // A device lost during the render drops the drawer, as `try_draw` does.
@@ -1047,7 +1046,6 @@ impl IncrementalRenderer {
         drawer: &mut Drawer,
         plan: &RenderPlan<'_>,
         frame: &vfx_core::Frame,
-        count: usize,
     ) -> Result<(), RenderError> {
         let (s, number, (w, h)) = (plan.s, plan.number, plan.canvas);
         let analysed_frames = self
@@ -1149,22 +1147,7 @@ impl IncrementalRenderer {
         let readings = face_readings(s, motion);
         let mut visible: Vec<PileEntry> = Vec::new();
         if swarm {
-            let mut pile = build_pile(&self.kept, s, count, number, (w, h), self.whole_only);
-            // A held frame this render analyses off the cadence draws its windows on top.
-            let window_start = plan.window_start;
-            if plan.to_analyse.contains(&number)
-                && !analysis_frames_used(s, number, window_start).any(|f| f == number)
-            {
-                let key = analysis_key(s, number, window_start);
-                let tiles = KeptProducts::of(&self.kept, number, &key, s.mirror).tiles;
-                for (index, tile) in tiles.into_iter().flatten().enumerate() {
-                    pile.push(PileEntry {
-                        tile,
-                        frame: number,
-                        index,
-                    });
-                }
-            }
+            let pile = live_pile(&self.kept, plan);
             visible = self.atlas.drawn_windows(number, &pile);
             self.atlas.retain_analysed(&plan.to_analyse);
         }
@@ -2451,6 +2434,16 @@ impl<'a> KeptProducts<'a> {
         }
     }
 
+    /// What `entry` holds under whatever settings it was last made.
+    fn of_any_settings(entry: &'a KeptFrame) -> Self {
+        let KeptFrame { record, stale, .. } = entry;
+        Self {
+            analysis: record.analysis.as_ref().map(|found| &found.segments),
+            stale: *stale,
+            tiles: record.tiles.as_ref().map(|cut| cut.tiles.as_slice()),
+        }
+    }
+
     /// The analysis unless it is stale: what later work may build on.
     fn fresh_analysis(&self) -> Option<&'a Segmentation> {
         self.analysis.filter(|_| !self.stale)
@@ -2476,7 +2469,8 @@ impl<'a> KeptProducts<'a> {
 const MAX_ANALYSIS_AGE: i64 = 2;
 
 /// Returns the newest frame up to `plan`'s, at most [`MAX_ANALYSIS_AGE`] analysis steps
-/// behind, whose analysis is cached under the key its own render used, with that analysis.
+/// behind, whose analysis is kept, with that analysis. It may come from before a setting
+/// changed, so the marks stay until the next analysis.
 /// Returns `plan`'s frame and an empty analysis when there is none. A live render from
 /// textures shows this; [`IncrementalRenderer::displayed_analysis`]
 /// looks for the analysis of `plan`'s own frame, which arrives a render later there.
@@ -2490,9 +2484,8 @@ fn newest_analysis<'a>(
         step.analysis_frame(plan.number, plan.window_start) - MAX_ANALYSIS_AGE * step.every;
     kept.range(oldest..=plan.number)
         .rev()
-        .find_map(|(&frame, _)| {
-            let key = analysis_key(s, frame, plan.window_start_of(frame));
-            let analysis = KeptProducts::of(kept, frame, &key, s.mirror).analysis;
+        .find_map(|(&frame, entry)| {
+            let analysis = KeptProducts::of_any_settings(entry).analysis;
             analysis.map(|motion| (frame, motion))
         })
         .unwrap_or((plan.number, &NO_SEGMENTS))
@@ -2537,21 +2530,44 @@ fn build_pile<'a>(
     )
 }
 
+/// The pile a live swarm render from textures draws from: the windows last cut for each frame of
+/// the trail. Those from before a setting changed stay, since their frames can't be cut again. A
+/// held frame analysed off the cadence has its windows on top.
+fn live_pile<'a>(kept: &'a BTreeMap<i64, KeptFrame>, plan: &RenderPlan<'_>) -> Pile<'a> {
+    let (s, number, (width, height)) = (plan.s, plan.number, plan.canvas);
+    let mut frames = BTreeSet::from_iter(analysis_frames_used(s, number, plan.window_start));
+    if plan.to_analyse.contains(&number) {
+        frames.insert(number);
+    }
+    let products = frames
+        .into_iter()
+        .filter_map(|frame| Some((frame, KeptProducts::of_any_settings(kept.get(&frame)?))));
+    pile_of_products(products, (width, height), s.max_tiles)
+}
+
 /// The pile of `frames`, oldest first, of those that `shown` takes.
 fn pile_of<'a>(
     kept: &'a BTreeMap<i64, KeptFrame>,
     s: &RenderSettings,
     frames: impl Iterator<Item = i64>,
     window_start: i64,
-    (width, height): (i32, i32),
+    canvas: (i32, i32),
     shown: impl Fn(&(i64, KeptProducts<'a>)) -> bool,
 ) -> Pile<'a> {
-    let mut pile = Pile::new(width, height, s.max_tiles);
     let products = frames.map(|frame| {
         let key = analysis_key(s, frame, window_start);
         (frame, KeptProducts::of(kept, frame, &key, s.mirror))
     });
-    for (frame, products) in products.filter(shown) {
+    pile_of_products(products.filter(shown), canvas, s.max_tiles)
+}
+
+fn pile_of_products<'a>(
+    products: impl Iterator<Item = (i64, KeptProducts<'a>)>,
+    (width, height): (i32, i32),
+    max_tiles: i32,
+) -> Pile<'a> {
+    let mut pile = Pile::new(width, height, max_tiles);
+    for (frame, products) in products {
         for (index, tile) in products.tiles.into_iter().flatten().enumerate() {
             pile.push(PileEntry { tile, frame, index });
         }
@@ -3399,6 +3415,69 @@ mod tests {
             inputs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        /// The windows cut before the face models finish loading are still up in the render after.
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn loaded_models_keep_windows() {
+            let _lock = lock_with_models();
+            let mut renders = TextureRenders::new((W, H));
+            let mut state = IncrementalRenderer {
+                simulate_models_loading: true,
+                ..IncrementalRenderer::default()
+            };
+            let s = RenderSettings {
+                trail_frames: 60,
+                ..with_faces(ALL_PARTS)
+            };
+            for (n, frame) in crossing().iter().enumerate() {
+                state.simulate_models_loading = n < 7;
+                renders.render(&mut state, &s, Some(frame));
+                let count = renders.history.len();
+                let number = renders.history.frame_number();
+                let plan = RenderPlan::new(&s, &renders.history, count, number, (W, H));
+                let pile = live_pile(&state.kept, &plan);
+                let shown = BTreeSet::from_iter(pile.visible_entries().map(|p| p.frame));
+                let stayed = shown.range(..7).count();
+                assert!(n != 7 || stayed > 1, "render {n} shows frames {shown:?}");
+            }
+        }
+
+        /// A control moved while the picture holds still: the older windows stay, and the held
+        /// frame gets its own under the new value.
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn held_picture_keeps_older_windows() {
+            let _lock = gpu_test_lock();
+            let mut renders = TextureRenders::new((W, H));
+            let mut state = IncrementalRenderer::default();
+            let before = swarm_settings();
+            let frames = crossing();
+            for held in [6, 7] {
+                state.clear_history();
+                renders.restart();
+                for frame in &frames[..held] {
+                    renders.render(&mut state, &before, Some(frame));
+                }
+                let mut after = before;
+                after.motion.sensitivity += 5.0;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    renders.render(&mut state, &after, None);
+                    if !state.report().incomplete {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "the held frame never settled");
+                }
+                let (count, number) = (renders.history.len(), renders.history.frame_number());
+                let mut plan = RenderPlan::new(&after, &renders.history, count, number, (W, H));
+                assert!(state.shows_settings(&plan, number), "{held} frames");
+                plan.to_analyse.insert(number);
+                let pile = live_pile(&state.kept, &plan);
+                let shown = BTreeSet::from_iter(pile.visible_entries().map(|p| p.frame));
+                assert!(shown.len() > 1, "{held} frames: only {shown:?}");
+            }
         }
 
         /// A held frame that reuses the frame before's faces, after a change those faces'
@@ -7063,6 +7142,25 @@ mod tests {
             motion.mask.is_empty(),
             "the render 3 frames on shows frame {analysed}"
         );
+    }
+
+    /// Its own grid may come back late, and the marks don't go away meanwhile.
+    #[test]
+    fn newest_analysis_outlasts_setting_change() {
+        let before = RenderSettings {
+            mode: OutputMode::Overlay,
+            ..RenderSettings::default()
+        };
+        let mut after = before;
+        after.motion.sensitivity += 5.0;
+        let mut kept = BTreeMap::new();
+        let entry: &mut KeptFrame = kept.entry(10).or_default();
+        entry.record.analysis = Some(Analysis {
+            key: analysis_key(&before, 10, 0),
+            segments: Segmentation::default(),
+        });
+        let plan = RenderPlan::new(&after, &Frames(&[]), 12, 11, (W, H));
+        assert_eq!(newest_analysis(&kept, &plan).0, 10);
     }
 
     /// With an analysis every 2 frames, one 2 steps old is still shown.
