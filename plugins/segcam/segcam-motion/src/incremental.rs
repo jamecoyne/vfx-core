@@ -1158,8 +1158,14 @@ impl IncrementalRenderer {
             self.awaits_own_grid(plan) || own_faces_pending(&self.analyser.live_faces, plan);
         let readings = face_readings(s, motion);
         let mut visible: Vec<PileEntry> = Vec::new();
+        // The tiles still up, unless a held frame off the cadence covers some only for now.
+        let mut up = None;
         if swarm {
             let pile = live_pile(&self.kept, plan);
+            let on_cadence = !plan.to_analyse.contains(&number)
+                || analysis_frames_used(s, number, plan.window_start).any(|f| f == number);
+            up = on_cadence
+                .then(|| BTreeSet::from_iter(pile.visible_entries().map(|p| (p.frame, p.index))));
             visible = self.atlas.drawn_windows(number, &pile);
             self.atlas.retain_analysed(&plan.to_analyse);
         }
@@ -1181,6 +1187,9 @@ impl IncrementalRenderer {
         };
         let drawn = drawer.draw_into(&offer.frame, layers, shown, s, &shadow);
         self.show_readings(s, readings);
+        if let Some(up) = up {
+            self.hide_tiles_outside(&up, number);
+        }
         // Trimmed whether or not the draw worked, so failed draws don't keep their records.
         let retention_radius = plan.background + plan.trail_len + 2 * AnalysisStep::MAX_EVERY;
         self.retain_frames(number - retention_radius..=number);
@@ -1516,7 +1525,22 @@ impl IncrementalRenderer {
         .visible_entries()
         .map(|p| (p.frame, p.index))
         .collect();
-        for (&frame, kept) in self.kept.range_mut(..oldest_held_frame) {
+        self.hide_tiles_outside(&visible, oldest_held_frame);
+        let oldest_displayed_analysis = number - AnalysisStep::MAX_EVERY;
+        for (_, kept) in self
+            .kept
+            .range_mut(..oldest_held_frame.min(oldest_displayed_analysis))
+        {
+            if let Some(analysis) = &mut kept.record.analysis {
+                analysis.segments.mask = Vec::new();
+            }
+        }
+    }
+
+    /// Hides the tiles of the frames before `end` that aren't in `visible`, frames with a tile's
+    /// index, for good. A higher `max_tiles` doesn't bring back a window that newer ones pushed out.
+    fn hide_tiles_outside(&mut self, visible: &BTreeSet<(i64, usize)>, end: i64) {
+        for (&frame, kept) in self.kept.range_mut(..end) {
             let tiles = kept
                 .record
                 .tiles
@@ -1527,15 +1551,6 @@ impl IncrementalRenderer {
                     tile.hidden = true;
                     tile.crop = None;
                 }
-            }
-        }
-        let oldest_displayed_analysis = number - AnalysisStep::MAX_EVERY;
-        for (_, kept) in self
-            .kept
-            .range_mut(..oldest_held_frame.min(oldest_displayed_analysis))
-        {
-            if let Some(analysis) = &mut kept.record.analysis {
-                analysis.segments.mask = Vec::new();
             }
         }
     }

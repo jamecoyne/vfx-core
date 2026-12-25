@@ -158,3 +158,23 @@ fn modulated_sensitivity_keeps_windows() {
         set(params, "sensitivity", ParamValue::Float(value));
     });
 }
+
+/// Newer windows pushed the older ones out for good, as with frames through RAM.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs a hardware GPU adapter")]
+fn higher_max_tiles_brings_nothing_back() {
+    let mut layer = Layer::new();
+    set(&mut layer.params, "max_tiles", ParamValue::Int(5));
+    let covered = |pixels: Vec<bool>| pixels.into_iter().filter(|&p| p).count();
+    let before = (0..20)
+        .map(|f| covered(layer.play(f)))
+        .last()
+        .expect("20 frames");
+    set(&mut layer.params, "max_tiles", ParamValue::Int(100));
+    let after = covered(layer.play(20));
+    assert!(before > 0, "no windows up");
+    assert!(
+        after < before * 3 / 2,
+        "{before} pixels covered, then {after}"
+    );
+}
