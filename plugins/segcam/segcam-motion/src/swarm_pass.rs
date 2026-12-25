@@ -433,6 +433,7 @@ struct Atlas {
     view: wgpu::TextureView,
     /// A layer's width and height.
     size: (u32, u32),
+    start_size: (u32, u32),
     layers: u32,
     /// Free rows, per layer.
     rows: Vec<FreeRuns>,
@@ -580,6 +581,7 @@ impl Atlas {
             view: array_view(&texture),
             texture,
             size,
+            start_size: size,
             layers,
             rows: (0..layers).map(|_| FreeRuns::new(size.1)).collect(),
             shelves: Vec::new(),
@@ -607,24 +609,23 @@ impl Atlas {
         atlas
     }
 
-    /// The layers' width and height in an atlas that was emptied.
-    const EMPTIED_SIZE: (u32, u32) = (1024, 1024);
-
     /// Whether [`Self::emptied`] takes less memory.
     fn gives_room(&self) -> bool {
-        let (width, height) = Self::EMPTIED_SIZE;
-        let size = (width.min(self.limits.side), height.min(self.limits.side));
+        let size = self.start_size;
         let emptied = self.bytes(size, atlas_layers(size, 2, self.limits.layers));
         self.pending_growth.is_some() || self.bytes(self.size, self.layers) > emptied
     }
 
     /// An empty atlas in this one's place, at the size a new one has.
     fn emptied(&self, device: &wgpu::Device) -> Self {
-        let size = Self::EMPTIED_SIZE;
-        let budget = self.budget.clone();
+        let (size, budget) = (self.start_size, self.budget.clone());
         let mut atlas = Self::new(device, self.label, self.format, size, self.limits, budget);
         (atlas.exact, atlas.rereads) = (self.exact, self.rereads);
         atlas
+    }
+
+    fn wanted_by_others(&self) -> bool {
+        (self.budget.as_ref()).is_some_and(|b| b.others_want_more(self.member))
     }
 
     fn bytes(&self, size: (u32, u32), layers: u32) -> u64 {
@@ -735,7 +736,7 @@ impl Atlas {
     /// render doesn't need another one's room.
     fn layers_in_share(&self) -> u32 {
         let share = (self.budget.as_ref())
-            .filter(|b| !self.exact && !self.rereads && b.others_want_more(self.member))
+            .filter(|_| !self.exact && !self.rereads && self.wanted_by_others())
             .map_or(u64::MAX, |b| b.share(self.member));
         u32::try_from(share / self.bytes(self.size, 1)).unwrap_or(u32::MAX)
     }
@@ -765,10 +766,14 @@ impl Atlas {
         }
     }
 
-    /// Expects a trail `longer` times as long to fill that many times the layers.
-    fn expect_growth(&mut self, longer: f64) {
+    /// Expects each frame of a trail of `frames` to take the rows that `filled` frames take now,
+    /// and an eighth more.
+    fn expect_trail(&mut self, filled: u32, frames: u32) {
+        let rows: u64 = self.shelves.iter().map(|s| u64::from(s.height)).sum();
+        let rows = rows * u64::from(frames) / u64::from(filled.max(1));
+        let layers = (rows + rows / 8).div_ceil(u64::from(self.size.1)) as u32;
         self.drain_to = None;
-        self.expected_layers = Some((f64::from(self.used_layers()) * longer).ceil() as u32);
+        self.expected_layers = Some(layers);
     }
 
     /// Resizes the atlas ahead of need, a few layers a render. Call it once a render, before
@@ -1104,6 +1109,20 @@ struct Atlases {
 }
 
 impl Atlases {
+    /// Replaces each atlas that grew and is empty by now with one of the starting size, if it was
+    /// `kept_long` or another instance was refused room. An exact render keeps its atlas, which
+    /// the gate counts.
+    fn give_up_unused(&mut self, device: &wgpu::Device, kept_long: bool) {
+        if self.tiles.exact || !kept_long && !self.tiles.wanted_by_others() {
+            return;
+        }
+        for atlas in [&mut self.tiles, &mut self.bars] {
+            if atlas.shelves.is_empty() && atlas.gives_room() {
+                *atlas = atlas.emptied(device);
+            }
+        }
+    }
+
     /// How long after its last render an instance in an editor counts as idle, so clips that
     /// play together don't empty each other's atlases.
     const IDLE_AFTER: Duration = Duration::from_secs(10);
@@ -1831,8 +1850,14 @@ pub struct SwarmPass {
     /// Draws left until the atlases shrink to what they used since the trail got shorter or
     /// the canvas smaller.
     draws_until_drain: Option<u32>,
-    /// The longest trail the atlases still have room for, or 0 when that isn't known.
+    /// How many frames of the trail were drawn since the canvas or the output mode changed.
+    filled_trail: u32,
+    /// The longest filled trail the atlases had room for at their size.
     fitting_trail: u32,
+    /// The tile atlas's layers in the last draw of windows.
+    last_layers: u32,
+    /// Draws since the last one of windows.
+    draws_without_windows: u32,
     /// How long a draw waits for the GPU before it fails.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     readback_timeout: Duration,
@@ -1937,7 +1962,10 @@ impl SwarmPass {
             instances: None,
             last_trail: None,
             draws_until_drain: None,
+            filled_trail: 0,
             fitting_trail: 0,
+            last_layers: 0,
+            draws_without_windows: 0,
             readback_timeout: Duration::from_secs(1),
             #[cfg(test)]
             time_out_next_readback: false,
@@ -2357,6 +2385,7 @@ impl SwarmPass {
     /// what the atlases use for two trails and at least [`Self::DRAWS_BEFORE_DRAIN`], then has
     /// them drain to that. Tiles coming and going on their own never shrink an atlas.
     fn note_trail(&mut self, trail_frames: i32, canvas: (i32, i32)) {
+        self.draws_without_windows = 0;
         let frames = trail_frames.max(1) as u32;
         let (last_frames, last_canvas) = self.last_trail.unwrap_or((frames, canvas));
         self.last_trail = Some((frames, canvas));
@@ -2364,26 +2393,29 @@ impl SwarmPass {
             |frames, (w, h): (i32, i32)| u64::from(frames) * w.max(0) as u64 * h.max(0) as u64;
         let mut atlases = lock(&self.atlases);
         let Atlases { tiles, bars, .. } = &mut *atlases;
-        let fitting = self.fitting_trail.max(last_frames);
+        if canvas != last_canvas {
+            (self.filled_trail, self.fitting_trail) = (0, 0);
+        }
+        // Another instance took layers, so what fitted before may not fit now.
+        if std::mem::replace(&mut self.last_layers, tiles.layers) > tiles.layers {
+            self.fitting_trail = 0;
+        }
+        self.filled_trail = (self.filled_trail + 1).min(frames);
+        self.fitting_trail = self.fitting_trail.max(self.filled_trail);
         let longer = frames > last_frames && canvas == last_canvas;
         let smaller = texels(frames, canvas) < texels(last_frames, last_canvas);
-        if smaller || longer && frames < fitting {
-            self.fitting_trail = fitting;
-            self.draws_until_drain = Some((2 * frames).max(Self::DRAWS_BEFORE_DRAIN));
+        if smaller || longer {
+            let returns = smaller || frames < self.fitting_trail;
+            let wait = (2 * frames).max(Self::DRAWS_BEFORE_DRAIN);
+            self.draws_until_drain = returns.then_some(wait);
             for atlas in [&mut *tiles, &mut *bars] {
-                atlas.expected_layers = None;
                 atlas.reset_peak();
-            }
-        } else if longer {
-            self.fitting_trail = frames;
-            self.draws_until_drain = None;
-            if frames > fitting {
-                for atlas in [&mut *tiles, &mut *bars] {
-                    atlas.expect_growth(f64::from(frames) / f64::from(fitting));
+                if canvas == last_canvas && frames > self.fitting_trail {
+                    atlas.expect_trail(self.filled_trail, frames);
+                } else {
+                    atlas.expected_layers = None;
                 }
             }
-        } else if canvas != last_canvas {
-            self.fitting_trail = 0;
         }
         let Some(draws) = &mut self.draws_until_drain else {
             return;
@@ -2397,6 +2429,15 @@ impl SwarmPass {
             tiles.drain_to_peak();
             bars.drain_to_peak();
         }
+    }
+
+    /// Notes a draw without windows. The atlases go once their tiles have: at once when another
+    /// instance was refused room, else after [`Self::DRAWS_BEFORE_DRAIN`] such draws.
+    fn note_draw_without_windows(&mut self) {
+        self.filled_trail = 0;
+        self.draws_without_windows = self.draws_without_windows.saturating_add(1);
+        let kept_long = self.draws_without_windows >= Self::DRAWS_BEFORE_DRAIN;
+        lock(&self.atlases).give_up_unused(&self.shared.device, kept_long);
     }
 
     /// Whether an atlas is waiting for the GPU to answer a request to grow
@@ -2619,8 +2660,9 @@ impl SwarmPass {
                 limit,
             });
         }
-        if !matches!(layers, Layers::Marks(_)) {
-            self.note_trail(s.trail_frames, (w, h));
+        match &layers {
+            Layers::Marks(_) => self.note_draw_without_windows(),
+            _ => self.note_trail(s.trail_frames, (w, h)),
         }
         let depth = depth_index::<C>();
         let m = SwarmMetrics::new(h);
@@ -4770,6 +4812,48 @@ mod tests {
             assert_eq!(before, after);
         }
 
+        /// The atlases of an instance whose tile atlas filled a budget, beside a second one that
+        /// was refused room. Returns whether the first gives its atlas up.
+        fn gives_up(tiles_left: bool, refused: bool, kept_long: bool) -> bool {
+            let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+            let budget = Arc::new(AtlasBudget::new(20 * LAYER));
+            let mut tiles = budgeted_atlas(&device, &budget);
+            let placed = fill(&device, &queue, &mut tiles);
+            for &at in &placed[usize::from(tiles_left)..] {
+                tiles.free(at, 1024);
+            }
+            let mut atlases = Atlases {
+                tiles,
+                bars: budgeted_atlas(&device, &budget),
+                rendering: true,
+                last_render: Instant::now(),
+                tiles_lost: false,
+            };
+            let mut second = budgeted_atlas(&device, &budget);
+            if refused {
+                fill(&device, &queue, &mut second);
+            }
+            let held = budget.held();
+            atlases.give_up_unused(&device, kept_long);
+            budget.held() < held
+        }
+
+        #[test]
+        fn refusal_takes_unused_atlas() {
+            assert!(gives_up(false, true, false));
+            assert!(!gives_up(false, false, false));
+        }
+
+        #[test]
+        fn unused_atlas_goes_after_hold() {
+            assert!(gives_up(false, false, true));
+        }
+
+        #[test]
+        fn atlas_with_tiles_stays() {
+            assert!(!gives_up(true, true, true));
+        }
+
         /// Three clips in an editor went over the budget, and playback of one drops a frame.
         #[test]
         fn dropped_frame_keeps_editor_layers() {
@@ -4912,7 +4996,7 @@ mod tests {
             let (device, queue, mut atlas, _) = filled(50);
             let (mut textures, mut layers) = (0, atlas.layers);
             for frames in 60..120 {
-                atlas.expect_growth(f64::from(frames + 1) / f64::from(frames));
+                atlas.expect_trail(frames, frames + 1);
                 for _ in 0..3 {
                     atlas.resize(&device, &queue);
                     textures += u32::from(atlas.layers != layers);
@@ -5041,6 +5125,54 @@ mod tests {
             swarm.play(30, 12);
             swarm.play(200, 24);
             assert!(swarm.texels_held()[0] < long);
+        }
+
+        fn expects_growth(swarm: &Swarm) -> bool {
+            let atlases = lock(&swarm.pass.atlases);
+            atlases.tiles.expected_layers.is_some() || atlases.tiles.pending_growth.is_some()
+        }
+
+        /// Trail goes to 120 and back before 120 frames were drawn, so the atlas never had room
+        /// for them.
+        #[test]
+        fn unfilled_trail_expects_growth() {
+            let context = gpu::test_context();
+            let mut swarm = Swarm::new(&context.swarm);
+            swarm.play(60, 24);
+            swarm.play(3, 120);
+            swarm.play(10, 24);
+            assert!(!expects_growth(&swarm));
+            swarm.play(1, 120);
+            assert!(expects_growth(&swarm));
+        }
+
+        /// An instance shows Overlay until its atlas is gone, then the swarm with the same trail,
+        /// which starts over.
+        #[test]
+        fn returned_swarm_expects_growth() {
+            let context = gpu::test_context();
+            let mut swarm = Swarm::new(&context.swarm);
+            swarm.play(130, 120);
+            let grown = swarm.texels_held()[0];
+            swarm.trail.clear();
+            for _ in 0..SwarmPass::DRAWS_BEFORE_DRAIN {
+                swarm.pass.note_draw_without_windows();
+            }
+            assert!(swarm.texels_held()[0] < grown);
+            swarm.play(5, 120);
+            swarm.play(10, 24);
+            swarm.play(1, 120);
+            assert!(expects_growth(&swarm));
+        }
+
+        #[test]
+        fn overshot_trail_expects_growth() {
+            let context = gpu::test_context();
+            let mut swarm = Swarm::new(&context.swarm);
+            swarm.play(60, 24);
+            swarm.play(3, 120);
+            swarm.play(1, 100);
+            assert!(expects_growth(&swarm));
         }
 
         /// Every frame while the atlas moves to a larger texture and to a smaller one, against
