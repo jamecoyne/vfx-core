@@ -602,6 +602,33 @@ pub fn memory(device: &wgpu::Device) -> Option<u64> {
     }
 }
 
+/// The bytes of memory on the card this process uses most, which is the host's where the host draws
+/// on another card than the plugin. `None` without a card of its own memory in use.
+#[cfg(windows)]
+pub fn busiest_card_memory() -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+        IDXGIAdapter3, IDXGIFactory1,
+    };
+    use windows::core::Interface;
+    // SAFETY: plain calls on a factory and adapters made here, which write to locals.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let used = |index| {
+            let adapter: IDXGIAdapter3 = factory.EnumAdapters1(index).ok()?.cast().ok()?;
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let local = DXGI_MEMORY_SEGMENT_GROUP_LOCAL;
+            adapter.QueryVideoMemoryInfo(0, local, &mut info).ok()?;
+            let own = adapter.GetDesc1().ok()?.DedicatedVideoMemory as u64;
+            Some((info.CurrentUsage, own))
+        };
+        // An integrated GPU has a small part of its own.
+        let cards = (0..16).filter_map(used);
+        let cards = cards.filter(|&(usage, own)| usage > 0 && own >= 1 << 30);
+        cards.max().map(|(_, own)| own)
+    }
+}
+
 /// A device from the slot. It stays open while anyone holds it. The slot drops its handle
 /// once the device is lost.
 pub struct Device {

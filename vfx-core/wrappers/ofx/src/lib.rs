@@ -827,6 +827,8 @@ fn budget_from_env(name: &str) -> Option<usize> {
 /// motion they read 125. If it isn't enough they take half of that. At 4K, 48 frames had a 24 GB
 /// Mac swap for 3 to 10 seconds a seek, and 24 took 1.2.
 ///
+/// On Windows the limit follows the card, see [`card_limit`].
+///
 /// `VFX_OFX_START_BUDGET_MB` replaces the limit for the mini host's tests.
 fn start_budget_bytes(needed: usize) -> usize {
     if let Some(bytes) = budget_from_env("VFX_OFX_START_BUDGET_MB") {
@@ -836,7 +838,23 @@ fn start_budget_bytes(needed: usize) -> usize {
     if let Some(memory) = physical_memory() {
         return start_limit((memory as f64 * 0.6 / 2.3) as usize, needed);
     }
-    start_limit(4 << 30, needed)
+    #[cfg(windows)]
+    let card = {
+        static CARD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let found = || vfx_core::device::busiest_card_memory().inspect(|&card| _ = CARD.set(card));
+        CARD.get().copied().or_else(found)
+    };
+    #[cfg(not(windows))]
+    let card = None;
+    start_limit(card.map_or(2 << 30, card_limit), needed)
+}
+
+/// The bytes of pixels a render may fetch on a card with `memory` bytes. Resolve itself takes about
+/// 4 GiB of the card at 1080p, 1 GiB stays free, and a fetched frame takes up to 1.5 times its
+/// pixels. Playback's limit is the least.
+fn card_limit(memory: u64) -> usize {
+    let frames = memory.saturating_sub(5 << 30) as usize / 3 * 2;
+    frames.clamp(FETCH_BUDGET_BYTES, 4 << 30)
 }
 
 /// `most` where `needed` fits in it, or half.
@@ -1534,6 +1552,16 @@ impl CpuRender<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_limit_leaves_room() {
+        // As cards report themselves, a little under their nominal size.
+        let frames = |mib: u64| card_limit(mib << 20) / (1920 * 1080 * 16);
+        assert_eq!(
+            [4095, 6143, 8191, 12281, 24563].map(frames),
+            [32, 32, 64, 129, 129]
+        );
+    }
 
     #[test]
     fn start_limit_halves_when_short() {
