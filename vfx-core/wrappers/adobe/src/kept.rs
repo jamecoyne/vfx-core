@@ -430,7 +430,7 @@ impl<K: Copy + PartialEq, E> Lent<'_, K, E> {
         slots.refused.push((self.key, Instant::now()));
     }
 
-    fn put_back(mut self) {
+    fn put_back(&mut self) {
         if !self.has_slot {
             return;
         }
@@ -438,13 +438,16 @@ impl<K: Copy + PartialEq, E> Lent<'_, K, E> {
         if let Some(slot) = slots.slot(&self.key) {
             slot.effect = self.effect.take();
             slot.idle_since = Instant::now();
+            // The next render may have the slot by the time `self` drops.
+            self.has_slot = false;
+            self.effects.returned.notify_all();
         }
     }
 }
 
 impl<K: Copy + PartialEq + Send, E: Send> Lent<'static, K, E> {
     /// Keeps the effect for later renders.
-    pub(crate) fn keep(self) {
+    pub(crate) fn keep(mut self) {
         let effects = self.effects;
         self.put_back();
         effects.start_expiring();
@@ -595,6 +598,17 @@ mod tests {
     }
 
     #[test]
+    fn drop_leaves_slot_lent_since() {
+        let effects = Effects::new();
+        let mut first = lend(&effects, 'a', 10, 1);
+        first.put_back();
+        let mut second = lend(&effects, 'a', 11, 2);
+        drop(first);
+        second.put_back();
+        assert_eq!(*lend(&effects, 'a', 12, 3), 1);
+    }
+
+    #[test]
     fn drop_discards_effect() {
         let effects = Effects::new();
         drop(lend(&effects, 'a', 10, 1));
@@ -605,7 +619,7 @@ mod tests {
     fn refused_key_lends_new_effects() {
         let effects = Effects::new();
         lend(&effects, 'a', 10, 1).refuse_key();
-        let first = lend(&effects, 'a', 11, 2);
+        let mut first = lend(&effects, 'a', 11, 2);
         let second = lend(&effects, 'a', 12, 3);
         assert_eq!((*first, *second), (2, 3));
         first.put_back();
@@ -615,8 +629,8 @@ mod tests {
     #[test]
     fn timed_out_wait_makes_unkept_effect() {
         let effects = Effects::new();
-        let first = lend(&effects, 'a', 10, 1);
-        let second = lend(&effects, 'a', 11, 2);
+        let mut first = lend(&effects, 'a', 10, 1);
+        let mut second = lend(&effects, 'a', 11, 2);
         assert_eq!(*second, 2);
         first.put_back();
         second.put_back();
@@ -626,7 +640,7 @@ mod tests {
     #[test]
     fn waiting_renders_go_in_frame_order() {
         let effects = Effects::new();
-        let first = lend(&effects, 'a', 10, 1);
+        let mut first = lend(&effects, 'a', 10, 1);
         let (sender, order) = mpsc::channel();
         std::thread::scope(|scope| {
             for (waiting, frame) in [13, 11, 12].into_iter().enumerate() {
