@@ -1995,6 +1995,8 @@ impl IncrementalRenderer {
         let deferred: Vec<i64> = wanted.difference(&read).copied().collect();
         read.insert(plan.number);
         self.forget_unread(&read);
+        // Another output may read less of the clip than the frames kept from Swarm were made from.
+        self.drop_products_from_before(wanted.first().map_or(plan.number, |&f| f));
         // What was worked out from a frame this render doesn't read goes too, the current
         // frame's own included.
         if let Some(newest) = deferred.last() {
@@ -2009,6 +2011,30 @@ impl IncrementalRenderer {
             read,
             checks,
             deferred,
+        }
+    }
+
+    /// Drops the analyses and tiles made from a frame before `oldest`, of which nothing is kept: a
+    /// change to that one wouldn't be noticed.
+    fn drop_products_from_before(&mut self, oldest: i64) {
+        let from_before = |key: &AnalysisKey| {
+            let source_start = key
+                .face_source
+                .map(|(_, background_start)| background_start);
+            key.background_start.min(source_start.unwrap_or(i64::MAX)) < oldest
+        };
+        for (frame, kept) in &mut self.kept {
+            let record = &mut kept.record;
+            let analysis = record
+                .analysis
+                .as_ref()
+                .is_some_and(|a| from_before(&a.key));
+            let tiles = record.tiles.as_ref().is_some_and(|t| from_before(&t.key));
+            if analysis || tiles {
+                (record.analysis, record.tiles) = (None, None);
+                self.atlas.frames.remove(frame);
+                self.atlas.cut.remove(frame);
+            }
         }
     }
 
@@ -2073,6 +2099,7 @@ impl IncrementalRenderer {
 
     fn retain_frames(&mut self, frames: RangeInclusive<i64>) {
         self.kept.retain(|f, _| frames.contains(f));
+        self.drop_products_from_before(*frames.start());
         self.atlas.frames.retain(|f, _| frames.contains(f));
         self.atlas.cut.retain(|f| frames.contains(f));
         self.atlas.evicted.retain(|f| frames.contains(f));
@@ -5539,6 +5566,51 @@ mod tests {
         let kept = render_budgeted(&mut state, &swarm, &frames, last, budget).pixels;
         let fresh = render_budgeted(&mut renderer(), &swarm, &frames, last, budget).pixels;
         assert!(kept == fresh);
+    }
+
+    /// The matte reads less of the clip than Swarm. A frame it doesn't read is edited, and the
+    /// render after it, which trusts the check, shows windows made from that frame.
+    #[test]
+    fn matte_check_drops_unread_products() {
+        let _lock = gpu_test_lock();
+        let swarm = RenderSettings {
+            background_frames: 1,
+            ..swarm_settings()
+        };
+        let matte = RenderSettings {
+            mode: OutputMode::Matte,
+            ..swarm
+        };
+        let mut frames = crossing();
+        let last = frames.len() - 1;
+        let render = |state: &mut IncrementalRenderer,
+                      s: &RenderSettings,
+                      clip: &[Vec<Argb<u8>>],
+                      fixed: bool| {
+            let n = clip.len() - 1;
+            let needed = crate::previous_frames_needed(s) as usize;
+            let clip = &clip[n.saturating_sub(needed)..];
+            let mut source = Steps {
+                frames: clip,
+                fixed,
+                budget: Some(clip.len()),
+                exported: true,
+            };
+            let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+            let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+            state
+                .render_frame(s, &mut source, clip.len(), n as i64, out)
+                .unwrap();
+            pixels
+        };
+        let mut state = renderer();
+        render(&mut state, &swarm, &frames[..last], false);
+        // Nothing moves in frame `last - 2` now. The matte of `last - 1` reads that one, but not
+        // its background.
+        frames[last - 3] = frames[last - 2].clone();
+        render(&mut state, &matte, &frames[..last], false);
+        let trusting = render(&mut state, &swarm, &frames, true);
+        assert!(trusting == render(&mut renderer(), &swarm, &frames, false));
     }
 
     /// Renders of a stream, after a settled pause, an edit to earlier frames
