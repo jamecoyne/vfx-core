@@ -85,10 +85,12 @@ struct State {
     playing: bool,
     /// Oldest first, at most [`AHEAD`]. A pause keeps them.
     queue: VecDeque<Decoded>,
-    /// The instant at which `run_time` 0 was due, set by the first frame drawn while playing.
+    /// The instant at which `run_time` 0 was due, set when playback has its first frame.
     clock: Option<Instant>,
     /// The time of the frame last drawn, or where the last seek landed.
     position: f64,
+    /// [`Decoded::run_time`] at `position`.
+    run_position: f64,
     /// A frame was drawn since the last seek.
     drawn: bool,
     duration: f64,
@@ -100,7 +102,7 @@ struct State {
 
 struct Decoded {
     picture: Picture,
-    /// In the file.
+    /// In the file. For a frame on screen since before a seek's target, the target.
     time: f64,
     /// Since the last seek, over every loop.
     run_time: f64,
@@ -120,6 +122,7 @@ impl Decoder {
                 queue: VecDeque::new(),
                 clock: None,
                 position: 0.0,
+                run_position: 0.0,
                 drawn: false,
                 duration,
                 jumped: false,
@@ -267,6 +270,7 @@ impl State {
     fn go_to(&mut self, position: f64, play: bool) {
         self.target = position;
         self.position = position;
+        self.run_position = 0.0;
         self.seeks += 1;
         self.playing = play;
         self.drawn = false;
@@ -279,10 +283,12 @@ impl State {
     fn take_due(&mut self, now: Instant) -> Option<Decoded> {
         if self.playing {
             let first = Duration::from_secs_f64(self.queue.front()?.run_time);
-            let anchor = now.checked_sub(first).unwrap_or(now);
-            let clock = *self.clock.get_or_insert(anchor);
+            let clock_at = |run_time| now.checked_sub(run_time).unwrap_or(now);
+            // Playback starts at `position`, as the sound does, however long that frame stays.
+            let start = Duration::from_secs_f64(self.run_position);
+            let clock = *self.clock.get_or_insert(clock_at(start));
             if now.saturating_duration_since(clock + first) > MAX_LATE {
-                self.clock = Some(anchor);
+                self.clock = Some(clock_at(first));
                 self.jumped = true;
             }
             self.drop_late(now);
@@ -296,6 +302,7 @@ impl State {
         self.arrived += 1;
         self.jumped |= self.drawn && frame.time < self.position;
         self.position = frame.time;
+        self.run_position = frame.run_time;
         self.drawn = true;
         Some(frame)
     }
@@ -348,6 +355,8 @@ struct Progress {
     run_time_offset: f64,
     /// The end of the last frame read in this pass.
     end: f64,
+    /// Read already, to find that the frame before it was the one on screen.
+    next: Option<Sample>,
 }
 
 impl Worker {
@@ -448,7 +457,11 @@ impl Worker {
             if orders_changed() {
                 return Ok(None);
             }
-            let Some(sample) = session.read()? else {
+            let read = match progress.next.take() {
+                Some(next) => Some(next),
+                None => session.read()?,
+            };
+            let Some(sample) = read else {
                 // A seek past the last frame shows that one: the sound can go on after it.
                 if let Some((last, time)) = passed_over.take() {
                     progress.run_time_offset = -time;
@@ -473,12 +486,17 @@ impl Worker {
                 passed_over = Some((sample, time));
                 continue;
             }
-            let landed_late = passed_over.is_none() && time > progress.from + half_frame;
-            if landed_late && start > 0.0 {
-                start = (progress.from - back).max(0.0);
-                back *= 4.0;
-                session.seek(start)?;
-                continue;
+            if time > progress.from + half_frame && progress.from > 0.0 {
+                if let Some((held, _)) = passed_over.take() {
+                    progress.next = Some(sample);
+                    break (held, progress.from);
+                }
+                if start > 0.0 {
+                    start = (progress.from - back).max(0.0);
+                    back *= 4.0;
+                    session.seek(start)?;
+                    continue;
+                }
             }
             break (sample, time);
         };
@@ -905,6 +923,37 @@ mod tests {
             let times: Vec<f64> = (1..15).map(|_| player.next()).collect();
             assert!((times[11] - 0.48).abs() < 2e-3, "{times:?}");
             assert!((times[12] - 0.72).abs() < 2e-3, "{times:?}");
+        }
+
+        #[test]
+        #[ignore = "needs ffmpeg and a GPU that decodes H.264"]
+        fn held_frame_keeps_duration() {
+            let _turn = crate::test_gpu();
+            let hold = "settb=1/1000,setpts='(N/25+if(gt(N,12),1,0))/TB'";
+            let args = ["-vf", hold, "-fps_mode", "vfr", "-c:v", "libx264"];
+            let path = clip("held.mp4", SMALL, &args);
+            let mut player = Player::open(&path);
+            // On screen from 0.48 to 1.52.
+            player.video.seek(0.72, true).unwrap();
+            assert_eq!(player.next(), 0.72);
+            let held = Instant::now();
+            let expected = ffmpeg_frames(&path, (640, 360), 13);
+            assert_eq!(difference(&player.rgba(), &expected[12]), (0, 0));
+            assert!((player.next() - 1.52).abs() < 2e-3);
+            let shown = held.elapsed().as_secs_f64();
+            assert!((shown - 0.8).abs() < 0.1, "held for {shown} s");
+
+            player.video.seek(0.72, true).unwrap();
+            assert_eq!(player.next(), 0.72);
+            player.video.seek(0.72, false).unwrap();
+            player.video.seek(0.72, true).unwrap();
+            let resumed = Instant::now();
+            assert!((player.next() - 1.52).abs() < 2e-3);
+            let shown = resumed.elapsed().as_secs_f64();
+            assert!(
+                (shown - 0.8).abs() < 0.1,
+                "held for {shown} s after a pause"
+            );
         }
 
         /// Media Foundation has no reader for NUT.
