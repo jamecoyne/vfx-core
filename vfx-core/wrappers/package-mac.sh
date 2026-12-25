@@ -104,7 +104,12 @@ pkgbuild --nopayload --scripts "$work/scripts-resolume" --identifier "$PLUGIN_ID
 resolume_store="/Library/Application Support/$PLUGIN_FILE/Resolume"
 mkdir -p "$work/root-resolume"
 ditto "$out/$PLUGIN_FILE.bundle" "$work/root-resolume/$PLUGIN_FILE.bundle"
-pkgbuild --root "$work/root-resolume" --install-location "$resolume_store" \
+# Over a bundle with a higher version too, as `cargo vfx package` does.
+pkgbuild --analyze --root "$work/root-resolume" "$work/resolume.plist"
+plutil -replace 0.BundleIsRelocatable -bool NO "$work/resolume.plist"
+plutil -replace 0.BundleIsVersionChecked -bool NO "$work/resolume.plist"
+pkgbuild --root "$work/root-resolume" --component-plist "$work/resolume.plist" \
+  --install-location "$resolume_store" \
   --identifier "$PLUGIN_ID.resolume" --version "$version" ${sign[@]+"${sign[@]}"} \
   "$work/resolume.pkg"
 pkgbuild --root "$work/root-notices" --install-location "/Library/Application Support/$PLUGIN_FILE" \
