@@ -1413,6 +1413,11 @@ impl SwarmPipelines {
             label: Some("segcam swarm pass composed"),
             entries: &[texture(0, unfiltered, D2)],
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        let card = vfx_core::device::memory(device);
+        // A page doesn't render many frames at once, so nothing enters the gate.
+        #[cfg(target_arch = "wasm32")]
+        let card = None;
         Arc::new(Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -1427,7 +1432,7 @@ impl SwarmPipelines {
             grid: std::sync::OnceLock::new(),
             tile_budget: Arc::new(AtlasBudget::with_gate(
                 SwarmPass::TILE_BUDGET_BYTES,
-                SwarmPass::gate_limit(vfx_core::device::memory(device)),
+                SwarmPass::gate_limit(card),
             )),
         })
     }
