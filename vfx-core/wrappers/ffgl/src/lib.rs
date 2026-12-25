@@ -34,6 +34,7 @@ mod timing;
 use std::ffi::{CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use vfx_core::cpu::{Argb, History, ImageMut, ViewMut};
 use vfx_core::hold::{Call, MAX_INCOMPLETE_TIME, RepeatRule};
@@ -576,8 +577,16 @@ unsafe fn dispatch(code: u32, input: FFMixed, instance_ptr: *mut Instance) -> FF
                 if let Some(cpu) = &instance.cpu_effect {
                     let kept = cpu.kept_repeats;
                     let again = cpu.repeats_rendered_again;
+                    // The log drops a line it has. For tests that need one from each instance.
+                    static DELETED: AtomicU32 = AtomicU32::new(0);
+                    let number = match std::env::var_os("VFX_FFGL_NUMBER_REPEAT_COUNTS") {
+                        Some(_) => {
+                            format!(", deletion {}", DELETED.fetch_add(1, Ordering::Relaxed))
+                        }
+                        None => String::new(),
+                    };
                     LOG.note(&format!(
-                        "repeats shown from the kept output: {kept}, rendered again: {again}"
+                        "repeats shown from the kept output: {kept}, rendered again: {again}{number}"
                     ));
                 }
                 unsafe {

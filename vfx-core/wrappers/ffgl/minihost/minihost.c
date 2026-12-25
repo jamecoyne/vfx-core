@@ -666,11 +666,11 @@ static int logged_message(const char *message) { return logged_entry(message, NU
 
 #ifdef SEGCAM_CHECKS
 /* Checks the counts of repeats an instance deleted since the log was `since` long: some showed the
- * kept output, and `expected` in all. The plugin writes the same line once per process, so without a
- * new line an earlier one has to hold these counts. */
+ * kept output, and `expected` in all. main sets VFX_FFGL_NUMBER_REPEAT_COUNTS, so each instance
+ * writes a line of its own. */
 static void check_logged_repeats(long since, int expected) {
     char name[LOG_PATH_MAX], prefix[64], line[2048];
-    int newer = 0, newer_right = 0, earlier_right = 0;
+    int right = 0;
     FILE *log = log_path(name, sizeof name) ? fopen(name, "rb") : NULL;
     snprintf(prefix, sizeof prefix, "[pid %lu] repeats shown from the kept output: ", process_id());
     if (log && log_start > 0) fseek(log, log_start, SEEK_SET);
@@ -678,12 +678,10 @@ static void check_logged_repeats(long since, int expected) {
         int kept, again;
         if (strncmp(line, prefix, strlen(prefix))
             || sscanf(line + strlen(prefix), "%d, rendered again: %d", &kept, &again) != 2) continue;
-        int right = kept > 0 && kept + again == expected;
-        if (at >= since) { newer = 1; newer_right = right; }
-        else earlier_right |= right;
+        if (at >= since) right = kept > 0 && kept + again == expected;
     }
     if (log) fclose(log);
-    CHECK(newer ? newer_right : earlier_right, "the log's repeats aren't %d in all, some of them from the kept output", expected);
+    CHECK(right, "the log's repeats aren't %d in all, some of them from the kept output", expected);
 }
 #endif
 
@@ -1256,8 +1254,10 @@ static Case cases[] = {
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: minihost <plugin binary> [case]\n"); return 2; }
 #ifdef _WIN32
+    _putenv_s("VFX_FFGL_NUMBER_REPEAT_COUNTS", "1");
     if (!create_context()) { fprintf(stderr, "no OpenGL 4.1 core context (error %lu)\n", GetLastError()); return 2; }
 #else
+    setenv("VFX_FFGL_NUMBER_REPEAT_COUNTS", "1", 1);
     /* Prefer the GPU. Virtual machines (CI runners) have no accelerated OpenGL, so fall
        back to Apple's software renderer; the plugin then takes its RAM path. */
     CGLPixelFormatAttribute accelerated[] = {
