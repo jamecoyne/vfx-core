@@ -140,8 +140,9 @@ pub(crate) fn models() -> Option<Rc<WebSegmenter>> {
     })
 }
 
-/// Whether PicoDet is on its way. Starts its load unless it can't run here or a failed download
-/// waits for its next try.
+/// Whether PicoDet is still to come, also while a failed download waits for its next try. Only
+/// a render starts that try, so a paused picture has to go on rendering. Starts the load when
+/// it's due.
 pub(crate) fn loading_bodies(models: &Rc<WebSegmenter>) -> bool {
     if models.finds_bodies() {
         return false;
@@ -171,7 +172,7 @@ pub(crate) fn loading_bodies(models: &Rc<WebSegmenter>) -> bool {
             });
         });
     }
-    BODIES.get() == Bodies::Loading
+    BODIES.get() != Bodies::Failed
 }
 
 /// The `parts` in `copy`, an analysed frame's copy, or `None` when its pixels couldn't be
