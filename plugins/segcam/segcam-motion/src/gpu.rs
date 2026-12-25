@@ -491,9 +491,9 @@ impl Drawer {
         self.pass.start_over_alone(entry);
     }
 
-    /// Widens the tile atlas so a tile `canvas_width` wide fits.
-    pub(crate) fn fit_tile_atlas(&mut self, canvas_width: u32) {
-        self.pass.fit_tile_atlas(canvas_width);
+    /// See [`SwarmPass::fit_tile_atlas`].
+    pub(crate) fn fit_tile_atlas(&mut self, canvas: (u32, u32)) {
+        self.pass.fit_tile_atlas(canvas);
     }
 
     /// The GPU memory the tile and title bar atlases hold.

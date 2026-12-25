@@ -690,7 +690,7 @@ impl IncrementalRenderer {
         if s.mode == OutputMode::Swarm
             && let Some(drawer) = self.drawer.as_mut()
         {
-            drawer.fit_tile_atlas(w.unsigned_abs());
+            drawer.fit_tile_atlas((w.unsigned_abs(), h.unsigned_abs()));
         }
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));

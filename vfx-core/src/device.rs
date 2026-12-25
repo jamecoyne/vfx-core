@@ -243,12 +243,7 @@ pub fn open(request: &DeviceRequest) -> Result<Gpu, NoDevice> {
     let instance = wgpu::Instance::new(instance_descriptor(request.backends()));
     let adapters = pollster::block_on(adapters(&instance, request, |_| true));
     first_opened(adapters, |adapter| {
-        // A readback uses one buffer for a whole frame, so ask for the largest buffer the
-        // adapter allows.
-        let required_limits = wgpu::Limits {
-            max_buffer_size: adapter.limits().max_buffer_size,
-            ..wgpu::Limits::default()
-        };
+        let required_limits = frame_limits(&adapter.limits());
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("vfx-core"),
             required_features: adapter.features() & wgpu::Features::FLOAT32_BLENDABLE,
@@ -260,6 +255,17 @@ pub fn open(request: &DeviceRequest) -> Result<Gpu, NoDevice> {
         Ok(Gpu::from_parts(device, queue))
     })
     .unwrap_or_else(|| Err(NoDevice::NoAdapter(request.clone())))
+}
+
+/// The limits to ask of an adapter that has `supported`: the defaults, with the largest textures
+/// and buffers it allows. A frame is one texture, wider than the default 8192 pixels on an LED
+/// wall, and a readback uses one buffer for a whole frame.
+pub fn frame_limits(supported: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_texture_dimension_2d: supported.max_texture_dimension_2d,
+        max_buffer_size: supported.max_buffer_size,
+        ..wgpu::Limits::default()
+    }
 }
 
 fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {

@@ -1996,6 +1996,7 @@ impl SwarmPass {
         // The tile atlases of every instance on the device share one budget in place of a cap
         // each.
         let tile_limits = AtlasLimits {
+            side: limits.side.min(Self::ATLAS_SIDE),
             bytes: u64::MAX,
             ..limits
         };
@@ -2456,11 +2457,19 @@ impl SwarmPass {
         texels
     }
 
+    /// The longest side of a tile atlas layer, unless the canvas is longer: a window may cover it.
+    const ATLAS_SIDE: u32 = 8192;
+
     /// Widens the tile atlas so a tile as wide as the canvas fits, and shrinks the atlases
     /// where they have layers to give back.
-    pub fn fit_tile_atlas(&mut self, canvas_width: u32) {
+    pub fn fit_tile_atlas(&mut self, (canvas_width, canvas_height): (u32, u32)) {
         let shared = self.shared.clone();
+        let limit = shared.device.limits().max_texture_dimension_2d;
+        let side = canvas_width.max(canvas_height).min(limit);
         let mut atlases = lock(&self.atlases);
+        if side > Self::ATLAS_SIDE {
+            atlases.tiles.limits.side = side;
+        }
         atlases.tiles.resize(&shared.device, &shared.queue);
         atlases.bars.resize(&shared.device, &shared.queue);
         (atlases.tiles).widen(&shared.device, &shared.queue, canvas_width);
@@ -5234,7 +5243,7 @@ mod tests {
                 for _ in 0..draws {
                     let n = self.frame % 90;
                     self.frame += 1;
-                    self.pass.fit_tile_atlas(w as u32);
+                    self.pass.fit_tile_atlas((w as u32, h as u32));
                     let pixels = scene::frame_pixels::<u8>(w, h, n);
                     let rect = PixelRect::new(3 * n, 20 + n, 300, 160);
                     let tile = Tile {

@@ -215,15 +215,10 @@ impl SharedDevice {
                 "Vulkan adapter lacks VULKAN_EXTERNAL_MEMORY_WIN32",
             ));
         }
-        // CPU effects read a canvas back in one buffer, as large as allowed.
-        let supported = adapter.limits();
         let desc = wgpu::DeviceDescriptor {
             label: Some("ffgl shared Vulkan device"),
             required_features: features,
-            required_limits: wgpu::Limits {
-                max_buffer_size: supported.max_buffer_size,
-                ..wgpu::Limits::default()
-            },
+            required_limits: vfx_core::device::frame_limits(&adapter.limits()),
             memory_hints: Gpu::memory_hints(),
             ..Default::default()
         };
