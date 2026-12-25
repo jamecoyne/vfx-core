@@ -84,20 +84,19 @@ A `CpuEffect` that keeps work between renders returns `true` from `keeps_state`.
 the preview then keep one per instance (`vfx_host::CpuInstance`). `CpuInstance` also rebuilds the effect
 after a panic.
 
-After Effects on Windows keeps one effect for each input layer with its settings (`vfx-ae`'s
+After Effects keeps one effect for each input layer with its settings (`vfx-ae`'s
 `kept.rs`). Its receipt for the layer (`PF_GetCurrentState`) changes with every edit upstream, and a
 new receipt starts a new effect. Multi-Frame Rendering's threads take turns with it. Renders with an
 effect of their own run side by side, and segcam lets them wait until the graphics card has room for
-their windows (`tile_gate.rs`). An effect is dropped
-after 10 s without a render, and when After Effects unloads the plugin.
+their windows (`tile_gate.rs`). A kept effect is dropped after 10 s without a render, and when After
+Effects unloads the plugin.
 
 Some renders still get an effect of their own:
 - on an adjustment layer, because the receipt leaves out the layers below;
 - while one of the effect's parameters is animated;
 - on a layer that plays backwards;
 - for 10 s after a frame came with other pixels as the current one than as an earlier one. A script
-  that starts a render slightly before a frame's time causes that;
-- on macOS, where keeping isn't tested yet.
+  that starts a render slightly before a frame's time causes that.
 
 `VFX_AE_KEEP=1` in After Effects' environment turns keeping on where it is off, and `VFX_AE_KEEP=0`
 turns it off, to compare the two.
@@ -493,8 +492,8 @@ conversions. Each host also has a harness that runs the effects:
   earlier wrappers, which were one per effect.
 - Premiere Pro 2026 on Windows loads the same `.aex` and plays and exports segcam, but has no
   SmartFX: CPU effects get no earlier frames there, so segcam shows faces only. With `VFX_AE_KEEP=1`
-  in its environment the target asks Premiere Pro for them. That hasn't run in the app yet. Signing
-  and notarization have never run.
+  in its environment the target asks Premiere Pro for them. That is off by
+  default, because it has had little testing. Signing and notarization have never run.
 - OpenFX frames cross through RAM. Effects can still draw on the GPU, but taking the host's GPU frames
   (Resolve's Metal extension) isn't done, and neither is an FFGL thumbnail.
 - Hosts with no target yet: TouchDesigner (a Custom TOP), and EffectCraft, whose only plugin API
