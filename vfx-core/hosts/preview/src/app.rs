@@ -10,6 +10,8 @@ use crate::effects::Effects;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::effects::{self, Output};
 use crate::modulation::{self, Expressions, VariableValues};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::recording::Recording;
 use crate::stats;
 #[cfg(target_os = "macos")]
 use crate::syphon as sharing;
@@ -95,6 +97,12 @@ struct Preview {
     /// The output being recorded, while Record is on.
     #[cfg(not(target_arch = "wasm32"))]
     recording: Option<Recording>,
+    /// Recordings that ended by themselves, each on a thread that finishes its file and gives what
+    /// the panel then says.
+    #[cfg(not(target_arch = "wasm32"))]
+    finishing: Vec<std::thread::JoinHandle<String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    recording_count: u32,
     /// `--lose-gpu`'s losses still to come, the soonest last, and when they count from.
     #[cfg(not(target_arch = "wasm32"))]
     forced_losses: Vec<script::ForcedLoss>,
@@ -627,6 +635,10 @@ impl Preview {
             #[cfg(not(target_arch = "wasm32"))]
             recording: None,
             #[cfg(not(target_arch = "wasm32"))]
+            finishing: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            recording_count: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             forced_losses: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             started: Instant::now(),
@@ -1079,6 +1091,9 @@ impl Preview {
     /// recording and keeps what it has.
     #[cfg(not(target_arch = "wasm32"))]
     fn record_frame(&mut self) {
+        for finished in self.finishing.extract_if(.., |thread| thread.is_finished()) {
+            self.record_result = finished.join().ok();
+        }
         #[cfg(target_os = "macos")]
         if (self.receiver.as_ref()).is_some_and(|receiver| !receiver.has_frame()) {
             return;
@@ -1089,14 +1104,8 @@ impl Preview {
         let result = if self.effects.size() != recording.size {
             // A Syphon server's size isn't known before its first frame.
             if !recording.written {
-                let Recording {
-                    encoder,
-                    path,
-                    final_path,
-                    ..
-                } = self.recording.take().expect("matched above");
-                drop(encoder);
-                self.start_recording(path, final_path);
+                let recording = self.recording.take().expect("matched above");
+                self.use_recording(recording.restart(self.effects.size()));
                 return;
             }
             Err(video::VideoError::FrameSizeChanged)
@@ -1111,7 +1120,10 @@ impl Preview {
             Ok(()) => recording.written = true,
             Err(e) => {
                 if let Some(recording) = self.recording.take() {
-                    self.finish_recording(recording, Some(e));
+                    // On a thread: ffmpeg may take a while, and the picture goes on.
+                    self.record_result =
+                        Some(format!("Recording stopped: {e}. Finishing the file"));
+                    (self.finishing).push(std::thread::spawn(move || recording.keep(Some(e))));
                 }
             }
         }
@@ -1121,72 +1133,50 @@ impl Preview {
     #[cfg(not(target_arch = "wasm32"))]
     fn toggle_record(&mut self) {
         match self.recording.take() {
-            // Per process, so two windows don't share a file.
-            None => self.start_recording(
-                std::env::temp_dir()
-                    .join(format!("vfx-preview-recording-{}.mp4", std::process::id())),
-                false,
-            ),
-            Some(recording) => self.finish_recording(recording, None),
+            None => {
+                // Per process, so two windows don't share a file, and per recording, since the last
+                // one may still be finishing.
+                self.recording_count += 1;
+                let name = format!(
+                    "vfx-preview-recording-{}-{}.mp4",
+                    std::process::id(),
+                    self.recording_count
+                );
+                let path = std::env::temp_dir().join(name);
+                self.use_recording(Recording::start(self.effects.size(), path, false));
+            }
+            Some(recording) => self.finish_recording(recording),
         }
     }
 
-    /// Starts recording into `path`, which is the file itself with `final_path`, or a temporary one
-    /// until the save prompt.
     #[cfg(not(target_arch = "wasm32"))]
-    fn start_recording(&mut self, path: std::path::PathBuf, final_path: bool) {
-        let size = self.effects.size();
-        match video::Encoder::record(size, &path) {
-            Ok(encoder) => {
-                self.recording = Some(Recording {
-                    encoder,
-                    path,
-                    size,
-                    final_path,
-                    written: false,
-                    started: Instant::now(),
-                });
+    fn use_recording(&mut self, started: Result<Recording, video::VideoError>) {
+        match started {
+            Ok(recording) => {
+                self.recording = Some(recording);
                 self.record_result = None;
             }
             Err(e) => self.message = Some(format!("Couldn't start recording: {e}")),
         }
     }
 
-    /// Finishes the file, then asks where to keep it. Cancelling the save discards it. `stopped`
-    /// is why the recording ended, where nobody asked it to.
+    /// Finishes a recording the user ended, then asks where to keep it. Cancelling the save discards
+    /// it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish_recording(&mut self, recording: Recording, stopped: Option<video::VideoError>) {
-        let Recording {
-            encoder,
-            path,
-            final_path,
-            written,
-            started,
-            ..
-        } = recording;
-        // Measured here, since the save dialog can stay open for any time.
-        let length = controls::final_recording_length(started.elapsed());
-        let stopped = match encoder.finish_playable(&path, written) {
-            Ok(failure) => stopped.or(failure),
+    fn finish_recording(&mut self, recording: Recording) {
+        if recording.has_final_path() {
+            self.record_result = Some(recording.keep(None));
+            return;
+        }
+        let finished = match recording.finish(None) {
+            Ok(finished) => finished,
             Err(e) => {
-                let why = format!("Recording failed: {}", stopped.unwrap_or(e));
-                if final_path {
-                    eprintln!("preview: {why}");
-                }
-                self.record_result = Some(why);
+                self.record_result = Some(format!("Recording failed: {e}"));
                 return;
             }
         };
-        let stopped = stopped.map(|e| format!("Recording stopped: {e}. "));
-        if final_path {
-            if let Some(stopped) = stopped {
-                let result = format!("{stopped}Kept {}, {length} long", path.display());
-                eprintln!("preview: {result}");
-                self.record_result = Some(result);
-            }
-            return;
-        }
-        let stopped = stopped.unwrap_or_default();
+        let stopped = finished.stopped();
+        let path = finished.path;
         let Some(out) = rfd::FileDialog::new()
             .set_title(format!("{stopped}Save the recording"))
             .set_file_name("recording.mp4")
@@ -1200,7 +1190,7 @@ impl Preview {
         // Copy, then remove: the temporary folder may be on another drive.
         self.record_result = Some(
             match std::fs::copy(&path, &out).and_then(|_| std::fs::remove_file(&path)) {
-                Ok(()) => format!("{stopped}Saved {}, {length} long", out.display()),
+                Ok(()) => format!("{stopped}Saved {}, {} long", out.display(), finished.length),
                 Err(e) => format!("Couldn't save {}: {e}", out.display()),
             },
         );
@@ -1986,6 +1976,15 @@ impl ApplicationHandler<GpuSetup> for App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(preview) = &mut self.preview {
+            for thread in preview.finishing.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(preview) = self.preview.as_mut() else {
@@ -2064,20 +2063,6 @@ pub fn run(entries: Vec<catalog::Entry>) {
     let event_loop = EventLoop::with_user_event().build().expect("event loop");
     let app = App::new(event_loop.create_proxy(), start_options());
     event_loop.spawn_app(app);
-}
-
-/// A recording in progress: the output so far, in a temporary file until it's saved.
-#[cfg(not(target_arch = "wasm32"))]
-struct Recording {
-    encoder: video::Encoder,
-    path: std::path::PathBuf,
-    /// The frame size it was started at; ffmpeg needs every frame to be this size.
-    size: (u32, u32),
-    /// `--record`: `path` is where it stays, with no save prompt.
-    final_path: bool,
-    /// A frame went to the encoder, which takes one size.
-    written: bool,
-    started: Instant,
 }
 
 /// A second input for effects that read a layer: a video or webcam fitted to the frame, or
@@ -2224,7 +2209,7 @@ impl Preview {
             self.meter = Some(script::Meter::new(start.stats, start.stop));
         }
         if let Some(path) = &start.record {
-            self.start_recording(path.clone(), true);
+            self.use_recording(Recording::start(self.effects.size(), path.clone(), true));
             if let Some(message) = self.message.take() {
                 return Err(StartError::Status(message));
             }
@@ -2750,9 +2735,9 @@ impl Preview {
     /// that stops Record is gone. Asks where to keep the latter as Stop does.
     fn finish_recording_on_quit(&mut self) {
         let finish = self.reopening.outage.is_some()
-            || self.recording.as_ref().is_some_and(|r| r.final_path);
+            || self.recording.as_ref().is_some_and(|r| r.has_final_path());
         if finish && let Some(recording) = self.recording.take() {
-            self.finish_recording(recording, None);
+            self.finish_recording(recording);
         }
     }
 
@@ -2760,7 +2745,7 @@ impl Preview {
     /// nobody asked it to.
     fn finish_scripted_run(&mut self) {
         if let Some(recording) = self.recording.take() {
-            self.finish_recording(recording, None);
+            self.finish_recording(recording);
         }
         let unasked = self
             .reopening

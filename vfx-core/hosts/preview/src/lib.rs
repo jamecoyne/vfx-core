@@ -38,6 +38,8 @@ mod modulation;
 #[cfg(gpu_input)]
 mod planar;
 #[cfg(not(target_arch = "wasm32"))]
+mod recording;
+#[cfg(not(target_arch = "wasm32"))]
 mod script;
 #[cfg(windows)]
 mod spout;
