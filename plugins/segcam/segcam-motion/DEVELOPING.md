@@ -209,7 +209,10 @@ Each instance keeps its windows' pixels in a tile atlas on the GPU (`swarm_pass.
   (`tile_gate.rs`). The limit is the card's memory less 5 GiB, and at least 2 GiB.
 - A render short of room can empty the atlases of idle editor instances. They read their trail
   again on their next render.
-- After the trail gets shorter, the atlas keeps its layers for a while, then gives them back.
+- A live instance keeps its atlas after the trail gets shorter, because a new texture costs a slow
+  render. It gives layers back when another instance needs the room. In an editor the atlas shrinks
+  after a while.
+- A live atlas grows before it is full, a few layers a render.
 
 ### Detection and drawing
 
