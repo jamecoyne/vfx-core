@@ -897,6 +897,9 @@ impl IncrementalRenderer {
             // stream finds it too, in a frame that the check before the stream didn't reach.
             if frame == number && changed && self.whole_only {
                 forgotten = self.forget_unread(&frames_to_read);
+                // Frames between analyses are never read once they have passed, and nothing is made
+                // from them.
+                forgotten.retain(|f| f.rem_euclid(s.analysis_step.every) == 0);
                 self.changes_found_at = self.budgeted_render_count;
             }
             // A frame found unchanged with nothing left to work out needs no pixels, and
@@ -5407,6 +5410,41 @@ mod tests {
             frames.fill(still);
             let streamed = render_from(&mut state, &frames, 41, true, Some(BUDGET));
             assert!(streamed == fresh(&frames, 41));
+        }
+
+        /// Frame 3 is no analysis's input, so forgetting it leaves the windows of frame 4.
+        #[test]
+        fn edit_keeps_windows_beside_skipped_frame() {
+            let _lock = gpu_test_lock();
+            let s = RenderSettings {
+                analysis_step: AnalysisStep {
+                    every: 2,
+                    faces_every: 2,
+                },
+                ..settings()
+            };
+            let render = |state: &mut IncrementalRenderer, frames: &[Vec<Argb<u8>>], n: usize| {
+                let mut source = Steps {
+                    frames: &frames[..=n],
+                    fixed: false,
+                    budget: Some(BUDGET),
+                    exported: true,
+                };
+                let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+                let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+                state
+                    .render_frame(&s, &mut source, n + 1, n as i64, out)
+                    .unwrap();
+                pixels
+            };
+            let mut frames = moving_square(12);
+            let mut state = renderer();
+            for n in 0..=3 {
+                render(&mut state, &frames, n);
+            }
+            frames.reverse();
+            let edited = render(&mut state, &frames, 5);
+            assert!(edited == render(&mut renderer(), &frames, 5));
         }
 
         /// The trail still fills up from the In point, and takes all reads, when everything moving
