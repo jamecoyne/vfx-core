@@ -30,6 +30,8 @@ const MIRRORED: u32 = 2u;
 const LIVE_WINDOWS: u32 = 4u;
 // The composite holds Overlay or a matte, as the host stores it.
 const MARKS: u32 = 8u;
+// Windows show colour weighted by alpha. output_pass.wgsl has flag 16.
+const HIDDEN_COLOR: u32 = 32u;
 
 @group(0) @binding(0) var<uniform> g: Globals;
 // Tile and frame texels hold ARGB bytes: `.gba` is the colour, `.r` alpha.
@@ -152,12 +154,17 @@ fn window_color(v: Varyings, p: vec2<i32>) -> vec3<f32> {
     if local.y < g.title_height {
         return bar_at(v.bar, local);
     }
-    var color = vec3(0.0);
+    // Red, green, blue and alpha.
+    var pixel = vec4(0.0);
     let at = p - v.clipped.xy;
     if has(LIVE_WINDOWS) {
-        color = frame_at(p).rgb;
+        pixel = frame_at(p);
     } else if v.tile.w != 0 && all(at >= vec2(0)) && all(at < v.clipped.zw) {
-        color = textureLoad(tiles, v.tile.xy + at, v.tile.z, 0).gba;
+        pixel = textureLoad(tiles, v.tile.xy + at, v.tile.z, 0).gbar;
+    }
+    var color = pixel.rgb;
+    if has(HIDDEN_COLOR) {
+        color *= clamp(pixel.a, 0.0, 1.0);
     }
     if local.y == g.title_height {
         color *= g.edge_shade;

@@ -34,6 +34,7 @@ const MIRRORED: u32 = 2;
 const LIVE_WINDOWS: u32 = 4;
 const MARKS: u32 = 8;
 const MASKED: u32 = 16;
+const HIDDEN_COLOR: u32 = 32;
 
 #[derive(Debug)]
 pub enum DrawError {
@@ -2625,6 +2626,9 @@ impl SwarmPass {
         let mut flags = if s.straight_alpha { STRAIGHT } else { 0 };
         if s.mirror {
             flags |= MIRRORED;
+        }
+        if s.hidden_color {
+            flags |= HIDDEN_COLOR;
         }
         let marks_over_windows = match &layers {
             Layers::MarkedWindows(_, _, marks) => &marks.instances[..],

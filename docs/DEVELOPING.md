@@ -172,6 +172,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `Context`: `time`, `frame`, `scale`, `premultiplied` | vfx-core |
 | `Context::frame_rate` | vfx-core |
 | `Region`, `Processor`, `EffectChain`, `Frame`, `Readback` (`read_f32` returns a `ReadbackError` when the GPU doesn't answer or is lost) | vfx-core |
+| `Context::hidden_color`: transparent pixels may hold colour that isn't meant to be seen (After Effects, Premiere, unpremultiplied OpenFX clips) | vfx-core |
 | `ReadbackRing` reads small GPU results back through three mapped buffers. `newest_finished` is for live callers and never blocks. `wait` is for exports, native only. A result is at most two submissions old, and never older than one already returned. `ReadbackError`, `readback::Finished` | vfx-core |
 | `ReadbackRing<T, P>`: `submit_with` gives one submission a payload `P`, any value the caller picks. It comes back with the result, in the `payload` field of `readback::Finished` (and of segcam's `FinishedGrid`). A result that is never returned hands its payload to `take_expired`, and `forget_submitted` does that for every pending submission. `oldest_returnable` is gone | vfx-core |
 | `ReadbackRing::pending`: whether a submitted result may still be returned | vfx-core |

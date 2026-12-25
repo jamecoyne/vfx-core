@@ -572,6 +572,7 @@ fn render_gpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
                 frame: time.round() as i64,
                 scale: scale.map(|s| s as f32),
                 premultiplied: false,
+                hidden_color: false,
                 frame_rate: rate,
             },
             width: canvas.width() as u32,
@@ -1227,6 +1228,11 @@ fn render_cpu_effect(
         }),
         premultiplied: source_props
             .str_is(kOfxImageEffectPropPreMultiplication, kOfxImagePreMultiplied)?,
+        // The alpha of a clip marked opaque means nothing.
+        hidden_color: source_props.str_is(
+            kOfxImageEffectPropPreMultiplication,
+            kOfxImageUnPreMultiplied,
+        )?,
         frame_rate: rate,
     };
     let window = in_args

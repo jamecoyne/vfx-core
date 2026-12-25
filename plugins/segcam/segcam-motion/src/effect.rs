@@ -138,6 +138,7 @@ pub fn settings_from_params(p: &ParamValues, premultiplied: bool) -> RenderSetti
         boxes: p.bool("boxes"),
         labels: p.bool("labels"),
         straight_alpha: !premultiplied,
+        hidden_color: false,
         box_color: Color { r, g, b },
         trail_frames: p.int("trail"),
         max_tiles: p.int("max_tiles"),
@@ -263,6 +264,7 @@ impl CpuEffect for SegcamMotion {
         };
         let s = RenderSettings {
             analysis_step: AnalysisStep::for_frame_rate(ctx.frame_rate),
+            hidden_color: ctx.hidden_color,
             ..settings_from_params(params, ctx.premultiplied)
         };
         let mut renderer = self.renderer.lock();

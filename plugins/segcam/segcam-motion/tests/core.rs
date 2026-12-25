@@ -928,6 +928,7 @@ fn decayed_oldest_grid_yields_no_blobs() {
         width: 192,
         height: 108,
         pixels: vec![40; 192 * 108],
+        hidden: Vec::new(),
     };
     let mut history = vec![flat.clone(); RenderSettings::default().background_frames as usize];
     for y in 40..60 {

@@ -41,6 +41,7 @@ const USAGE: &str = "usage: segcam-motion WIDTH HEIGHT [options] < argb-frames >
   --mirror  --no-boxes  --no-labels
   --float                              (render in float, still raw 8-bit I/O)
   --straight-alpha                     (input and output use straight alpha)
+  --hidden-color                       (with it, weigh colour under transparent pixels)
 or: segcam-motion --cases, for test harnesses: runs a case for each line of stdin, tab
 separated: INPUT OUTPUT WIDTH HEIGHT [options]. Prints `case done CODE` after each.";
 
@@ -125,6 +126,7 @@ fn parse(args: &[String]) -> Option<(i32, i32, RenderSettings)> {
             "--fps" => s.analysis_step = AnalysisStep::for_frame_rate(Some(value()?.parse().ok()?)),
             "--max-tiles" => s.max_tiles = value()?.parse().ok()?,
             "--straight-alpha" => s.straight_alpha = true,
+            "--hidden-color" => s.hidden_color = true,
             "--mirror" => s.mirror = true,
             "--live-windows" => s.live_windows = true,
             "--swarm-overlay" => s.swarm_overlay = true,

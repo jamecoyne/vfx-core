@@ -34,7 +34,7 @@ use crate::output_pass::Marks;
 use crate::pixel::{Argb, Channel, Depth, View, ViewMut};
 use crate::render::{
     AnalysisStep, DetectionMode, FaceParts, OutputMode, Pile, PileEntry, RenderSettings,
-    SwarmBackground, downsample, frame_tiles, history_frames, previous_frames_needed,
+    SwarmBackground, frame_tiles, history_frames, previous_frames_needed,
 };
 use crate::swarm::{self, SwarmMetrics, Tile};
 use crate::swarm_pass::{DrawError, DrawFrame, Layers};
@@ -56,6 +56,7 @@ struct HistoryFormat {
     height: i32,
     channel_bytes: usize,
     grid_width: i32,
+    hidden_color: bool,
 }
 
 /// Settings a frame's segments depend on, besides the grids.
@@ -587,6 +588,7 @@ impl IncrementalRenderer {
             height: h,
             channel_bytes: size_of::<C>(),
             grid_width: s.grid_width,
+            hidden_color: s.hidden_color,
         };
         if self.history_format != Some(history_format) {
             self.clear_history();
@@ -1276,7 +1278,7 @@ impl IncrementalRenderer {
                 self.invalidate_frame(plan, frame);
             }
             let kept = self.kept.entry(frame).or_default();
-            kept.record.grid = Some(downsample(v, plan.s.grid_width));
+            kept.record.grid = Some(plan.s.luma_grid(v));
             kept.read = Some(read);
         }
     }
@@ -2062,7 +2064,7 @@ impl Analyser {
                 // faces, however long they take.
                 motion
                     .blobs
-                    .extend(crate::faces::find(view, s.faces, cells));
+                    .extend(crate::faces::find(view, s.faces, cells, s.hidden_color));
             }
         }
         motion
@@ -6909,7 +6911,7 @@ mod tests {
         ) -> Vec<Argb<u8>> {
             let s = at_120();
             let frames = crossing();
-            let grid = |f: usize| downsample(&View::from_pixels(&frames[f], W, H), s.grid_width);
+            let grid = |f: usize| s.luma_grid(&View::from_pixels(&frames[f], W, H));
             let background: Vec<LumaGrid> = background.iter().map(|&f| grid(f)).collect();
             let blobs = motion::detect_motion(&background, &grid(frame), &s.motion).blobs;
             assert!(!blobs.is_empty(), "nothing moved");

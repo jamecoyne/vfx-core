@@ -152,6 +152,9 @@ pub struct RenderSettings {
     pub labels: bool,
     /// The host's pixels are straight, so a matte touches alpha only.
     pub straight_alpha: bool,
+    /// Transparent pixels of the host's straight frames may hold colour that isn't meant to be
+    /// seen. Detection and the swarm's windows weigh colour by alpha then.
+    pub hidden_color: bool,
     pub box_color: Color,
     /// Swarm: how many frames back tiles are spawned from. Within them a window stays until
     /// `max_tiles` newer ones push it out, as in segcam 1.1.
@@ -181,6 +184,7 @@ impl Default for RenderSettings {
             boxes: true,
             labels: true,
             straight_alpha: false,
+            hidden_color: false,
             box_color: Color {
                 r: 0.25,
                 g: 1.0,
@@ -197,6 +201,15 @@ impl Default for RenderSettings {
 }
 
 impl RenderSettings {
+    /// The luma grid of `frame` that segments are found on.
+    pub(crate) fn luma_grid<C: Channel>(&self, frame: &View<C>) -> LumaGrid {
+        if self.hidden_color {
+            downsample_visible(frame, self.grid_width)
+        } else {
+            downsample(frame, self.grid_width)
+        }
+    }
+
     /// segcam 1.1's look, for comparing with the app: Swarm of motion and every face part, the
     /// longest trail so windows go by count, analysing as 1.1 does at the clip's `frame_rate`.
     pub fn segcam_1_1_preset(frame_rate: Option<f64>) -> Self {
@@ -258,17 +271,61 @@ pub(crate) fn window_title(blob: &Blob, frame: i64, index: usize) -> String {
 /// Box-averages a frame down to `target_width` columns, preserving aspect: the same four
 /// samples per cell segcam takes, Rec.601 luma.
 pub fn downsample<C: Channel>(v: &View<C>, target_width: i32) -> LumaGrid {
+    let mut pixels = Vec::new();
+    let (width, height) = for_each_cell(v, target_width, |samples| {
+        pixels.push(mean_byte(samples.map(luma)));
+    });
+    LumaGrid {
+        width,
+        height,
+        pixels,
+        hidden: Vec::new(),
+    }
+}
+
+/// [`downsample`] of a straight frame's visible colour: luma is weighted by alpha, and cells
+/// whose four samples are all transparent are marked hidden.
+fn downsample_visible<C: Channel>(v: &View<C>, target_width: i32) -> LumaGrid {
+    let (mut pixels, mut hidden) = (Vec::new(), Vec::new());
+    let (width, height) = for_each_cell(v, target_width, |samples| {
+        let alphas = samples.map(|p| p.alpha.to_unit().clamp(0.0, 1.0));
+        let weighted = std::array::from_fn(|i| luma(samples[i]) * alphas[i]);
+        pixels.push(mean_byte(weighted));
+        hidden.push(alphas == [0.0; 4]);
+    });
+    if !hidden.contains(&true) {
+        hidden.clear();
+    }
+    LumaGrid {
+        width,
+        height,
+        pixels,
+        hidden,
+    }
+}
+
+/// Rec.601 luma from 0 to 255.
+fn luma<C: Channel>(p: &Argb<C>) -> f32 {
+    255.0 * (0.114 * p.blue.to_unit() + 0.587 * p.green.to_unit() + 0.299 * p.red.to_unit())
+}
+
+fn mean_byte([a, b, c, d]: [f32; 4]) -> u8 {
+    ((a + b + c + d) / 4.0).clamp(0.0, 255.0) as u8
+}
+
+/// Calls `cell` with the four samples of each cell of `v`'s grid, row by row, and returns the
+/// grid's width and height, 0 where it has no cells.
+fn for_each_cell<C: Channel>(
+    v: &View<C>,
+    target_width: i32,
+    mut cell: impl FnMut([&Argb<C>; 4]),
+) -> (i32, i32) {
     if v.is_empty() || target_width <= 0 {
-        return LumaGrid::default();
+        return (0, 0);
     }
     let (src_w, src_h) = (v.width, v.height);
     let gw = target_width.min(src_w);
     let gh = 1.max((f64::from(gw) * f64::from(src_h) / f64::from(src_w)).round() as i32);
-    let mut pixels = vec![0u8; (gw * gh) as usize];
-
-    let luma = |p: &Argb<C>| {
-        255.0 * (0.114 * p.blue.to_unit() + 0.587 * p.green.to_unit() + 0.299 * p.red.to_unit())
-    };
     let scale = |i: i32, n: i32, d: i32| (i64::from(i) * i64::from(n) / i64::from(d)) as i32;
 
     for gy in 0..gh {
@@ -281,15 +338,10 @@ pub fn downsample<C: Channel>(v: &View<C>, target_width: i32) -> LumaGrid {
             let x1 = (x0 + 1).max(scale(gx + 1, src_w, gw));
             let xb = (src_w - 1).min((x0 + x1) / 2) as usize;
             let x0 = x0 as usize;
-            let acc = luma(&row_a[x0]) + luma(&row_a[xb]) + luma(&row_b[x0]) + luma(&row_b[xb]);
-            pixels[(gy * gw + gx) as usize] = (acc / 4.0).clamp(0.0, 255.0) as u8;
+            cell([&row_a[x0], &row_a[xb], &row_b[x0], &row_b[xb]]);
         }
     }
-    LumaGrid {
-        width: gw,
-        height: gh,
-        pixels,
-    }
+    (gw, gh)
 }
 
 /// A rect in output pixels with a top-left origin.

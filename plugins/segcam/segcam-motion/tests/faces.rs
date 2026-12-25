@@ -335,6 +335,26 @@ fn boxes_every(
     out
 }
 
+/// A face under an After Effects mask isn't found, though its colour is still in the frame.
+#[test]
+#[ignore = "needs SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
+fn masked_face_is_not_found() {
+    let visible = frame(&portrait(), 160, 90, None);
+    let mut masked = visible.clone();
+    masked.iter_mut().for_each(|p| p.alpha = 0);
+    let cells = 192 * 108;
+    let parts = FaceParts {
+        face: true,
+        body: true,
+        ..FaceParts::default()
+    };
+    let find = |pixels: &[Argb<u8>]| {
+        segcam_motion::faces::find(&View::from_pixels(pixels, W, H), parts, cells, true)
+    };
+    assert!(!find(&visible).is_empty(), "the portrait has no face");
+    assert!(find(&masked).is_empty());
+}
+
 /// An odd frame draws its reused faces itself only on a trail of one frame.
 #[test]
 #[ignore = "needs SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]

@@ -33,13 +33,15 @@ static void motion_only(OfxImageEffectHandle e) {
     set_param(e, "eyes", 0, 0);
     set_param(e, "mouth", 0, 0);
 }
+/* The source clip's alpha, by the number the cases give: straight, premultiplied, opaque. */
+static const char *const PREMULTIPLICATION[]={kOfxImageUnPreMultiplied,kOfxImagePreMultiplied,kOfxImageOpaque};
 static OfxImageEffectHandle instance(int mode, int premult) {
     OfxImageEffectHandle e = make_instance_with(kOfxImageEffectContextFilter, motion_only);
     set_param(e, "output", mode, 0);
     ClipRec *src = clip_find(e, "Source");
     setDouble(src->props, kOfxImageEffectPropFrameRange, 0, 0);
     setDouble(src->props, kOfxImageEffectPropFrameRange, 1, 31);
-    setString(src->props, kOfxImageEffectPropPreMultiplication, 0, premult ? kOfxImagePreMultiplied : kOfxImageUnPreMultiplied);
+    setString(src->props, kOfxImageEffectPropPreMultiplication, 0, PREMULTIPLICATION[premult]);
     if (!as_resolve) {
         CHECK(find(e->props, kOfxImageEffectPropTemporalClipAccess, 0)->i[0] == 1, "effect temporal disabled");
         CHECK(find(src->props, kOfxImageEffectPropTemporalClipAccess, 0)->i[0] == 1, "clip temporal disabled");
@@ -374,7 +376,7 @@ static int stream(char **argv) {
     if (!in || !out) return 2;
     for(int t=0;t<32;t++) {
         history[t]=img_new(0,0,320,180,depth); history[t].top_down=top;
-        history[t].premultiplied=premult;
+        history[t].premultiplied=premult==1;
         for(int y=179;y>=0;y--) for(int x=0;x<320;x++) {
             unsigned char argb[4]; if(fread(argb,1,4,in)!=4) return 2;
             float *p=at(&history[t],x,y);
@@ -385,7 +387,7 @@ static int stream(char **argv) {
         history_props[t]=image_props(&history[t]);
     }
     fclose(in);
-    output=img_new(0,0,320,180,depth); output.top_down=top; output.premultiplied=premult; output_props=image_props(&output);
+    output=img_new(0,0,320,180,depth); output.top_down=top; output.premultiplied=premult==1; output_props=image_props(&output);
     temporal_image=temporal;
     int frames[32], count=32;
     for(int t=0;t<32;t++) frames[t]=order==1?31-t:t;
@@ -439,7 +441,7 @@ static int stream(char **argv) {
         /* The plugin renders the frame that meets a removal twice, reading its frames again. */
         int most=((t<back?t:back)+1)*(removal_at==t?2:1);
         CHECK(images_out==0,"image leak"); CHECK(reads<=most,"read %d frames at %d",reads,t);
-        output.premultiplied=0; load(&output); output.premultiplied=premult;
+        output.premultiplied=0; load(&output); output.premultiplied=premult==1;
         unsigned char *frame=rendered[t];
         for(int y=179;y>=0;y--) for(int x=0;x<320;x++) {
             float *p=at(&output,x,y); int order4[4]={3,0,1,2};

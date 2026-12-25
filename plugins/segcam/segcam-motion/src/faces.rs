@@ -5,7 +5,7 @@ use vfx_core::Reading;
 
 use crate::motion::{Blob, SegmentKind};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::pixel::Argb;
+use crate::pixel::{Argb, weigh_color};
 use crate::pixel::{Channel, View};
 use crate::render::FaceParts;
 
@@ -1191,9 +1191,17 @@ pub use crate::web_faces::{hold_load, ready, runs_on, start};
 
 /// The `parts` in `frame`, each face and then its parts, then the bodies. `cells` is the luma
 /// grid's cell count, which blob sizes are measured in. Waits for the models to load: a live
-/// render checks [`ready`] first and draws without faces until then.
+/// render checks [`ready`] first and draws without faces until then. With `hidden_color` the
+/// models see colour weighted by alpha ([`RenderSettings::hidden_color`]).
+///
+/// [`RenderSettings::hidden_color`]: crate::RenderSettings::hidden_color
 #[cfg(not(target_arch = "wasm32"))]
-pub fn find<C: Channel>(frame: &View<C>, parts: FaceParts, cells: usize) -> Vec<Blob> {
+pub fn find<C: Channel>(
+    frame: &View<C>,
+    parts: FaceParts,
+    cells: usize,
+    hidden_color: bool,
+) -> Vec<Blob> {
     if !parts.any() {
         return Vec::new();
     }
@@ -1202,6 +1210,11 @@ pub fn find<C: Channel>(frame: &View<C>, parts: FaceParts, cells: usize) -> Vec<
     let mut pixels = Vec::with_capacity((frame.width.max(0) * frame.height.max(0)) as usize);
     for y in 0..frame.height {
         pixels.extend_from_slice(frame.row(y));
+    }
+    if hidden_color {
+        for p in &mut pixels {
+            *p = weigh_color(*p);
+        }
     }
     let image = packed_image(&pixels, frame.width, frame.height);
     find_in(&image, parts, cells).blobs
@@ -1440,7 +1453,12 @@ pub(crate) fn blobs(segments: &[segcam_face::Segment], cells: usize) -> Vec<Blob
 
 /// A page can't wait for the models, and only a render that isn't live would ask it to.
 #[cfg(target_arch = "wasm32")]
-pub fn find<C: Channel>(_frame: &View<C>, _parts: FaceParts, _cells: usize) -> Vec<Blob> {
+pub fn find<C: Channel>(
+    _frame: &View<C>,
+    _parts: FaceParts,
+    _cells: usize,
+    _hidden_color: bool,
+) -> Vec<Blob> {
     Vec::new()
 }
 

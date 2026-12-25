@@ -269,6 +269,7 @@ impl GridTarget {
             width: width as i32,
             height: height as i32,
             pixels,
+            hidden: Vec::new(),
         }
     }
 }

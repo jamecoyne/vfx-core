@@ -268,7 +268,8 @@ Overlay and Box matte match byte for byte, at sizes up to 1920x1080 and with non
 when the C++ is built with `-ffp-contract=off`. Every output draws on the GPU and holds to the stored
 references (`tests/gpu.rs`). The GPU computes Motion matte's soft edges in 32-bit float, so a few of
 those pixels can be one level apart from the C++, and so can Swarm's. The CLI's `--straight-alpha`
-selects the straight alpha convention and `--float` renders the same 8 bit stream with the float
+selects the straight alpha convention, `--hidden-color` treats colour under transparent pixels as
+masked, as After Effects renders do, and `--float` renders the same 8 bit stream with the float
 core, for the host comparisons.
 
 Two options aren't in the C++ CLI. `--preset 1.1` renders segcam 1.1's look (the benchmark's "1.1
@@ -317,9 +318,16 @@ and straight and premultiplied alpha, each rendered forwards, backwards, shuffle
 comparisons (`--quick`: the 48 at 8 bits). High depth outputs are compared after rounding to 8 bit
 levels; this is not a native 16 bit or HDR precision check.
 
+Six more comparisons use a clip whose left half is transparent with colour under it. On an
+unpremultiplied clip none of that colour may show. On a clip marked opaque it counts as visible.
+
 The OpenFX target declares temporal access, except in DaVinci Resolve, where playback needs it off.
 RGBA images are converted to top down ARGB, with either sign of row stride; 8 bit renders in u8, 16
 bit (white 65535) and float render in float. The host's alpha convention is kept.
+
+After Effects, Premiere and unpremultiplied OpenFX clips can hold colour under transparent pixels,
+such as footage under a mask (`Context::hidden_color`). segcam finds nothing in it. Windows stay
+solid and show transparent parts black.
 
 ### Resolume (FFGL)
 
