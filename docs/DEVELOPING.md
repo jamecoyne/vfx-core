@@ -427,13 +427,13 @@ conversions. Each host also has a harness that runs the effects:
 - OpenFX. `vfx-core/wrappers/ofx/minihost/run.sh` loads VFX Preview into a small C host built on
   the real OpenFX headers and checks pixels, depths, row order, premultiplication, render scale,
   and regions of definition and interest. `plugins/segcam/segcam-motion/ofx-tests/run.sh` renders
-  segcam through the same host at every depth, row order and alpha convention, and compares 36
-  sequences with its CLI. Both run in CI on macOS and Windows (from Git Bash, with `CC` and
-  `OFX_INCLUDE` set).
+  segcam through the same host at every depth, row order and alpha convention, and compares the
+  output with its CLI. It also quits or unloads the plugin while it is busy, on Windows. Both run in
+  CI on macOS and Windows (from Git Bash, with `CC` and `OFX_INCLUDE` set).
 - FFGL. `vfx-core/wrappers/ffgl/minihost/run.sh` does the same for FFGL with a headless OpenGL
   context, checking metadata, pixels, padded textures, the GL state left behind, and frame times.
   `EFFECT=<crate>` checks another effect. `plugins/segcam/segcam-motion/ffgl-tests/run.sh` adds
-  segcam's cases and compares 960 frames with its CLI. `FFGL_MINIHOST_SOFTWARE=1` uses Apple's
+  segcam's cases and compares its frames with the CLI's. `FFGL_MINIHOST_SOFTWARE=1` uses Apple's
   software renderer, as the macOS CI runners do, and `VFX_FFGL_PATH=ram` forces the RAM path.
 
 ## Design notes

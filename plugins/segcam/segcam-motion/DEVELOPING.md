@@ -268,6 +268,10 @@ ffmpeg -i in.mov -vf scale=960:540 -f rawvideo -pix_fmt argb - |
   ffmpeg -f rawvideo -pix_fmt argb -s 960x540 -r 30 -i - -pix_fmt yuv420p out.mp4
 ```
 
+The host harnesses run the CLI as `segcam-motion --cases`, which reads one sequence per line from
+stdin, so many sequences share one GPU device. Tests that draw share one device too, and hold
+`gpu::gpu_test_lock` while they do.
+
 Overlay and Box matte match byte for byte, at sizes up to 1920x1080 and with non default options,
 when the C++ is built with `-ffp-contract=off`. Every output draws on the GPU and holds to the stored
 references (`tests/gpu.rs`). The GPU computes Motion matte's soft edges in 32-bit float, so a few of
@@ -325,6 +329,9 @@ levels; this is not a native 16 bit or HDR precision check.
 Six more comparisons use a clip whose left half is transparent with colour under it. On an
 unpremultiplied clip none of that colour may show. On a clip marked opaque it counts as visible.
 
+On Windows the script also removes the D3D12 device in the middle of a run, and quits or unloads the
+plugin while the face models load.
+
 The OpenFX target declares temporal access, except in DaVinci Resolve, where playback needs it off.
 RGBA images are converted to top down ARGB, with either sign of row stride; 8 bit renders in u8, 16
 bit (white 65535) and float render in float. The host's alpha convention is kept.
@@ -341,10 +348,10 @@ solid and show transparent parts black.
 
 runs the shared FFGL mini host's checks (metadata, padded textures, GL state, the current Windows
 context) with segcam's own cases. It times all four modes at 720p and 1080p after filling the
-history. Then it sends thirty two 48 frame moving object sequences through the plugin and the CLI.
+history. Then it sends 48 frame moving object sequences through the plugin and the CLI.
 They cover exact and padded allocations, partial and zero alpha, non default settings, backwards
-time and resize. Three of them hand each picture over twice, one of those across a rewind and one
-after a resize. The outputs must match byte for byte after converting the CLI's straight ARGB to
+time and resize. Some hand each picture over twice, also across a rewind and after a resize.
+The outputs must match byte for byte after converting the CLI's straight ARGB to
 FFGL's premultiplied ARGB.
 
 That holds for frames through RAM (`VFX_FFGL_PATH=ram`). It holds for a texture input too, with
@@ -366,7 +373,10 @@ through, and every other repeat must still be kept or rendered again.
 `segcam` skips the frame time benchmark; `segcam-timing` runs only that benchmark; `--work-dir PATH`
 after the case selects where the temporary raw files go. `FFGL_MINIHOST_SOFTWARE=1` selects Apple's
 software GL renderer, as on macOS CI. On Windows, run from Git Bash with `CC` set. `--quick` before
-the case sends only the default settings through each mode (8 of the 32 sequences), for iterating.
+the case sends only the default settings through each mode, for iterating.
+
+On Windows it also reopens a lost device, repeats frame sizes, and deinitialises the plugin while it
+is busy.
 
 FFGL expresses Box color as consecutive Box red, Box green and Box blue parameters. Host time running
 backwards, or a size change, starts the history over. More Background or Trail frames take time to
