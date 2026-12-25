@@ -168,7 +168,7 @@ On the next device:
   reads the trail's frames again and cuts their tiles, and its first frame draws the whole trail.
   Past Resolve's memory limit the trail starts short and fills up again. A live host can't hand earlier frames over again, so its trail fills from new frames.
 - segcam builds its pipelines with the core's `DeviceBuild`, on a thread of its own. A build that
-  fails is not retried on that device.
+  fails is tried again on that device after 5 s.
 
 When the slot reopens:
 

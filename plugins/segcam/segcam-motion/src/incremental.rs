@@ -569,15 +569,22 @@ impl IncrementalRenderer {
             return self.render_beside_others(s, texture, source, count, number, out);
         }
         let slow_run = self.slow_run;
-        self.render_once(s, texture, source, count, number, out)?;
+        let mut rendered = self.render_once(s, texture, source, count, number, out);
         // A frame that changed since the last render may uncover windows whose room went, after
         // this render chose the frames to read. The second render cuts them again.
-        if exact && self.atlas.shows_freed() {
+        if exact && rendered.is_ok() && self.atlas.shows_freed() {
             // Drawing the frame again is no new render of the run.
             self.slow_run = slow_run;
-            self.render_once(s, texture, source, count, number, out)?;
+            rendered = self.render_once(s, texture, source, count, number, out);
         }
-        Ok(())
+        // One that failed before its submit would keep the atlas from other instances for as long
+        // as this one is stopped.
+        if rendered.is_err()
+            && let Some(drawer) = &self.drawer
+        {
+            drawer.end_render();
+        }
+        rendered
     }
 
     /// [`Self::render`] for a host that renders many frames at once. It waits until the GPU has
@@ -1081,6 +1088,8 @@ impl IncrementalRenderer {
         // Overlay, the mattes, the source backdrop and live windows show the newest frame.
         let shows_frame = !swarm || s.swarm_background == SwarmBackground::Source || s.live_windows;
         let current = shows_frame.then(|| analysed_frames.current(frame, number));
+        // Neither tiles nor faces may come from a copy the GPU refused.
+        drawer.check_device_faults()?;
         let waited = self.wait_for_own_grid(analyses, submitted)?;
         let analysed_frames = self.analysed_frames.as_mut().expect("made above");
         let finished = match waited {
@@ -1296,8 +1305,8 @@ impl IncrementalRenderer {
             Err(vfx_core::device::NoDevice::Opening | vfx_core::device::NoDevice::Lost(_)) => true,
             // The report says why the slot has no device, for instance when an adapter
             // override found none, so the user who set it sees why it didn't take. A failed
-            // open waits for the slot's retry. A failed pipeline build is not retried on
-            // that device.
+            // open waits for the slot's retry, and a failed pipeline build for the
+            // [`vfx_core::device::DeviceBuild`]'s.
             #[cfg(not(target_arch = "wasm32"))]
             Err(why) => {
                 let message = why.to_string();
@@ -1718,7 +1727,8 @@ impl IncrementalRenderer {
         self.last_texture_frame == Some(plan.number)
     }
 
-    /// Logs a failed draw once for each message and drops the drawer after a lost device.
+    /// Logs a failed draw once for each message. It drops the drawer after a lost device, and after
+    /// a GPU error the textures the next render can make again, since a refused one stays refused.
     /// While there is no device, the report keeps why the slot has none.
     fn note_draw_failure(&mut self, drawn: &Result<(), RenderError>) {
         let Err(error) = drawn else {
@@ -1732,8 +1742,25 @@ impl IncrementalRenderer {
             eprintln!("segcam Motion: the GPU failed: {message}");
             self.last_reported_fault = Some(message);
         }
-        if matches!(error, RenderError::DeviceLost) {
-            self.device_lost();
+        match error {
+            RenderError::DeviceLost => self.device_lost(),
+            RenderError::OutOfMemory | RenderError::Gpu(_) | RenderError::Internal(_) => {
+                self.drop_canvas_textures();
+            }
+            _ => {}
+        }
+    }
+
+    /// Drops the textures and buffers made for the canvas and the live frames' copies. The trail
+    /// stays, except on a drawer that never drew ([`Drawer::drop_canvas_textures`]).
+    fn drop_canvas_textures(&mut self) {
+        if let Some(analysed_frames) = &mut self.analysed_frames {
+            analysed_frames.drop_textures();
+        }
+        if let Some(drawer) = &mut self.drawer
+            && drawer.drop_canvas_textures()
+        {
+            self.atlas = AtlasPlacements::default();
         }
     }
 
@@ -3500,6 +3527,16 @@ mod tests {
                 s: &RenderSettings,
                 frame: Option<&[Argb<u8>]>,
             ) {
+                self.try_render(state, s, frame).expect("a render");
+            }
+
+            /// Like [`Self::render`], but it returns the render's error.
+            pub(super) fn try_render(
+                &mut self,
+                state: &mut IncrementalRenderer,
+                s: &RenderSettings,
+                frame: Option<&[Argb<u8>]>,
+            ) -> Result<(), RenderError> {
                 if let Some(pixels) = frame {
                     let before = crate::previous_frames_needed(s) as usize;
                     self.history
@@ -3523,8 +3560,7 @@ mod tests {
                 };
                 let (w, h) = self.size;
                 let view = &mut ViewMut::from_pixels(&mut self.canvas, w, h);
-                (state.render(s, Some(texture), &mut self.history, count, number, view))
-                    .expect("a render");
+                state.render(s, Some(texture), &mut self.history, count, number, view)
             }
         }
 
@@ -5906,6 +5942,131 @@ mod tests {
         assert!(!state.atlas.cut.contains(&7), "the faulted frame stays cut");
         render(&mut state, &frames, 7);
         assert!(state.atlas.frames.contains_key(&7), "frame 7 has no tiles");
+    }
+
+    /// A texture the GPU refuses fails one render, and the renders after it make it again.
+    mod refused_texture {
+        use super::*;
+
+        /// Renders frame `n` of [`crossing`] with settings `s`.
+        fn try_render(
+            state: &mut IncrementalRenderer,
+            s: &RenderSettings,
+            n: usize,
+        ) -> Result<Vec<Argb<u8>>, RenderError> {
+            let frames = crossing();
+            let mut out = vec![Argb::default(); (W * H) as usize];
+            let view = &mut ViewMut::from_pixels(&mut out, W, H);
+            state.render_frame(s, &mut Frames(&frames[..=n]), n + 1, n as i64, view)?;
+            Ok(out)
+        }
+
+        /// Refuses each of `labels` in turn in frame 7, and compares the frames after it with a
+        /// renderer the GPU refused nothing.
+        fn recovers(s: &RenderSettings, labels: &[&'static str]) {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = unshared_device();
+            for label in labels {
+                let mut state = on_device(slot_context, &dev);
+                let mut other = on_device(slot_context, &dev);
+                for n in 0..7 {
+                    try_render(&mut state, s, n).expect("a render");
+                }
+                state.drawer.as_mut().unwrap().refuse_texture(label);
+                let refused = try_render(&mut state, s, 7);
+                assert!(refused.is_err(), "{label} wasn't made");
+                for n in 7..14 {
+                    let expected = try_render(&mut other, s, n).expect("a render");
+                    let drawn = try_render(&mut state, s, n);
+                    let drawn = drawn.unwrap_or_else(|e| panic!("{label}, frame {n}: {e}"));
+                    assert!(drawn == expected, "{label}, frame {n} differs");
+                }
+            }
+        }
+
+        #[test]
+        fn swarm_recovers() {
+            let s = RenderSettings {
+                swarm_background: SwarmBackground::Source,
+                ..swarm_settings()
+            };
+            recovers(
+                &s,
+                &[
+                    "segcam swarm pass composed",
+                    "segcam swarm pass depth_buffer",
+                    "segcam swarm pass packed",
+                    "segcam swarm pass frame",
+                    "segcam tile cut frame",
+                ],
+            );
+        }
+
+        #[test]
+        fn matte_recovers() {
+            let s = RenderSettings {
+                mode: OutputMode::Matte,
+                ..swarm_settings()
+            };
+            recovers(&s, &["segcam motion mask", "segcam motion mask samples"]);
+        }
+
+        #[test]
+        fn first_atlas_recovers() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = unshared_device();
+            let mut state = on_device(slot_context, &dev);
+            state.drawer.as_mut().unwrap().refuse_atlas();
+            let s = swarm_settings();
+            assert!(try_render(&mut state, &s, 7).is_err(), "nothing used it");
+            for n in 7..14 {
+                try_render(&mut state, &s, n).unwrap_or_else(|e| panic!("frame {n}: {e}"));
+            }
+        }
+
+        /// A live render copies a frame it analyses for its tiles, and a frame between analyses
+        /// for the backdrop. Either copy is refused.
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn frame_copy_recovers() {
+            let _lock = gpu_test_lock();
+            let mut renders = texture_faces::TextureRenders::new((W, H));
+            let s = RenderSettings {
+                swarm_background: SwarmBackground::Source,
+                analysis_step: AnalysisStep {
+                    every: 2,
+                    ..AnalysisStep::EVERY_FRAME
+                },
+                ..swarm_settings()
+            };
+            let frames = crossing();
+            for refused in [1, 2] {
+                let mut state = IncrementalRenderer::default();
+                renders.restart();
+                for (n, frame) in frames.iter().enumerate() {
+                    if n == refused {
+                        let analysed = state.analysed_frames.as_mut().expect("a texture render");
+                        analysed.drop_textures();
+                        analysed.refuse_next_copy();
+                    }
+                    let rendered = renders.try_render(&mut state, &s, Some(frame));
+                    assert_eq!(rendered.is_err(), n == refused, "frame {n}: {rendered:?}");
+                }
+            }
+        }
+
+        /// A clip that stops after a failed render still gives its atlas to another one.
+        #[test]
+        fn failed_render_ends() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = unshared_device();
+            let mut state = on_device(slot_context, &dev);
+            let frames = crossing();
+            render(&mut state, &frames, 6);
+            assert!(render_faulting(&mut state, &dev, &frames, 7).is_err());
+            let drawer = state.drawer.as_ref().unwrap();
+            assert!(!drawer.rendering(), "the render never ended");
+        }
     }
 
     /// Renders `crossing()` on the GPU while frame 7's readback times out. Returns frame 7's

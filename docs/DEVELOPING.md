@@ -136,7 +136,9 @@ In a render:
 - A live render calls `try_wait`. It never blocks. It returns `NoDevice::Opening` while the build
   runs, and the `Arc<Pipelines>` once it is done.
 - An export calls `wait`, which blocks until the build is done.
-- A build that fails returns `NoDevice::Unusable` with its error. It is not retried on that device.
+- A build that fails returns `NoDevice::Unusable` with its error. It is retried after 5 s if the
+  device reported the error, which another effect or a full card may have caused. If the build
+  itself returned the error, it is not retried on that device.
 
 What an instance keeps on the device, such as textures and buffers, goes in
 `PIPELINES.user_with(state, release, on_last)`. `lock` gives access to it.

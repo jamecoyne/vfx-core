@@ -472,6 +472,41 @@ impl Drawer {
         tiles_lost
     }
 
+    /// See [`SwarmPass::end_render`].
+    pub(crate) fn end_render(&self) {
+        self.pass.end_render();
+    }
+
+    /// Drops the textures and buffers made for the canvas, one of which the GPU may have refused.
+    /// The next draw makes them again. The atlases stay, except on a drawer that never drew, whose
+    /// first atlas may be refused too. Returns whether the atlases went.
+    #[must_use]
+    pub(crate) fn drop_canvas_textures(&mut self) -> bool {
+        let never_drew = self.drawn == 0;
+        if never_drew {
+            self.pass = SwarmPass::new(self.dev.swarm.clone());
+        } else {
+            self.pass.drop_canvas_textures();
+        }
+        never_drew
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_texture(&mut self, label: &'static str) {
+        self.pass.refuse_texture(label);
+    }
+
+    /// Whether a render began and didn't end.
+    #[cfg(test)]
+    pub(crate) fn rendering(&self) -> bool {
+        self.pass.rendering()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_atlas(&mut self) {
+        self.pass.refuse_atlas();
+    }
+
     /// See [`SwarmPass::enter_gate`].
     pub(crate) fn enter_gate(&mut self, entry: Entry) {
         self.pass.enter_gate(entry);
@@ -664,8 +699,9 @@ impl Drawer {
     ) -> Result<(), RenderError> {
         self.check_device_faults()?;
         let drawn = self.pass.draw(out, layers, frame, s, shadow);
-        drawn.map_err(|e| self.draw_failure(e))?;
+        // A refused readback buffer fails the map too, and the device's error says why.
         self.check_device_faults()?;
+        drawn.map_err(|e| self.draw_failure(e))?;
         self.drawn += 1;
         Ok(())
     }

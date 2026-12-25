@@ -301,6 +301,12 @@ impl<P> GridReadback<P> {
         Self { pass, ring }
     }
 
+    /// Drops every grid on its way and the textures and buffers kept for later ones. The indices
+    /// start over.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(Arc::clone(&self.pass));
+    }
+
     /// Like [`GridReadback::submit`], with a payload for this grid. `payload` runs only when a
     /// readback slot is free. Its value comes back with the grid, or from
     /// [`Self::take_expired`].

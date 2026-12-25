@@ -1965,6 +1965,9 @@ pub struct SwarmPass {
     /// Makes the next readback time out, for tests.
     #[cfg(test)]
     time_out_next_readback: bool,
+    /// The label of the canvas texture that comes back refused the next time it's made.
+    #[cfg(test)]
+    refused_texture: std::cell::Cell<Option<&'static str>>,
 }
 
 impl SwarmPass {
@@ -2071,6 +2074,8 @@ impl SwarmPass {
             readback_timeout: Duration::from_secs(1),
             #[cfg(test)]
             time_out_next_readback: false,
+            #[cfg(test)]
+            refused_texture: Default::default(),
             shared,
         }
     }
@@ -2156,10 +2161,46 @@ impl SwarmPass {
         std::mem::take(&mut atlases.tiles_lost)
     }
 
-    fn end_render(&self) {
+    /// Ends the render [`Self::begin_render`] started. A submit does it too, so only a render that
+    /// failed before its submit has to.
+    pub(crate) fn end_render(&self) {
         let mut atlases = lock(&self.atlases);
         atlases.rendering = false;
         atlases.last_render = Instant::now();
+    }
+
+    /// Drops the textures and buffers the next draw makes again: those for the canvas, the frame,
+    /// the masks, the shadow's corner and the instances.
+    pub(crate) fn drop_canvas_textures(&mut self) {
+        self.targets = None;
+        self.frame = None;
+        self.cut_frame = None;
+        (self.mask, self.mask_samples) = (None, None);
+        self.corner = None;
+        self.instances = None;
+    }
+
+    /// Drops the canvas's textures and makes the next one labelled `label` come back refused.
+    #[cfg(test)]
+    pub(crate) fn refuse_texture(&mut self, label: &'static str) {
+        self.drop_canvas_textures();
+        self.refused_texture.set(Some(label));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rendering(&self) -> bool {
+        lock(&self.atlases).rendering
+    }
+
+    /// Puts a texture the GPU refused in the tile atlas's place.
+    #[cfg(test)]
+    pub(crate) fn refuse_atlas(&mut self) {
+        let tiles = &mut lock(&self.atlases).tiles;
+        // No texture may have more layers than the limit.
+        let layers = tiles.limits.layers + 1;
+        let device = &self.shared.device;
+        tiles.texture = atlas_texture(device, tiles.label, tiles.format, tiles.size, layers);
+        tiles.view = array_view(&tiles.texture);
     }
 
     /// Makes the instance idle, as one that last rendered a while ago is.
@@ -3141,6 +3182,17 @@ impl SwarmPass {
         format: wgpu::TextureFormat,
         usage: wgpu::TextureUsages,
     ) -> wgpu::Texture {
+        #[cfg(not(test))]
+        let mip_level_count = 1;
+        // Without a mip level the texture is invalid, as one the GPU refused is.
+        #[cfg(test)]
+        let mip_level_count = {
+            let refused = self.refused_texture.get() == Some(label);
+            if refused {
+                self.refused_texture.take();
+            }
+            u32::from(!refused)
+        };
         self.shared.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -3148,7 +3200,7 @@ impl SwarmPass {
                 height: size.1,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
