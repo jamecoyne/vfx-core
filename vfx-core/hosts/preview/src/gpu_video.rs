@@ -635,7 +635,7 @@ mod tests {
             let path = clip(name, source, args);
             let frames = [0, 1, 37, 36, 74];
             for (n, off) in frames.into_iter().zip(compare(&path, &frames)) {
-                assert!(off.1 <= LEVELS, "frame {n}: {off:?}");
+                assert!((0..=LEVELS).contains(&off.1), "frame {n}: {off:?}");
             }
         }
 
