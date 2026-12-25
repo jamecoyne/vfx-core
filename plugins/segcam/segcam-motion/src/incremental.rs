@@ -17,10 +17,13 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::LazyLock;
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 use vfx_core::cpu::{FrameSource, Image};
 use vfx_core::{Reading, RenderError, Report};
 use vfx_plugin::vfx_host::by_rows;
+#[cfg(target_arch = "wasm32")]
 use web_time::Instant;
 
 use crate::analysed_frame::{AnalysedFrames, FinishedFrame};
