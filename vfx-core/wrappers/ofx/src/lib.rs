@@ -911,6 +911,36 @@ struct KeptEffect {
     error_shown: std::sync::atomic::AtomicBool,
     /// Whether [`retry`] ran out of tries since the last render that succeeded.
     retries_spent: std::sync::atomic::AtomicBool,
+    /// Whether it has rendered inside another instance's render, see [`enter_render`].
+    feeds_effect: std::sync::atomic::AtomicBool,
+}
+
+thread_local! {
+    static IN_RENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as rendering until the guard drops. The guard holds whether it was already:
+/// where one segcam sits under another, Resolve renders the lower one's earlier frames inside the
+/// upper one's fetches.
+fn enter_render() -> std::mem::DropGuard<bool, impl FnOnce(bool)> {
+    std::mem::DropGuard::new(IN_RENDER.replace(true), |outer| IN_RENDER.set(outer))
+}
+
+/// The position of an instance's render, `inside` another instance's or not. `feeds_effect` stays
+/// set after the first one inside: Resolve renders the lower segcam's frame for the one being
+/// exported before it calls the upper one.
+fn position_beside_effects(
+    stream: StreamPosition,
+    inside: bool,
+    feeds_effect: &std::sync::atomic::AtomicBool,
+) -> StreamPosition {
+    use std::sync::atomic::Ordering::AcqRel;
+    match (inside, feeds_effect.fetch_or(inside, AcqRel)) {
+        // It may have played alone until now and lack frames, so it checks everything.
+        (true, false) => StreamPosition::default(),
+        (_, true) => stream.feeding_effect(),
+        (false, false) => stream,
+    }
 }
 
 /// Why a render action failed.
@@ -1113,6 +1143,16 @@ impl StreamPosition {
     fn may_be_exported(self) -> bool {
         !(self.frames_dropped || self.possible_stop)
     }
+
+    /// This position for an effect that feeds another one. That one asks for the frames it lacks,
+    /// in any order, so a gap between them is no sign of playback.
+    fn feeding_effect(self) -> Self {
+        Self {
+            frames_dropped: false,
+            possible_stop: false,
+            ..self
+        }
+    }
 }
 
 /// Steps of one frame before a skipped frame counts as dropped.
@@ -1221,6 +1261,7 @@ fn create_instance(effect: OfxImageEffectHandle) -> Result<(), OfxStatus> {
         last_render: std::sync::Mutex::new(None),
         error_shown: std::sync::atomic::AtomicBool::new(false),
         retries_spent: std::sync::atomic::AtomicBool::new(false),
+        feeds_effect: std::sync::atomic::AtomicBool::new(false),
     }));
     // SAFETY: an instance handle; the pointer is freed in destroy-instance.
     check_status(unsafe {
@@ -1285,7 +1326,12 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
     if let Some(kept) = kept_for_instance(effect)? {
         let frame = in_args.get_double(kOfxPropTime, 0)?.round() as i64;
         let last = *kept.last_render.lock().unwrap_or_else(|p| p.into_inner());
-        let stream = stream_position(last, frame, std::time::Instant::now());
+        let in_render = enter_render();
+        let stream = position_beside_effects(
+            stream_position(last, frame, std::time::Instant::now()),
+            *in_render,
+            &kept.feeds_effect,
+        );
         let host_stream = if host::is_resolve() {
             stream
         } else {
@@ -1586,6 +1632,92 @@ mod tests {
             [4095, 6143, 8191, 12281, 24563].map(frames),
             [32, 32, 64, 129, 129]
         );
+    }
+
+    #[test]
+    fn enter_render_reports_outer_render() {
+        let outer = enter_render();
+        assert!(!*outer);
+        assert!(*enter_render());
+        assert!(!std::thread::spawn(|| *enter_render()).join().unwrap());
+        drop(outer);
+        assert!(!*enter_render());
+    }
+
+    mod position_beside_effects {
+        use super::*;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        /// The positions of renders 30 ms apart, each of a frame, `inside` another's render or not.
+        fn positions(renders: impl IntoIterator<Item = (i64, bool)>) -> Vec<StreamPosition> {
+            positions_with_pause(renders, None)
+        }
+
+        /// As [`positions`], with 1.2 s before the first render of frame `paused`.
+        fn positions_with_pause(
+            renders: impl IntoIterator<Item = (i64, bool)>,
+            mut paused: Option<i64>,
+        ) -> Vec<StreamPosition> {
+            let feeds_effect = AtomicBool::new(false);
+            let mut now = Instant::now();
+            let mut last = None;
+            let render = |(frame, inside)| {
+                let pause = paused.take_if(|paused| *paused == frame).is_some();
+                now += Duration::from_millis(if pause { 1200 } else { 30 });
+                let stream = stream_position(last, frame, now);
+                let stream = super::super::position_beside_effects(stream, inside, &feeds_effect);
+                last = Some(LastRender {
+                    frame,
+                    finished: now,
+                    stream,
+                });
+                stream
+            };
+            renders.into_iter().map(render).collect()
+        }
+
+        /// The upper of two segcams leaves out the frames it kept, or Resolve the one it still has.
+        #[test]
+        fn gaps_are_no_playback() {
+            let kept_frames = (1..=17)
+                .map(|f| (f, true))
+                .chain([(21, false), (22, false)]);
+            let still_held = (636..=759)
+                .map(|f| (f, true))
+                .chain([761, 762, 761, 763].map(|f| (f, false)));
+            let renders = [Vec::from_iter(kept_frames), Vec::from_iter(still_held)];
+            for positions in renders.map(positions) {
+                assert!(positions.iter().all(|p| p.may_be_exported()));
+            }
+        }
+
+        /// Nothing renders inside the upper segcam's renders until it pauses at frame 60 and reads
+        /// its trail.
+        #[test]
+        fn export_from_clip_start_is_no_playback() {
+            for opening in [&[0, 1, 2][..], &[0, 0, 2, 1], &[0, 2, 1]] {
+                let in_order = opening.iter().copied().chain(3..=60).map(|f| (f, false));
+                let trail = (0..=59).map(|f| (f, true));
+                let after = (61..=90).map(|f| (f, false));
+                let renders = in_order.chain(trail).chain(after);
+                let positions = positions_with_pause(renders, Some(60));
+                assert!(positions.iter().all(|p| p.may_be_exported()), "{opening:?}");
+            }
+        }
+
+        /// The lower segcam drops frames in playback before the upper one is switched on.
+        #[test]
+        fn first_render_inside_checks_all() {
+            let alone = (0..=20).chain([23, 26, 29]).map(|f| (f, false));
+            let positions = positions(alone.chain([(30, true), (33, true)]));
+            let [.., alone, first, second] = positions[..] else {
+                unreachable!()
+            };
+            assert!(alone.frames_dropped);
+            assert_eq!(first, StreamPosition::default());
+            assert!(second.may_be_exported());
+        }
     }
 
     #[test]
