@@ -138,7 +138,8 @@ without one draws in software, which is much slower.
   every frame its trail needs. That way an export has the right picture from its first frame.
 - In Resolve on Windows, several segcams on one clip need a lot of graphics memory. With 12 GB or less,
   their trails can be shorter in the first seconds of an export, and all through an export that is
-  slower than one frame a second. A shorter Trail avoids it.
+  slower than one frame a second. A shorter Trail avoids it. We recommend one segcam per clip:
+  three or more can use up all the memory and end Resolve.
 - In Resolume, segcams that play at the same time share 2 GB of graphics memory for their windows.
   Two of them at 4K can lose their oldest windows.
 - In Resolve, a keyframed detection control shortens the trail when the earlier frames don't fit the
