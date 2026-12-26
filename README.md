@@ -33,7 +33,7 @@ copy them into. The Windows files are unsigned, so SmartScreen asks before runni
 app after installing.
 
 It runs on integrated graphics from 2020 or later (Intel UHD 770 or Iris Xe, AMD Radeon 680M, any
-Apple M1 or newer) with a 6 core CPU.
+Apple M1 or newer) with a 6 core CPU. A Mac needs macOS 14 or later.
 
 [segcam's controls, install steps and limits](plugins/segcam/README.md)
 
@@ -70,8 +70,8 @@ We've also developed a few other example effects using vfx core! Give them a try
 | [Vignette](plugins/vignette) | fades towards a colour away from a centre, on the GPU |
 | [Blend](plugins/blend) | a second layer over the input: normal, add, multiply or screen, on the GPU |
 | [Content Aware Scale](plugins/content-aware-scale) | seam carving on every frame, scaled back to the frame: the squashed faces look |
-| [VFX Preview](plugins/vfx-chain) | the four above as one chain, with an optional linear light stage |
-| [core effects](vfx-core/src/effects) | the building blocks behind the four, and Flip and Feedback Trail, which the preview offers too |
+| [VFX Preview](plugins/vfx-chain) | Colour Adjust, Gaussian Blur, Vignette and Blend as one chain, with an optional linear light stage |
+| [core effects](vfx-core/src/effects) | the building blocks behind those four, and Flip and Feedback Trail, which the preview offers too |
 
 Each effect is one plugin crate under [`plugins/`](plugins). The toolchain, the host targets and the
 preview app are in [`vfx-core/`](vfx-core), and the preview is at

@@ -4,13 +4,10 @@
 //! analysis. Each grid's readback owns its frame's copy until the grid comes back or can't
 //! be returned.
 
-use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use vfx_core::wgpu;
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::face_inputs::{FaceInputPass, FaceInputReadback};
 use crate::grid_pass::{GridError, GridReadback};
 use crate::motion::LumaGrid;
@@ -54,6 +51,9 @@ struct CopyPool {
     scratch: Option<FrameCopy>,
     #[cfg(test)]
     copies_made: std::cell::Cell<usize>,
+    /// Makes the next copy's texture come back refused.
+    #[cfg(test)]
+    refuse_next_copy: std::cell::Cell<bool>,
 }
 
 impl CopyPool {
@@ -110,6 +110,8 @@ impl CopyPool {
             scratch: None,
             #[cfg(test)]
             copies_made: Default::default(),
+            #[cfg(test)]
+            refuse_next_copy: Default::default(),
         }
     }
 
@@ -137,10 +139,15 @@ impl CopyPool {
     fn new_copy(&self, size: wgpu::Extent3d) -> FrameCopy {
         #[cfg(test)]
         self.copies_made.set(self.copies_made.get() + 1);
+        #[cfg(not(test))]
+        let mip_level_count = 1;
+        // Without a mip level the texture is invalid, as one the GPU refused is.
+        #[cfg(test)]
+        let mip_level_count = u32::from(!self.refuse_next_copy.take());
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("segcam analysed frame"),
             size,
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -211,8 +218,8 @@ pub(crate) struct AnalysedFrames {
     /// How many grids [`Self::submit`] has started.
     #[cfg(test)]
     grids_started: usize,
-    /// Made on the first detection that asks for it.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Both are made on the first detection that asks for the inputs.
+    face_input_pass: Option<Arc<FaceInputPass>>,
     face_inputs: Option<Arc<Mutex<FaceInputReadback>>>,
 }
 
@@ -229,18 +236,33 @@ impl AnalysedFrames {
             last_grid: None,
             #[cfg(test)]
             grids_started: 0,
-            #[cfg(not(target_arch = "wasm32"))]
+            face_input_pass: None,
             face_inputs: None,
         }
     }
 
+    /// Drops every texture and buffer and the frames on their way, so the next frames make them
+    /// again. The pipelines stay.
+    pub(crate) fn drop_textures(&mut self) {
+        self.grids.reset();
+        (self.submitted, self.last_grid) = (None, None);
+        self.pool.free.clear();
+        self.pool.scratch = None;
+        self.face_inputs = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_next_copy(&mut self) {
+        self.pool.refuse_next_copy.set(true);
+    }
+
     /// The readback that makes face model inputs from these frames' copies, on their device.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn face_inputs(&mut self) -> &Arc<Mutex<FaceInputReadback>> {
         let pool = &self.pool;
         self.face_inputs.get_or_insert_with(|| {
-            let pass = FaceInputPass::new(&pool.device, &pool.queue);
-            Arc::new(Mutex::new(FaceInputReadback::new(pass)))
+            let pass = (self.face_input_pass)
+                .get_or_insert_with(|| FaceInputPass::new(&pool.device, &pool.queue));
+            Arc::new(Mutex::new(FaceInputReadback::new(Arc::clone(pass))))
         })
     }
 

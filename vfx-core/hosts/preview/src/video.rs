@@ -1,7 +1,7 @@
-//! Video files as a source, decoded by `ffmpeg` / `ffprobe` processes on PATH (native
-//! only).
+//! Video files as a source (native only). `ffprobe` on PATH describes them. Where the GPU can decode
+//! one, `gpu_video` plays it. Else an `ffmpeg` process does.
 //!
-//! Live playback: ffmpeg writes raw ARGB frames to a pipe, and a reader thread queues them with
+//! Live playback through ffmpeg: it writes raw ARGB frames to a pipe, and a reader thread queues them with
 //! their times. A loop that falls behind loses the oldest. A file played from its start loops
 //! inside one ffmpeg process, so the picture has no gap at the loop. Recording goes through
 //! [`Encoder`].
@@ -14,11 +14,20 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use vfx_core::Gpu;
 use vfx_core::cpu::{Argb, Channel};
+
+#[cfg(gpu_input)]
+use crate::{
+    gpu_video::{self, Clip, Decoder},
+    planar::{Colour, Matrix, Nv12Upload},
+};
 
 /// Decoded frames waiting for the render loop, at most. A render loop that stays behind sits at
 /// a full queue, so this is also how many frames late it shows the picture.
 const MAX_QUEUED: usize = 2;
+/// As [`MAX_QUEUED`], for a camera: it is live, so the newest frame is the one to show.
+const MAX_QUEUED_LIVE: usize = 1;
 
 /// File extensions treated as video when dropped on the window.
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "avi", "gif", "wmv"];
@@ -202,6 +211,8 @@ pub enum VideoError {
     FrameSizeChanged,
     #[error("ffmpeg failed ({0})")]
     EncodeFailed(std::process::ExitStatus),
+    #[error("nothing was recorded")]
+    NothingRecorded,
     #[error("couldn't wait for ffmpeg: {0}")]
     EncodeWait(#[source] std::io::Error),
 }
@@ -259,14 +270,30 @@ pub struct Info {
     frames_per_pass: Option<u64>,
     /// Fitted into `size` with transparent padding, not scaled to it (see [`Info::fitted`]).
     pub fit: bool,
+    /// The file's own size.
+    #[cfg(gpu_input)]
+    source_size: (u32, u32),
+    /// The colours of a file the GPU can decode, `None` for one that only ffmpeg plays here.
+    #[cfg(gpu_input)]
+    planar: Option<Colour>,
+    /// ffmpeg sends the frames as NV12, for [`Video::draw_oldest`] to convert, not as ARGB.
+    nv12: bool,
+    /// The values use all of 0 to 255, as in MJPEG.
+    full_range: bool,
 }
 
 impl Info {
     /// Decodes into `size`, keeping the input's shape and padding the rest with transparent
     /// pixels, so a layer lines up with a frame of that size.
     pub fn fitted(mut self, size: (u32, u32)) -> Self {
+        // Padding changes nothing for an upright picture of that size, and the GPU's decoder
+        // doesn't pad.
+        #[cfg(gpu_input)]
+        let fits = self.size == size && self.planar.is_some();
+        #[cfg(not(gpu_input))]
+        let fits = false;
+        self.fit = !fits;
         self.size = size;
-        self.fit = true;
         self
     }
 
@@ -295,7 +322,8 @@ impl Info {
                     "-select_streams",
                     "v:0",
                     "-show_entries",
-                    "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames:format=duration",
+                    "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames,codec_name,pix_fmt,\
+                     color_range,color_space,field_order:stream_side_data=rotation:format=duration",
                     "-of",
                     "default=noprint_wrappers=1",
                 ])
@@ -344,13 +372,36 @@ impl Info {
                 duration,
                 frames_per_pass,
                 fit: false,
+                #[cfg(gpu_input)]
+                source_size: (w, h),
+                #[cfg(gpu_input)]
+                planar: planar_colour(field),
+                nv12: false,
+                full_range: field("color_range") == Some("pc")
+                    || field("pix_fmt").is_some_and(|format| format.starts_with("yuvj")),
             });
         }
         Err(VideoError::NoCameraMode)
     }
 
-    fn pixel_count(&self) -> usize {
-        (self.size.0 * self.size.1) as usize
+    /// The colours [`Self::decode_command`] brings NV12 to. ffmpeg reads an untagged camera as
+    /// BT.601.
+    #[cfg(gpu_input)]
+    fn nv12_colour(&self) -> Colour {
+        Colour {
+            matrix: Matrix::Bt601,
+            full_range: self.full_range,
+            ten_bit: false,
+        }
+    }
+
+    /// The length of a frame's buffer, in pixels of four bytes. NV12 has 12 bits a pixel.
+    fn buffer_len(&self) -> usize {
+        let pixels = (self.size.0 * self.size.1) as usize;
+        match self.nv12 {
+            true => pixels * 3 / 8,
+            false => pixels,
+        }
     }
 
     /// The frames per pass of a process decoding from `start` seconds, if it loops. Only a pass
@@ -366,7 +417,10 @@ impl Info {
     fn decode_command(&self, start: f64, pace: Pace) -> Command {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-v", "error"]);
-        if self.file().is_some() && start > 0.0 {
+        let camera = self.file().is_none();
+        if camera {
+            cmd.args(["-fflags", "nobuffer"]);
+        } else if start > 0.0 {
             cmd.args(["-ss", &format!("{start:.3}")]);
         }
         if self.looping_pass(start, pace).is_some() {
@@ -374,25 +428,58 @@ impl Info {
         }
         let (w, h) = self.size;
         // Through RGBA first: swscale rounds YUV to ARGB differently, up to 3 levels off.
-        let filter = if self.fit {
+        let mut filter = if self.nv12 {
+            let range = if self.full_range { "pc" } else { "tv" };
+            format!("scale={w}:{h}:out_range={range}:out_color_matrix=bt601,format=nv12")
+        } else if self.fit {
             format!(
                 "format=rgba,scale={w}:{h}:force_original_aspect_ratio=decrease,\
-                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0,fps={}",
-                self.rate
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"
             )
         } else {
-            format!("scale={w}:{h},format=rgba,fps={}", self.rate)
+            format!("scale={w}:{h},format=rgba")
         };
+        // The fps filter holds each frame until the next, which a camera's can't wait for.
+        if !camera {
+            filter += &format!(",fps={}", self.rate);
+        }
         cmd.args(self.input.args()).args(["-an", "-vf"]).arg(filter);
         if pace == Pace::OneFrame {
             cmd.args(["-frames:v", "1"]);
         }
-        cmd.args(["-pix_fmt", "argb", "-f", "rawvideo", "-"])
+        if camera {
+            cmd.args(["-fps_mode", "passthrough"]);
+        }
+        let pixels = if self.nv12 { "nv12" } else { "argb" };
+        cmd.args(["-pix_fmt", pixels, "-f", "rawvideo", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         cmd
     }
+}
+
+/// The colours of a stream both the GPU's decoder and [`crate::planar`] take: upright progressive
+/// H.264 or H.265, 4:2:0 in 8 or 10 bits. `field` looks up what ffprobe said.
+#[cfg(gpu_input)]
+fn planar_colour<'a>(field: impl Fn(&str) -> Option<&'a str>) -> Option<Colour> {
+    let ten_bit = field("pix_fmt") == Some("yuv420p10le");
+    let decodes = matches!(field("codec_name"), Some("h264" | "hevc"))
+        && (ten_bit || matches!(field("pix_fmt"), Some("yuv420p" | "yuvj420p")))
+        && matches!(field("field_order"), None | Some("progressive" | "unknown"))
+        // A display matrix that only flips has the rotation 0.
+        && field("rotation").is_none();
+    let matrix = match field("color_space") {
+        Some("bt709") => Matrix::Bt709,
+        // swscale reads an untagged video as BT.601.
+        None | Some("unknown" | "smpte170m" | "bt470bg") => Matrix::Bt601,
+        Some(_) => return None,
+    };
+    decodes.then_some(Colour {
+        matrix,
+        full_range: field("color_range") == Some("pc"),
+        ten_bit,
+    })
 }
 
 fn parse_rate(rate: &str) -> Option<f64> {
@@ -416,6 +503,21 @@ enum Pace {
 pub struct Video {
     pub info: Info,
     state: Arc<Mutex<DecoderState>>,
+    /// Plays the file in ffmpeg's place while it can.
+    #[cfg(gpu_input)]
+    gpu: Option<Decoder>,
+    /// Draws a camera's NV12 frames.
+    #[cfg(gpu_input)]
+    camera: Option<CameraFrames>,
+}
+
+#[cfg(gpu_input)]
+#[derive(Default)]
+struct CameraFrames {
+    /// The frame taken last.
+    nv12: Vec<Argb<u8>>,
+    /// Made for the device at hand with its first frame.
+    upload: Option<Nv12Upload>,
 }
 
 struct DecodedFrame {
@@ -439,29 +541,56 @@ struct DecoderState {
     frames_in_pass: u64,
     /// Frames that arrived since the last [`Video::take_arrived_count`], dropped ones too.
     arrived: u64,
-    /// A frame of a later pass was taken since the last [`Video::take_looped`].
+    /// A frame of a later pass was taken since the last [`Video::take_jumped`].
     looped: bool,
+    /// This process took over from the GPU's decoder while playing: its first frame is a jump.
+    took_over: bool,
     playing: bool,
     /// A playing process ended (the caller starts another with `seek`).
     ended: bool,
 }
 
 impl Video {
-    /// Starts playing `input`, scaled to fit `max_side`.
-    pub fn open(input: Input, max_side: u32) -> Result<Self, VideoError> {
+    /// Starts playing `input`, scaled to fit `max_side`. With a `gpu`, frames may come from
+    /// [`Self::draw_oldest`] in place of [`Self::take_oldest`].
+    pub fn open(input: Input, max_side: u32, gpu: Option<&Gpu>) -> Result<Self, VideoError> {
         let info = Info::probe(input, max_side)?;
-        Self::start_playing(info)
+        Self::start_playing(info, gpu)
     }
 
-    /// Starts playing `input` fitted into `size` (see [`Info::fitted`]).
-    pub fn open_fitted(input: Input, size: (u32, u32)) -> Result<Self, VideoError> {
+    /// As [`Self::open`], fitted into `size` (see [`Info::fitted`]).
+    pub fn open_fitted(
+        input: Input,
+        size: (u32, u32),
+        gpu: Option<&Gpu>,
+    ) -> Result<Self, VideoError> {
         let info = Info::probe(input, size.0.max(size.1))?.fitted(size);
-        Self::start_playing(info)
+        Self::start_playing(info, gpu)
     }
 
-    fn start_playing(info: Info) -> Result<Self, VideoError> {
+    /// As [`Self::open_fitted`] through ffmpeg, for an input probed before.
+    pub fn start_fitted(info: Info, size: (u32, u32)) -> Result<Self, VideoError> {
+        Self::start_playing(info.fitted(size), None)
+    }
+
+    #[cfg_attr(not(gpu_input), allow(unused_variables))]
+    #[cfg_attr(not(gpu_input), allow(unused_mut))]
+    fn start_playing(mut info: Info, gpu: Option<&Gpu>) -> Result<Self, VideoError> {
+        #[cfg(gpu_input)]
+        let decoder = gpu.and_then(|gpu| gpu_decoder(&info, gpu));
+        #[cfg(gpu_input)]
+        {
+            info.nv12 = info.file().is_none()
+                && !info.fit
+                && nv12_fills_pixels(info.size)
+                && gpu.is_some_and(is_hardware);
+        }
         let video = Self {
             info,
+            #[cfg(gpu_input)]
+            gpu: decoder,
+            #[cfg(gpu_input)]
+            camera: None,
             state: Arc::new(Mutex::new(DecoderState {
                 generation: 0,
                 child: None,
@@ -472,18 +601,105 @@ impl Video {
                 frames_in_pass: 0,
                 arrived: 0,
                 looped: false,
+                took_over: false,
                 playing: true,
                 ended: false,
             })),
         };
-        video.seek(0.0, true)?;
+        #[cfg(gpu_input)]
+        let decodes = video.gpu.is_some();
+        #[cfg(not(gpu_input))]
+        let decodes = false;
+        if !decodes {
+            video.seek(0.0, true)?;
+        }
         Ok(video)
+    }
+
+    /// Plays `info` on `gpu` whatever its vendor.
+    #[cfg(all(test, gpu_input))]
+    pub fn start_on_gpu(info: Info, gpu: &Gpu) -> Option<Self> {
+        let decoder = start_decoder(&info, gpu)?;
+        let mut video = Self::start_playing(info, None).ok()?;
+        video.gpu = Some(decoder);
+        Some(video)
+    }
+
+    /// Whether frames come from [`Self::draw_oldest`].
+    pub fn on_gpu(&self) -> bool {
+        #[cfg(gpu_input)]
+        return self.gpu.is_some() || self.info.nv12;
+        #[cfg(not(gpu_input))]
+        return false;
+    }
+
+    /// Draws the oldest waiting frame into `target`, of the size in `info`, and returns its time.
+    /// When the GPU can't play the file, ffmpeg goes on from the same place.
+    #[cfg(gpu_input)]
+    pub fn draw_oldest(&mut self, gpu: &Gpu, target: &vfx_core::Frame) -> Option<f64> {
+        if self.info.nv12 {
+            let mut camera = self.camera.take().unwrap_or_default();
+            let time = self.take_waiting(&mut camera.nv12);
+            if time.is_some() {
+                let new = || Nv12Upload::new(gpu, self.info.size, self.info.nv12_colour());
+                let upload = camera.upload.get_or_insert_with(new);
+                upload.draw(gpu, bytemuck::cast_slice(&camera.nv12), target);
+            }
+            self.camera = Some(camera);
+            return time;
+        }
+        let decoder = self.gpu.as_mut()?;
+        let time = decoder.draw_oldest(gpu, target);
+        if let Some(why) = decoder.take_failure() {
+            eprintln!(
+                "preview: {} plays through ffmpeg: {why}",
+                self.info.input.name()
+            );
+            let (position, playing) = (decoder.position(), decoder.playing());
+            self.gpu = None;
+            match self.seek(position, playing) {
+                Ok(()) => self.state.lock().unwrap().took_over = playing,
+                Err(e) => eprintln!("preview: {e}"),
+            }
+        }
+        time
+    }
+
+    /// Plays as if `slept` had passed at once, on the GPU's decoder.
+    #[cfg(all(test, gpu_input))]
+    pub fn advance_clock(&self, slept: Duration) {
+        self.gpu.as_ref().unwrap().advance_clock(slept);
+    }
+
+    /// Drops what the GPU's decoder has on the device, before the device goes.
+    #[cfg(gpu_input)]
+    pub fn release_device(&mut self) {
+        if let Some(camera) = &mut self.camera {
+            camera.upload = None;
+        }
+        if let Some(decoder) = &mut self.gpu {
+            decoder.release_device();
+        }
+    }
+
+    /// Goes on decoding for a new device.
+    #[cfg(gpu_input)]
+    pub fn use_device(&mut self, gpu: &Gpu) {
+        if let Some(decoder) = &mut self.gpu {
+            decoder.use_device(gpu_video::device(gpu));
+        }
     }
 
     /// Restarts decoding at `position` seconds, playing on or showing just that
     /// frame. Cameras always play live from now.
     pub fn seek(&self, position: f64, play: bool) -> Result<(), VideoError> {
         let camera = self.info.file().is_none();
+        // Past the end this shows the last frame, whose time only the file knows.
+        #[cfg(gpu_input)]
+        if let Some(decoder) = &self.gpu {
+            decoder.seek(position.clamp(0.0, self.info.duration), play);
+            return Ok(());
+        }
         let position = if camera {
             0.0
         } else {
@@ -512,6 +728,7 @@ impl Video {
         s.start = position;
         s.frames_in_pass = 0;
         s.looped = false;
+        s.took_over = false;
         s.playing = play || camera;
         s.ended = false;
         while let Some(old) = s.queue.pop_front() {
@@ -520,7 +737,11 @@ impl Video {
 
         let generation = s.generation;
         let state = Arc::clone(&self.state);
-        let size = self.info.pixel_count();
+        let size = self.info.buffer_len();
+        let max_queued = match camera {
+            true => MAX_QUEUED_LIVE,
+            false => MAX_QUEUED,
+        };
         let (fps, duration) = (self.info.fps, self.info.duration);
         let looping_pass = self.info.looping_pass(position, pace);
         let mut pixels = s
@@ -535,12 +756,13 @@ impl Video {
                 .read_exact(bytemuck::cast_slice_mut(&mut pixels))
                 .is_ok()
             {
+                let now = Instant::now();
+                let first = *first_frame_at.get_or_insert(now);
                 if !camera {
                     // Due by the clock from the process's first frame, whatever the pass, so a
                     // loop doesn't restart the pacing; a late one goes straight on.
-                    let now = Instant::now();
                     let since_first = Duration::from_secs_f64(f64::from(frames_read) / fps);
-                    let due = *first_frame_at.get_or_insert(now) + since_first;
+                    let due = first + since_first;
                     std::thread::sleep(due.saturating_duration_since(now));
                     frames_read += 1;
                 }
@@ -548,13 +770,17 @@ impl Video {
                 if s.generation != generation {
                     return;
                 }
-                let time = (s.start + s.frames_in_pass as f64 / fps).min(duration);
+                // A camera's rate is only nominal: it may drop frames, as in low light.
+                let time = match camera {
+                    true => now.duration_since(first).as_secs_f64(),
+                    false => (s.start + s.frames_in_pass as f64 / fps).min(duration),
+                };
                 s.frames_in_pass += 1;
                 if looping_pass == Some(s.frames_in_pass) {
                     s.frames_in_pass = 0;
                 }
                 s.arrived += 1;
-                let next = if s.queue.len() == MAX_QUEUED {
+                let next = if s.queue.len() == max_queued {
                     s.queue.pop_front().map(|oldest| oldest.pixels)
                 } else {
                     s.free_buffers.pop()
@@ -572,23 +798,32 @@ impl Video {
     }
 
     /// Swaps the oldest waiting frame into `pixels`, recycling the old buffer; returns its time.
+    /// Nothing while [`Self::draw_oldest`] has the frames.
     pub fn take_oldest(&self, pixels: &mut Vec<Argb<u8>>) -> Option<f64> {
+        (!self.on_gpu()).then(|| self.take_waiting(pixels))?
+    }
+
+    fn take_waiting(&self, pixels: &mut Vec<Argb<u8>>) -> Option<f64> {
         let mut s = self.state.lock().unwrap();
         let frame = s.queue.pop_front()?;
         let old = std::mem::replace(pixels, frame.pixels);
         // A buffer from another video, of another size, would put the pipe out of step.
-        if old.len() == self.info.pixel_count() {
+        if old.len() == self.info.buffer_len() {
             s.free_buffers.push(old);
         }
         // Compared here, not where the reader wraps: that frame may be dropped from the queue.
-        s.looped |= frame.time < s.position;
+        s.looped |= frame.time < s.position || std::mem::take(&mut s.took_over);
         s.position = frame.time;
         Some(frame.time)
     }
 
-    /// Whether playback went back to the start of the file inside its process since the last
-    /// call. A seek clears it.
-    pub fn take_looped(&self) -> bool {
+    /// Whether playback jumped by itself since the last call, as back to the start of the file
+    /// inside its process. A seek clears it.
+    pub fn take_jumped(&self) -> bool {
+        #[cfg(gpu_input)]
+        if let Some(decoder) = &self.gpu {
+            return decoder.take_jumped();
+        }
         std::mem::take(&mut self.state.lock().unwrap().looped)
     }
 
@@ -605,15 +840,27 @@ impl Video {
     }
 
     pub fn take_arrived_count(&self) -> u64 {
+        #[cfg(gpu_input)]
+        if let Some(decoder) = &self.gpu {
+            return decoder.take_arrived_count();
+        }
         std::mem::take(&mut self.state.lock().unwrap().arrived)
     }
 
     /// Where playback is in the file (or how long a camera has run), in seconds.
     pub fn position(&self) -> f64 {
+        #[cfg(gpu_input)]
+        if let Some(decoder) = &self.gpu {
+            return decoder.position();
+        }
         self.state.lock().unwrap().position
     }
 
     pub fn playing(&self) -> bool {
+        #[cfg(gpu_input)]
+        if let Some(decoder) = &self.gpu {
+            return decoder.playing();
+        }
         self.state.lock().unwrap().playing
     }
 
@@ -633,6 +880,53 @@ impl Drop for Video {
             let _ = child.wait();
         }
     }
+}
+
+/// Whether an NV12 frame of `size` ends on a whole pixel of a buffer with four bytes in each.
+#[cfg(gpu_input)]
+fn nv12_fills_pixels((width, height): (u32, u32)) -> bool {
+    (width * height).is_multiple_of(8)
+}
+
+/// Whether `gpu` is a graphics card, not the system's software renderer.
+#[cfg(gpu_input)]
+fn is_hardware(gpu: &Gpu) -> bool {
+    gpu.device.adapter_info().device_type != wgpu::DeviceType::Cpu
+}
+
+/// The decoder that plays `info` on `gpu`, if there can be one. Only NVIDIA's
+/// drivers and Apple's own chips are tested; `VFX_PREVIEW_DECODE` set to `gpu`
+/// tries any, and set to `ffmpeg` none.
+#[cfg(gpu_input)]
+fn gpu_decoder(info: &Info, gpu: &Gpu) -> Option<Decoder> {
+    const NVIDIA: u32 = 0x10DE;
+    let allowed = match std::env::var("VFX_PREVIEW_DECODE").as_deref() {
+        Ok("gpu") => true,
+        Ok("ffmpeg") => false,
+        _ if cfg!(windows) => gpu.device.adapter_info().vendor == NVIDIA,
+        _ => cfg!(target_arch = "aarch64"),
+    };
+    allowed.then(|| start_decoder(info, gpu)).flatten()
+}
+
+/// Starts the GPU's decoder on a file whose format it takes.
+#[cfg(gpu_input)]
+fn start_decoder(info: &Info, gpu: &Gpu) -> Option<Decoder> {
+    let colour = info.planar.filter(|_| !info.fit)?;
+    let (width, height) = info.source_size;
+    if width % 2 != 0 || height % 2 != 0 {
+        return None;
+    }
+    let clip = Clip {
+        path: info.file()?.to_path_buf(),
+        size: info.source_size,
+        colour,
+        fps: info.fps,
+        constant_rate: info.frames_per_pass.is_some(),
+    };
+    Decoder::start(clip, gpu_video::device(gpu), info.duration)
+        .inspect_err(|e| eprintln!("preview: no video decoder thread: {e}"))
+        .ok()
 }
 
 /// Puts this process in a Windows job object that kills everything in it when the
@@ -680,6 +974,7 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// A `size` with an odd side gets a black row or column, since yuv420p needs even ones.
     pub fn record(size: (u32, u32), out: &Path) -> Result<Self, VideoError> {
         let mut child = Command::new("ffmpeg")
             .args([
@@ -687,7 +982,9 @@ impl Encoder {
             ])
             .arg(format!("{}x{}", size.0, size.1))
             .args(["-use_wallclock_as_timestamps", "1", "-i", "-"])
-            .args(["-vf", &format!("fps={RECORD_FPS}"), "-c:v", "libx264"])
+            .arg("-vf")
+            .arg(format!("pad=ceil(iw/2)*2:ceil(ih/2)*2,fps={RECORD_FPS}"))
+            .args(["-c:v", "libx264"])
             .args(["-pix_fmt", "yuv420p", "-crf", "18"])
             .arg(out)
             .stdin(Stdio::piped())
@@ -733,6 +1030,25 @@ impl Encoder {
             Ok(status) => Err(VideoError::EncodeFailed(status)),
             Err(e) => Err(VideoError::EncodeWait(e)),
         }
+    }
+
+    /// As [`Encoder::finish`], but keeps `out` where ffmpeg failed and it still plays, and gives why
+    /// it failed. Removes `out` and fails where it doesn't play, or no frame was `written`.
+    pub fn finish_playable(
+        self,
+        out: &Path,
+        written: bool,
+    ) -> Result<Option<VideoError>, VideoError> {
+        let failure = match self.finish() {
+            Ok(()) if written => return Ok(None),
+            Ok(()) => VideoError::NothingRecorded,
+            Err(e) => e,
+        };
+        if written && Info::probe(Input::File(out.to_path_buf()), u32::MAX).is_ok() {
+            return Ok(Some(failure));
+        }
+        let _ = std::fs::remove_file(out);
+        Err(failure)
     }
 }
 
@@ -837,7 +1153,7 @@ mod tests {
     #[test]
     #[ignore = "needs ffmpeg"]
     fn seeks_pauses_and_ends() {
-        let video = Video::open(Input::File(test_clip("seek-test")), 1920).unwrap();
+        let video = Video::open(Input::File(test_clip("seek-test")), 1920, None).unwrap();
         assert!(video.playing());
         let mut pixels = Vec::new();
 
@@ -869,7 +1185,7 @@ mod tests {
     #[test]
     #[ignore = "needs ffmpeg"]
     fn file_loops_in_one_process() {
-        let video = Video::open(Input::File(test_clip("loop-test")), 1920).unwrap();
+        let video = Video::open(Input::File(test_clip("loop-test")), 1920, None).unwrap();
         assert_eq!(video.info.frames_per_pass, Some(75));
         let child = |video: &Video| {
             let s = video.state.lock().unwrap();
@@ -885,11 +1201,11 @@ mod tests {
         let first_pass = pixels.clone();
         wait_for("the next pass", || {
             video.take_oldest(&mut pixels);
-            video.take_looped()
+            video.take_jumped()
         });
         assert_eq!(video.position(), 0.0);
         assert!(first_pass == pixels, "the next pass starts elsewhere");
-        assert!(!video.take_looped());
+        assert!(!video.take_jumped());
         assert!(!video.ended());
         assert_eq!(child(&video), process);
     }
@@ -899,18 +1215,18 @@ mod tests {
     #[test]
     #[ignore = "needs ffmpeg"]
     fn seek_from_middle_ends_and_restart_loops() {
-        let video = Video::open(Input::File(test_clip("seek-loop-test")), 1920).unwrap();
+        let video = Video::open(Input::File(test_clip("seek-loop-test")), 1920, None).unwrap();
         video.seek(2.5, true).unwrap();
         let mut pixels = Vec::new();
         wait_for("the end", || {
             video.take_oldest(&mut pixels);
             video.ended()
         });
-        assert!(!video.take_looped());
+        assert!(!video.take_jumped());
         video.seek(0.0, true).unwrap();
         wait_for("the next pass", || {
             video.take_oldest(&mut pixels);
-            video.take_looped()
+            video.take_jumped()
         });
         assert!(!video.ended());
     }
@@ -939,10 +1255,115 @@ mod tests {
         assert_eq!(encode("variable.mp4", gap_after_12_frames), None);
     }
 
+    /// A camera's frames look as they do when ffmpeg converts them to RGBA. A still stands in for
+    /// the camera.
+    #[cfg(gpu_input)]
+    #[test]
+    #[ignore = "needs ffmpeg and a GPU"]
+    fn camera_nv12_shows_ffmpeg_colours() {
+        let (_turn, gpu) = crate::test_gpu();
+        let clip = test_clip("camera-test");
+        // As webcams send them: raw NV12, and MJPEG with twice its chroma, in full range.
+        for (format, range) in [("nv12", "tv"), ("yuvj422p", "pc")] {
+            let mut info = Info::probe(Input::File(clip.clone()), 1920).unwrap();
+            let size = info.size;
+            let raw = |filter: &str, pixels: &str| {
+                let camera = format!("format={format},setparams=range={range},");
+                Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(&clip)
+                    .args(["-vf", &(camera + filter), "-frames:v", "1"])
+                    .args(["-pix_fmt", pixels, "-f", "rawvideo", "-"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            };
+            info.input = Input::Camera("test".into(), None);
+            let filter = |info: &Info| {
+                let command = info.decode_command(0.0, Pace::Live);
+                let mut args = command.get_args().skip_while(|arg| *arg != "-vf");
+                args.nth(1).unwrap().to_str().unwrap().to_owned()
+            };
+            let expected = raw(&filter(&info), "rgba");
+            info.nv12 = true;
+            info.full_range = range == "pc";
+            let nv12 = raw(&filter(&info), "nv12");
+            assert_eq!(nv12.len(), info.buffer_len() * 4);
+            let target =
+                vfx_core::Frame::new(&gpu, size.0, size.1, wgpu::TextureFormat::Rgba8Unorm);
+            Nv12Upload::new(&gpu, size, info.nv12_colour()).draw(&gpu, &nv12, &target);
+            let shown = target.read_rgba8(&gpu);
+            let off = shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b));
+            // The halved chroma changes colours at edges, but not how bright they are.
+            let brightness = |rgba: &[u8]| -> Vec<f64> {
+                let texels = rgba.as_chunks::<4>().0.iter();
+                texels
+                    .map(|&[r, g, b, _]| {
+                        0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)
+                    })
+                    .collect()
+            };
+            let (ours, theirs) = (brightness(&shown), brightness(&expected));
+            let mean = ours
+                .iter()
+                .zip(&theirs)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f64>()
+                / ours.len() as f64;
+            assert!(
+                mean < 1.5,
+                "{format}: {mean} levels brighter or darker on average"
+            );
+            if format == "nv12" {
+                let over = off.clone().filter(|&levels| levels > 1).count();
+                let share = over as f64 / shown.len() as f64;
+                let arm = cfg!(target_arch = "aarch64");
+                let largest = off.max().unwrap();
+                assert!(largest <= 5, "nv12: {largest} levels off");
+                assert!(share < 0.02 || arm, "nv12: {share} over a level off");
+            }
+        }
+    }
+
+    #[cfg(gpu_input)]
+    #[test]
+    fn nv12_needs_whole_pixels() {
+        for size in [(1280, 720), (640, 480), (1920, 1080), (750, 1332)] {
+            assert!(nv12_fills_pixels(size), "{size:?}");
+        }
+        assert!(!nv12_fills_pixels((750, 1334)));
+    }
+
+    #[cfg(gpu_input)]
+    #[test]
+    fn turned_files_go_to_ffmpeg() {
+        let clip = test_clip("turned-test");
+        let copy = |name: &str, args: &[&str]| {
+            let copy = clip.with_file_name(name);
+            let made = Command::new("ffmpeg")
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .arg("-i")
+                .arg(&clip)
+                .args(["-c", "copy"])
+                .arg(&copy)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let info = Info::probe(Input::File(copy), 1920).unwrap();
+            let size = info.size;
+            (info.planar.is_some(), info.fitted(size).fit)
+        };
+        assert_eq!(copy("upright.mp4", &[]), (true, false));
+        assert_eq!(copy("flipped.mp4", &["-display_vflip"]), (false, true));
+        let turned = copy("turned.mp4", &["-display_rotation", "90"]);
+        assert_eq!(turned, (false, true));
+    }
+
     #[test]
     #[ignore = "needs ffmpeg"]
     fn slow_loop_drops_oldest_frames() {
-        let video = Video::open(Input::File(test_clip("queue-test")), 1920).unwrap();
+        let video = Video::open(Input::File(test_clip("queue-test")), 1920, None).unwrap();
         wait_for("the first frame", || video.take_arrived_count() > 0);
         std::thread::sleep(Duration::from_millis(400));
         let arrived = video.take_arrived_count();
@@ -964,11 +1385,11 @@ mod tests {
     #[test]
     fn wrong_size_buffer_not_decoded() {
         let clip = test_clip("sizes-test");
-        let large = Video::open(Input::File(clip.clone()), 160).unwrap();
-        let small = Video::open(Input::File(clip), 80).unwrap();
+        let large = Video::open(Input::File(clip.clone()), 160, None).unwrap();
+        let small = Video::open(Input::File(clip), 80, None).unwrap();
         let mut pixels = Vec::new();
         for video in [&large, &small, &large, &small] {
-            let size = video.info.pixel_count();
+            let size = video.info.buffer_len();
             wait_for("a frame", || video.take_newest(&mut pixels).is_some());
             assert_eq!(pixels.len(), size);
             let free_buffers = &video.state.lock().unwrap().free_buffers;
@@ -993,7 +1414,7 @@ mod tests {
                 .unwrap()
                 .stdout;
 
-            let video = Video::start_playing(info).unwrap();
+            let video = Video::start_playing(info, None).unwrap();
             let mut pixels = Vec::new();
             wait_for("a frame", || video.take_oldest(&mut pixels).is_some());
             assert_eq!(pixels.len() * 4, plain.len());
@@ -1006,11 +1427,13 @@ mod tests {
 
 #[cfg(test)]
 mod record_tests {
-    use super::Encoder;
+    use super::{Encoder, Info, Input, VideoError};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn encoder_records_mp4() {
-        let out = std::env::temp_dir().join("vfx-preview-record-test.mp4");
+        let name = format!("vfx-preview-record-test-{}.mp4", std::process::id());
+        let out = std::env::temp_dir().join(name);
         let mut encoder = Encoder::record((64, 48), &out).expect("ffmpeg starts");
         let frame = vec![vfx_core::cpu::Argb::<u8>::default(); 64 * 48];
         let float = vec![0.5f32; 64 * 48 * 4];
@@ -1023,5 +1446,75 @@ mod record_tests {
         let len = std::fs::metadata(&out).expect("file written").len();
         assert!(len > 0, "{len}");
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// A recording called `name` with `frames` frames, more than the pipe holds from 6 on, so
+    /// ffmpeg is up by then.
+    fn recording(name: &str, frames: u32) -> (Encoder, PathBuf) {
+        recording_of_size((64, 48), name, frames)
+    }
+
+    fn recording_of_size(size: (u32, u32), name: &str, frames: u32) -> (Encoder, PathBuf) {
+        let name = format!("vfx-preview-{name}-{}.mp4", std::process::id());
+        let out = std::env::temp_dir().join(name);
+        let mut encoder = Encoder::record(size, &out).expect("ffmpeg starts");
+        let frame = vec![vfx_core::cpu::Argb::<u8>::default(); (size.0 * size.1) as usize];
+        for _ in 0..frames {
+            encoder.write(&frame).expect("frame written");
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        (encoder, out)
+    }
+
+    fn played_size(out: &Path) -> Option<(u32, u32)> {
+        let info = Info::probe(Input::File(out.to_path_buf()), 1920);
+        info.ok().map(|info| info.size)
+    }
+
+    #[test]
+    fn early_stop_keeps_file() {
+        let (encoder, out) = recording("early-stop", 8);
+        assert!(matches!(encoder.finish_playable(&out, true), Ok(None)));
+        assert_eq!(played_size(&out), Some((64, 48)));
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn odd_size_is_padded() {
+        let (encoder, out) = recording_of_size((63, 47), "odd-size", 8);
+        assert!(matches!(encoder.finish_playable(&out, true), Ok(None)));
+        assert_eq!(played_size(&out), Some((64, 48)));
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// ffmpeg told to stop finishes the file, then exits with an error.
+    #[cfg(unix)]
+    #[test]
+    fn stopped_ffmpeg_keeps_file() {
+        let (encoder, out) = recording("stopped", 20);
+        let pid = encoder.child.id().to_string();
+        let status = std::process::Command::new("kill").arg(pid).status();
+        assert!(status.expect("kill runs").success());
+        let failure = encoder.finish_playable(&out, true);
+        assert!(matches!(failure, Ok(Some(VideoError::EncodeFailed(_)))));
+        assert_eq!(played_size(&out), Some((64, 48)));
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// A killed ffmpeg leaves a file with no index, which nothing plays.
+    #[test]
+    fn unplayable_file_is_removed() {
+        let (mut encoder, out) = recording("killed", 20);
+        encoder.child.kill().expect("killed");
+        assert!(encoder.finish_playable(&out, true).is_err());
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn empty_file_is_removed() {
+        let (encoder, out) = recording("empty", 0);
+        let failure = encoder.finish_playable(&out, false);
+        assert!(matches!(failure, Err(VideoError::NothingRecorded)));
+        assert!(!out.exists());
     }
 }

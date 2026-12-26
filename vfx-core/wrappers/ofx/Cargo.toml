@@ -10,3 +10,6 @@ description = "The OpenFX host target: any vfx-core effect as an OpenFX plugin."
 [dependencies]
 vfx-core = { path = "../.." }
 vfx-host = { path = "../common" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

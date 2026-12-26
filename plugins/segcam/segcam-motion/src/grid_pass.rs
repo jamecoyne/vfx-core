@@ -269,6 +269,7 @@ impl GridTarget {
             width: width as i32,
             height: height as i32,
             pixels,
+            hidden: Vec::new(),
         }
     }
 }
@@ -298,6 +299,12 @@ impl<P> GridReadback<P> {
     pub fn new(pass: Arc<GridPass>) -> Self {
         let ring = ReadbackRing::new(pass.device.clone());
         Self { pass, ring }
+    }
+
+    /// Drops every grid on its way and the textures and buffers kept for later ones. The indices
+    /// start over.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(Arc::clone(&self.pass));
     }
 
     /// Like [`GridReadback::submit`], with a payload for this grid. `payload` runs only when a

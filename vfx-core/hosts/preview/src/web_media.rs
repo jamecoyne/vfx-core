@@ -28,6 +28,27 @@ pub static CAMERAS: LazyLock<Vec<String>> = LazyLock::new(|| vec!["Webcam".to_st
 /// A file pick, dropped file or camera request, filled in when the browser answers.
 pub type Pending = Rc<RefCell<Option<Result<WebVideo, WebError>>>>;
 
+/// Takes what the browser opened, once it has a picture to show or an error. A video that is
+/// still loading stays in `pending`.
+pub fn take_opened(pending: &Pending) -> Option<Result<WebVideo, WebError>> {
+    let mut pending = pending.borrow_mut();
+    let failed = match &*pending {
+        Some(Ok(video)) if video.failed() => true,
+        Some(Ok(video)) if video.size().is_none() => return None,
+        _ => false,
+    };
+    let opened = pending.take()?;
+    Some(opened.and_then(|video| match failed {
+        true => Err(WebError::CantPlay(video.name.clone())),
+        false => Ok(video),
+    }))
+}
+
+/// Whether a video has been opened and has no picture yet.
+pub fn is_loading(pending: &Pending) -> bool {
+    matches!(&*pending.borrow(), Some(Ok(_)))
+}
+
 /// Why the browser could not give a video or camera; the text is shown in the panel.
 #[derive(Debug, thiserror::Error)]
 pub enum WebError {
@@ -52,10 +73,22 @@ pub enum WebError {
     NotMediaStream,
     #[error("{0} isn't a video")]
     NotVideoFile(String),
+    #[error("this browser can't play {0}")]
+    CantPlay(String),
     #[error("this browser has no camera access (it needs https or localhost)")]
     NoCameraAccess,
     #[error("the camera wasn't allowed or isn't there: {0}")]
     CameraDenied(String),
+}
+
+/// Whether the browser asks pages to save data (`navigator.connection.saveData`, which only
+/// some browsers have).
+pub fn saves_data() -> bool {
+    let property = |of: &JsValue, name: &str| js_sys::Reflect::get(of, &name.into()).ok();
+    web_sys::window()
+        .and_then(|window| property(&window.navigator(), "connection"))
+        .and_then(|connection| property(&connection, "saveData"))
+        .is_some_and(|saves| saves.is_truthy())
 }
 
 /// A `<video>` element playing a file or the camera.
@@ -212,6 +245,12 @@ impl WebVideo {
         let scale = (f64::from(MAX_IMAGE_SIDE) / f64::from(w.max(h))).min(1.0);
         let even = |n: u32| ((f64::from(n) * scale) as u32 / 2 * 2).max(2);
         Some((even(w), even(h)))
+    }
+
+    /// Whether the browser gave up on it: it can't read the file, or plays its sound alone.
+    pub fn failed(&self) -> bool {
+        let sound_alone = self.video.ready_state() >= 1 && self.video.video_width() == 0;
+        self.video.error().is_some() || (sound_alone && !self.is_camera())
     }
 
     /// Seconds into the video (for a camera, since it started).

@@ -40,6 +40,9 @@ vfx-plugin = { path = "../../../vfx-core/wrappers/plugin" }
 vfx-build = { path = "../../../vfx-core/wrappers/build" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+segcam-face = { path = "../segcam-face", default-features = false }
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["console"] }
 # std::time::Instant panics in browsers.
 web-time = "1.1.0"
 
@@ -50,6 +53,9 @@ pollster = "1.0.1"
 # the models on ONNX Runtime elsewhere.
 [target.'cfg(target_os = "macos")'.dependencies]
 segcam-face = { path = "../segcam-face", default-features = false }
+# The versions wgpu-hal uses: `first_use` copies in an atlas texture through them.
+objc2 = "0.6.5"
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLBlitCommandEncoder", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLResource", "MTLTexture", "MTLTypes"] }
 
 [target.'cfg(not(any(target_os = "macos", target_arch = "wasm32")))'.dependencies]
 segcam-face = { path = "../segcam-face" }

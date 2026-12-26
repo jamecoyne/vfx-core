@@ -1,0 +1,19 @@
+
+================================================================================
+Face and body models
+================================================================================
+
+Built into segcam's plugins on Windows, and part of the browser page.
+
+Face Mesh V2, from MediaPipe by Google. Apache License 2.0, whose text is at the top of this
+file. Changed: converted from TensorFlow Lite to ONNX by the QtMeshEditor project.
+https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker
+https://huggingface.co/fernandotonon/QtMeshEditor-facemesh-onnx
+
+PicoDet-S 416, from PaddleDetection by the PaddlePaddle Authors. Apache License 2.0, whose text
+is at the top of this file. The file is PaddleDetection's own ONNX export.
+https://github.com/PaddlePaddle/PaddleDetection
+
+YuNet, from the OpenCV Zoo. Its licence:
+https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet
+

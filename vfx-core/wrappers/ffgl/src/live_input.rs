@@ -1,6 +1,7 @@
-//! A CPU effect's frames when the host's frame also reaches it as a texture. The wrapper reads
-//! the current frame whole on every call to compare it with the last one. An effect that asks
-//! for the current frame's pixels gets them from a read of its own.
+//! A CPU effect's frames when the host's frame also reaches it as a texture. On Windows the
+//! current frame's pixels are read only if the effect asks for them. On macOS the wrapper reads
+//! the current frame whole on every call to compare it with the last one, and an effect that
+//! asks for the pixels gets them from a read of its own.
 
 use vfx_core::cpu::{Argb, FrameSource, History, Image, View};
 

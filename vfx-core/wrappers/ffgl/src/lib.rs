@@ -12,10 +12,16 @@
 //!
 //! CPU effects: the texture is read back as ARGB bytes into a history of recent frames
 //! (FFGL hands over one frame at a time), rendered on the CPU and uploaded again. Host
-//! time running backwards starts the history over.
+//! time running backwards starts the history over. On macOS, and on Windows with an NVIDIA GPU,
+//! an effect whose `frames_held` is 0 gets the frame as a texture on the device it draws on,
+//! and its pixels are read only when it asks for them (see `live_input`).
 
 mod argb_transfer;
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "windows")]
+mod imported_memory;
+#[cfg(target_os = "windows")]
+mod input_compare;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod live_input;
 mod params;
 #[cfg(target_os = "windows")]
@@ -28,6 +34,7 @@ mod timing;
 use std::ffi::{CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use vfx_core::cpu::{Argb, History, ImageMut, ViewMut};
 use vfx_core::hold::{Call, MAX_INCOMPLETE_TIME, RepeatRule};
@@ -163,15 +170,21 @@ struct CpuEffectState {
     kept_repeats: u64,
     /// How many calls rendered their frame again, logged when the instance is deleted.
     repeats_rendered_again: u64,
+    /// How many renders left windows out for lack of graphics memory, logged when the instance is
+    /// deleted.
+    renders_without_windows: u64,
     /// Whether the last frame went in as a texture, so the next texture input can be compared
     /// with it. Frames through RAM, a new size and a restart clear it.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     last_was_texture: bool,
+    /// Whether the history's newest slot was left unfilled, for a frame that went in as a
+    /// texture. The next frame through RAM can't be compared with it.
+    newest_slot_unfilled: bool,
     /// The last texture input's pixels, which the next one is compared with.
     #[cfg(target_os = "macos")]
     last_input: Vec<Argb<u8>>,
     /// The current frame's pixels, when read on request.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     input_pixels: Vec<Argb<u8>>,
 }
 
@@ -185,7 +198,7 @@ impl CpuEffectState {
         self.repeats.restart();
         self.newest_frame = None;
         self.shown = None;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.last_was_texture = false;
         }
@@ -210,9 +223,6 @@ struct Instance {
     /// Frames go through RAM: `VFX_FFGL_PATH=ram`, or the interop failed for this instance.
     #[cfg(target_os = "macos")]
     interop_disabled: bool,
-    /// The frame a CPU effect may draw its output into, on the interop's device.
-    #[cfg(target_os = "windows")]
-    gpu_output_frame: Option<shared::OutputFrame>,
     /// RAM path renders until the plugin's own device is destroyed, for tests.
     renders_until_own_device_loss: Option<u32>,
     /// Texture input reads until one fails, for tests.
@@ -318,11 +328,13 @@ impl Instance {
                 shown: None,
                 kept_repeats: 0,
                 repeats_rendered_again: 0,
-                #[cfg(target_os = "macos")]
+                renders_without_windows: 0,
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 last_was_texture: false,
+                newest_slot_unfilled: false,
                 #[cfg(target_os = "macos")]
                 last_input: Vec::new(),
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 input_pixels: Vec::new(),
             }
         });
@@ -338,11 +350,15 @@ impl Instance {
             #[cfg(target_os = "macos")]
             interop: None,
             #[cfg(target_os = "windows")]
-            interop: shared::InteropSlot::new(ram_path_forced()),
+            interop: shared::InteropSlot::new(
+                ram_path_forced(),
+                match vfx_host::plugin().kind {
+                    Kind::Cpu => shared::ImageFormat::Rgba8,
+                    Kind::Gpu => shared::ImageFormat::Rgba32Float,
+                },
+            ),
             #[cfg(target_os = "macos")]
             interop_disabled: ram_path_forced(),
-            #[cfg(target_os = "windows")]
-            gpu_output_frame: None,
             renders_until_own_device_loss: std::env::var("VFX_FFGL_LOSE_OWN_DEVICE_AFTER")
                 .ok()
                 .and_then(|count| count.parse().ok()),
@@ -439,6 +455,7 @@ unsafe fn dispatch(code: u32, input: FFMixed, instance_ptr: *mut Instance) -> FF
         FF_DEINITIALISE => {
             #[cfg(target_os = "macos")]
             finish_preparing();
+            vfx_host::unload(&LOG);
             FFMixed::success()
         }
         FF_GET_EXTENDED_INFO => FFMixed::ptr(&descriptors().extended),
@@ -564,9 +581,19 @@ unsafe fn dispatch(code: u32, input: FFMixed, instance_ptr: *mut Instance) -> FF
                 if let Some(cpu) = &instance.cpu_effect {
                     let kept = cpu.kept_repeats;
                     let again = cpu.repeats_rendered_again;
+                    // The log drops a line it has. For tests that need one from each instance.
+                    static DELETED: AtomicU32 = AtomicU32::new(0);
+                    let number = match std::env::var_os("VFX_FFGL_NUMBER_REPEAT_COUNTS") {
+                        Some(_) => {
+                            format!(", deletion {}", DELETED.fetch_add(1, Ordering::Relaxed))
+                        }
+                        None => String::new(),
+                    };
                     LOG.note(&format!(
-                        "repeats shown from the kept output: {kept}, rendered again: {again}"
+                        "repeats shown from the kept output: {kept}, rendered again: {again}{number}"
                     ));
+                    let without = cpu.renders_without_windows;
+                    LOG.note(&format!("renders that left windows out: {without}{number}"));
                 }
                 unsafe {
                     instance.output_texture.delete();
@@ -697,7 +724,12 @@ unsafe fn process_frame(instance: &mut Instance, args: *const ProcessOpenGLStruc
     }
 }
 
-/// A CPU effect: the frame through RAM as ARGB bytes, into the history, rendered and back.
+/// Renders one frame of a CPU effect into the host's bound framebuffer and returns whether a
+/// frame was drawn. If the effect can't draw, the host's input is drawn in its place.
+///
+/// The effect gets the frame as a texture when its `frames_held` is 0 and the shared frames
+/// are set up (macOS, and Windows on an NVIDIA GPU). Its pixels are then read only if it asks
+/// for them. In every other case the frame is read back and goes into the history as ARGB bytes.
 unsafe fn process_cpu(
     instance: &mut Instance,
     args: &ProcessOpenGLStruct,
@@ -706,11 +738,9 @@ unsafe fn process_cpu(
     let values = instance.effect_values();
     let time = instance.time.unwrap_or(0.0);
     let (w, h) = (input_texture.Width, input_texture.Height);
+    let hardware = (input_texture.HardwareWidth, input_texture.HardwareHeight);
     // SAFETY: the host's context is current.
-    #[cfg(target_os = "windows")]
-    let gpu_output_ready = unsafe { prepare_gpu_output(instance, (w, h)) };
-    // SAFETY: the host's context is current.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let gpu_frames_ready = unsafe { prepare_gpu_frames(instance, (w, h)) };
     let Some(cpu) = instance.cpu_effect.as_mut() else {
         return false;
@@ -754,24 +784,23 @@ unsafe fn process_cpu(
         unsafe { timing::finish_queued_gl() };
     }
     let started = std::time::Instant::now();
-    // The frame goes in as a texture to an effect whose `frames_held` is 0.
     #[cfg(target_os = "macos")]
     let interop = instance.interop.as_ref().filter(|_| gpu_frames_ready);
+    #[cfg(target_os = "windows")]
+    let interop = instance.interop.current().filter(|_| gpu_frames_ready);
+    // The frame goes in as a texture to an effect whose `frames_held` is 0.
     #[cfg(target_os = "macos")]
     let texture_input = interop.filter(|_| frames_held == 0);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let texture_input =
+        interop.filter(|interop| frames_held == 0 && interop.supports_texture_input());
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let texture_input: Option<()> = None;
+    // A texture input is compared whole with the last one, so a repeat is known exactly.
     #[cfg(target_os = "macos")]
     if let Some(interop) = texture_input {
         // SAFETY: the context is current and the host supplies its texture and FBO.
-        unsafe {
-            interop.fill_input(
-                input_texture.Handle,
-                (input_texture.HardwareWidth, input_texture.HardwareHeight),
-                args.HostFBO,
-            )
-        };
-        // The input is compared whole with the last one, so a repeat is known exactly.
+        unsafe { interop.fill_input(input_texture.Handle, hardware, args.HostFBO) };
         let mut pixels = std::mem::take(&mut cpu.input_pixels);
         pixels.resize(w as usize * h as usize, Argb::default());
         let read = if Instance::input_read_fails(&mut instance.reads_until_input_failure) {
@@ -789,29 +818,63 @@ unsafe fn process_cpu(
         }
         let changed = !cpu.last_was_texture || pixels != cpu.last_input;
         cpu.input_pixels = std::mem::replace(&mut cpu.last_input, pixels);
-        cpu.last_was_texture = true;
         // An empty history needs the frame, repeat or not.
         if changed || cpu.history.is_empty() {
             cpu.history.push_slot(frames_before, frames_held);
+            cpu.newest_slot_unfilled = true;
         }
+        cpu.last_was_texture = true;
+    }
+    // The device takes the shared images for the render, and the present gives them back.
+    #[cfg(target_os = "windows")]
+    if let Some(interop) = texture_input {
+        let taken = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the context is current, GL owns both images between frames, and the
+            // host's texture has the image size and allocated size `hardware`.
+            unsafe { interop.fill_input(input_texture.Handle, hardware, args.HostFBO) };
+            // SAFETY: the context is current and GL still owns both images.
+            unsafe { interop.take_input() }
+        }))
+        .unwrap_or_else(|_| Err(shared::InteropError::Failed("the handover panicked".into())));
+        let changed = match taken {
+            Ok(changed) => changed,
+            Err(e) => {
+                cpu.shown = None;
+                cpu.last_was_texture = false;
+                instance.interop.record_render_error(e);
+                // SAFETY: the context is current with the host's framebuffer bound.
+                unsafe { draw_input(instance, input_texture) };
+                return true;
+            }
+        };
+        // An empty history needs the frame, repeat or not.
+        if changed || !cpu.last_was_texture || cpu.history.is_empty() {
+            cpu.history.push_slot(frames_before, frames_held);
+            cpu.newest_slot_unfilled = true;
+        }
+        cpu.last_was_texture = true;
     }
     if texture_input.is_none() {
         // SAFETY: the context is current and the canvas has the declared image size.
         unsafe {
             canvas.read(
                 input_texture.Handle,
-                (input_texture.HardwareWidth, input_texture.HardwareHeight),
+                hardware,
                 args.HostFBO,
                 cpu.history.push_slot(frames_before, frames_held),
             )
         };
-        cpu.history.drop_repeat();
+        if !std::mem::take(&mut cpu.newest_slot_unfilled) {
+            cpu.history.drop_repeat();
+        }
         // The next texture input is new, whatever it holds.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             cpu.last_was_texture = false;
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let input_on_gpu = texture_input.is_some();
     let read_time = started.elapsed();
     let ctx = Context {
         frame: cpu.history.frame_number(),
@@ -823,15 +886,7 @@ unsafe fn process_cpu(
         w as i32,
         h as i32,
     ));
-    #[cfg(target_os = "windows")]
-    let texture = (instance.interop.current())
-        .zip(instance.gpu_output_frame.as_ref())
-        .filter(|_| gpu_output_ready)
-        .map(|(interop, output)| vfx_core::GpuFrame {
-            gpu: interop.gpu(),
-            frame: output.frame(),
-        });
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let texture = interop.map(|interop| vfx_core::GpuFrame {
         gpu: interop.gpu(),
         frame: interop.output(),
@@ -869,7 +924,7 @@ unsafe fn process_cpu(
         Some(texture) => FrameOut::Texture(texture),
         None => FrameOut::Pixels(out),
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let rendered = match texture_input {
         _ if show_kept => Ok(()),
         Some(interop) => {
@@ -877,10 +932,21 @@ unsafe fn process_cpu(
                 gpu: interop.gpu(),
                 frame: interop.input(),
             });
+            #[cfg(target_os = "macos")]
             let mut read = |pixels: &mut [Argb<u8>]| interop.read_input(pixels);
+            // The shared input image is the device's during the render, so the pixels come
+            // from the host's texture.
+            #[cfg(target_os = "windows")]
+            let mut read = |pixels: &mut [Argb<u8>]| -> Result<(), !> {
+                // SAFETY: the context is current, and `pixels` holds a frame of the canvas's
+                // size.
+                unsafe { canvas.read(input_texture.Handle, hardware, args.HostFBO, pixels) };
+                Ok(())
+            };
             let mut frames =
                 live_input::LiveFrames::new(&mut cpu.history, &mut read, &mut cpu.input_pixels);
             let rendered = (cpu.effect).render(&mut frames, frame_count, input, out, &values, &ctx);
+            #[cfg(target_os = "macos")]
             if let Some(e) = frames.failed {
                 LOG.note(&format!("warning: passing the frame through: {e}"));
                 cpu.shown = None;
@@ -895,7 +961,7 @@ unsafe fn process_cpu(
             (cpu.effect).render(&mut cpu.history, frame_count, input, out, &values, &ctx)
         }
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let rendered = match show_kept {
         true => Ok(()),
         false => {
@@ -924,10 +990,18 @@ unsafe fn process_cpu(
                 vfx_host::CpuRenderError::Panicked => {
                     Some(shared::InteropError::Failed(e.to_string()))
                 }
-                vfx_host::CpuRenderError::Render(_) => None,
+                // The texture path stays in use, so GL gets a texture input's images back.
+                vfx_host::CpuRenderError::Render(_) => instance.interop.current().and_then(
+                    // SAFETY: the context is current.
+                    |interop| unsafe { interop.return_images() }.err(),
+                ),
             };
             if let Some(error) = interop_error {
                 instance.interop.record_render_error(error);
+            }
+            use vfx_core::RenderError::{Gpu, Internal, OutOfMemory};
+            if let vfx_host::CpuRenderError::Render(OutOfMemory | Gpu(_) | Internal(_)) = &e {
+                instance.interop.drop_effect_frames();
             }
         }
         #[cfg(target_os = "macos")]
@@ -960,16 +1034,16 @@ unsafe fn process_cpu(
     #[cfg(target_os = "windows")]
     if on_gpu {
         instance.interop.inject_loss_before_present();
-        let presented = (instance.interop.current())
-            .zip(instance.gpu_output_frame.as_ref())
-            .map(|(interop, output)| {
-                // SAFETY: the context is current with the host's framebuffer bound, and the effect
-                // wrote the frame into a texture on the interop's device.
-                catch_unwind(AssertUnwindSafe(|| unsafe {
-                    interop.present(output.frame())
-                }))
+        let hang_due = instance.interop.hang_due();
+        let presented = instance.interop.current().map(|interop| {
+            if hang_due {
+                return Err(shared::InteropError::Hung);
+            }
+            // SAFETY: the context is current with the host's framebuffer bound, and the effect
+            // drew into the interop's output frame.
+            catch_unwind(AssertUnwindSafe(|| unsafe { interop.present() }))
                 .unwrap_or_else(|_| Err(shared::InteropError::Failed("the render panicked".into())))
-            });
+        });
         if let Some(Err(e)) = presented {
             // This frame exists only in the texture, so the input is shown instead. The next
             // frames go through RAM.
@@ -993,8 +1067,15 @@ unsafe fn process_cpu(
         }
     }
     if !show_kept {
-        let incomplete = cpu.effect.report().incomplete;
-        cpu.repeats.rendered(now, incomplete, call);
+        let report = cpu.effect.report();
+        cpu.repeats.rendered(now, report.incomplete, call);
+        if report.atlas_full {
+            cpu.renders_without_windows += 1;
+            let name = vfx_host::plugin().info.name;
+            LOG.note(&format!(
+                "warning: {name} ran out of graphics memory and left out the oldest windows."
+            ));
+        }
         cpu.shown = Some(this_call);
     }
     if let Some(stage_times) = cpu.stage_times.as_mut() {
@@ -1026,7 +1107,10 @@ unsafe fn process_cpu(
     let on_gpu_path =
         "render path: CPU effect, frames kept on the GPU (IOSurface shared with OpenGL)";
     #[cfg(not(target_os = "macos"))]
-    let on_gpu_path = "render path: CPU effect, output kept on the GPU (Vulkan shared with OpenGL)";
+    let on_gpu_path = match input_on_gpu {
+        true => "render path: CPU effect, frames kept on the GPU (Vulkan shared with OpenGL)",
+        false => "render path: CPU effect, output kept on the GPU (Vulkan shared with OpenGL)",
+    };
     LOG.note(match on_gpu {
         true => on_gpu_path,
         false => "render path: CPU effect through RAM (texture readback)",
@@ -1049,25 +1133,20 @@ unsafe fn draw_input(instance: &Instance, input_texture: &FFGLTextureStruct) {
     }
 }
 
-/// Sets up a CPU effect's GPU output at `size` and returns whether this render can offer it.
-/// The images and the frame are kept as long as the size stays the same, so the render thread
-/// allocates them only when the size changes.
+/// Sets up a CPU effect's shared images at `size` and returns whether this render can use them.
+/// They are kept as long as the size stays the same, so the render thread allocates them only
+/// when the size changes.
 ///
 /// # Safety
 /// The host's context must be current.
 #[cfg(target_os = "windows")]
-unsafe fn prepare_gpu_output(instance: &mut Instance, size: (u32, u32)) -> bool {
+unsafe fn prepare_gpu_frames(instance: &mut Instance, size: (u32, u32)) -> bool {
     if vfx_core::Gpu::shared().is_none() {
-        LOG.note("GPU output not set up: no device is shared with OpenGL");
+        LOG.note("GPU frames not set up: no device is shared with OpenGL");
         return false;
     }
     // SAFETY: the context is current.
-    let Some(interop) = (unsafe { instance.interop.ready(size) }) else {
-        instance.gpu_output_frame = None;
-        return false;
-    };
-    shared::OutputFrame::keep_or_make(&mut instance.gpu_output_frame, interop.gpu(), size);
-    true
+    unsafe { instance.interop.ready(size) }.is_some()
 }
 
 /// Ends the texture path after a render on it failed with `e`: a lost device ends sharing, and
@@ -1303,18 +1382,13 @@ unsafe fn process_gpu(
     };
     LOG.note("render path: GPU through RAM (texture readback)");
     Instance::inject_own_device_loss(&mut instance.renders_until_own_device_loss, &device);
-    let result = match catch_unwind(AssertUnwindSafe(|| {
-        pipeline::run(device.gpu(), vfx_host::pool_key(&device), &job)
-    })) {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => {
+    let key = vfx_host::pool_key(&device);
+    let result = match pipeline::run(device.gpu(), key, &job, pipeline::LIVE_LOCK_TIMEOUT) {
+        Ok(result) => result,
+        Err(error) => {
             LOG.note(&format!(
                 "warning: GPU render failed, passing frames through: {error}"
             ));
-            return pass_through(blit);
-        }
-        Err(_) => {
-            LOG.note("warning: GPU render failed, passing frames through: it panicked");
             return pass_through(blit);
         }
     };
@@ -1377,6 +1451,15 @@ mod tests {
         /// Kept between renders, so the wrapper passes on a device loss.
         fn keeps_state(&self) -> bool {
             true
+        }
+
+        fn frames_before(&self, _: &ParamValues, _: Option<f64>) -> usize {
+            1
+        }
+
+        /// None, so frames go in as textures.
+        fn frames_held(&self, _: &ParamValues, _: Option<f64>) -> usize {
+            0
         }
 
         fn render(
@@ -1588,6 +1671,54 @@ mod tests {
                 !prepare_gpu_frames(&mut instance, (16, 16)),
                 "the next frame took the texture path again"
             );
+        }
+    }
+
+    /// A texture frame's history slot isn't filled, so the first frame through RAM after
+    /// a device loss is a new frame even if it equals what the slot holds.
+    #[test]
+    #[ignore = "needs an accelerated OpenGL context"]
+    fn ram_frame_after_texture_is_new() {
+        const SIZE: (u32, u32) = (16, 16);
+        let _turn = INITIALISE.lock().unwrap_or_else(|e| e.into_inner());
+        let _context = current_context();
+        initialise_twice();
+        let shared = vfx_core::Gpu::shared().expect("an adapter: CI has Metal on macOS");
+        let mut instance = Instance::new();
+        let mut host_input = gl::Texture::new();
+        let mut host_output = gl::Texture::new();
+        // SAFETY: the context is current for the rest of the test.
+        unsafe {
+            host_output.allocate(SIZE);
+            let framebuffer = gl::TextureFramebuffer::new(host_output.handle, gl::TEXTURE_2D, SIZE)
+                .expect("a framebuffer");
+            let mut show = |instance: &mut Instance, level: u8| {
+                host_input.upload_bytes(SIZE, &[level; 16 * 16 * 4]);
+                let mut input = FFGLTextureStruct {
+                    Width: SIZE.0,
+                    Height: SIZE.1,
+                    HardwareWidth: SIZE.0,
+                    HardwareHeight: SIZE.1,
+                    Handle: host_input.handle,
+                };
+                let mut inputs = [&raw mut input];
+                let args = ProcessOpenGLStruct {
+                    numInputTextures: 1,
+                    inputTextures: inputs.as_mut_ptr(),
+                    HostFBO: 0,
+                };
+                framebuffer.draw_into(0, || assert!(process_frame(instance, &args)));
+                let cpu = instance.cpu_effect.as_ref().expect("a CPU effect");
+                (cpu.last_was_texture, cpu.history.frame_number())
+            };
+            assert_eq!(show(&mut instance, 255), (true, 0));
+            assert_eq!(show(&mut instance, 128), (true, 1));
+            shared.device.destroy();
+            // The slots were never written, so they hold zeros.
+            assert_eq!(show(&mut instance, 0), (false, 2));
+            // The same frame again is a repeat.
+            assert_eq!(show(&mut instance, 0), (false, 2));
+            framebuffer.delete();
         }
     }
 

@@ -1,5 +1,7 @@
 /* segcam Motion's sequence and timing checks, using the host above. */
 static int logged_entry(const char *message, double *number); /* defined in the host, after this file */
+static long log_length(void);                                 /* the same */
+static void check_logged_repeats(long since, int expected);   /* the same */
 static void segcam_options(void *inst, int mode, int custom) {
     set(inst, "Output", (float)mode);
     set(inst, "Detect", 0.0f);
@@ -60,6 +62,8 @@ static int segcam_stream(int argc, char **argv) {
     int custom = !strcmp(argv[9], "custom"), rewind = strstr(argv[9], "rewind") != NULL;
     int resize = strstr(argv[9], "resize") != NULL;
     enum { CHANGED_REPEAT = 30, RESIZE_PRELUDE = 5 };
+    int failed_before = failures;
+    long case_start = log_length();
     void *ready = segcam_ready(w, h);
     void *inst = instantiate(w, h);
     segcam_options(inst, mode, custom);
@@ -128,21 +132,45 @@ static int segcam_stream(int argc, char **argv) {
        because its picture was incomplete. Which repeat renders again depends on how long each
        render took, so only the sum is checked. */
     if (twice) {
-        double kept = -1, again = -1;
         /* The resize prelude hands its one picture over RESIZE_PRELUDE times at time 0. */
         int expected = n - (mode == 0 && n > CHANGED_REPEAT) + (resize ? RESIZE_PRELUDE - 1 : 0);
-        CHECK(logged_entry("repeats shown from the kept output: ", &kept)
-                  && logged_entry(", rendered again: ", &again),
-              "no count of repeats in the log");
-        CHECK(kept > 0 && kept + again == expected, "%.0f repeats showed the kept output and "
-              "%.0f rendered again, expected %d in all", kept, again, expected);
+        check_logged_repeats(case_start, expected);
     }
     CHECK(call(DEINSTANTIATE_GL, u(0), ready).u == 0, "delete warm up instance");
     check_context();
     CHECK(glGetError() == GL_NO_ERROR, "GL error after sequence");
+#ifdef _WIN32
+    /* Every frame this process drew went in as a texture: the log names each path once. */
+    if (getenv("FFGL_MINIHOST_REQUIRE_TEXTURE_INPUT")) {
+        CHECK(logged_entry("render path: CPU effect, frames kept on the GPU", NULL),
+              "no frame went in as a texture");
+        CHECK(!logged_entry("render path: CPU effect through RAM", NULL)
+                  && !logged_entry("render path: CPU effect, output kept on the GPU", NULL),
+              "a frame went in through RAM");
+    }
+#endif
     free_frame(&f); free(raw); free(texels);
     fclose(in);
     CHECK(fclose(out) == 0, "close output failed");
+    return failures > failed_before;
+}
+
+/* Runs the sequences stdin names, a line each with segcam_stream's arguments, separated by tabs, all
+   in this process and so on one device. Prints `case done CODE` after each. */
+static int segcam_streams(void) {
+    /* Kept to the end: the last instance to go releases what segcam built on the device. */
+    void *ready = segcam_ready(320, 180);
+    char line[4096];
+    while (fgets(line, sizeof line, stdin)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *argv[10] = {"minihost", "plugin", "segcam-stream"};
+        int argc = 3;
+        for (char *field = strtok(line, "\t"); field && argc < 10; field = strtok(NULL, "\t")) argv[argc++] = field;
+        int code = segcam_stream(argc, argv);
+        printf("case done %d\n", code);
+        fflush(stdout);
+    }
+    CHECK(call(DEINSTANTIATE_GL, u(0), ready).u == 0, "delete the kept instance");
     return failures ? 1 : 0;
 }
 
@@ -247,6 +275,36 @@ static GLuint segcam_texture(int w, int h, int side) {
     return tex;
 }
 
+#ifdef _WIN32
+/* The frame size going back and forth, on one instance and then on new ones. NVIDIA's driver keeps
+   what OpenGL imported, so there the memory imported for a size has to serve it again. */
+static void segcam_size_cycles(void) {
+    int reuses = strstr((const char *)glGetString(GL_VENDOR), "NVIDIA") != NULL;
+    int sizes[][2] = {{640, 360}, {320, 180}, {480, 270}};
+    void *ready = segcam_ready(64, 48);
+    double first_cycle = -1, imports = -1;
+    for (int cycle = 0; cycle < 6; cycle++) {
+        void *inst = instantiate(640, 360);
+        segcam_options(inst, 3, 0);
+        for (int n = 0; n < 12; n++) {
+            int *size = sizes[n / 4];
+            Frame f = frame(size[0], size[1], size[0], size[1]);
+            double time = n / 60.0;
+            CHECK(call(SET_TIME, ptr(&time), inst).u == 0, "set time failed");
+            CHECK(render(inst, &f), "render %d of cycle %d failed", n, cycle);
+            free_frame(&f);
+        }
+        CHECK(call(DEINSTANTIATE_GL, u(0), inst).u == 0, "delete of cycle %d failed", cycle);
+        CHECK(logged_entry("OpenGL imports of shared memory: ", &imports), "no import was logged");
+        if (cycle == 0) first_cycle = imports;
+    }
+    CHECK(!reuses || imports == first_cycle, "%.0f imports after 6 size cycles, %.0f after the first",
+          imports, first_cycle);
+    CHECK(call(DEINSTANTIATE_GL, u(0), ready).u == 0, "delete warm up instance");
+    CHECK(glGetError() == GL_NO_ERROR, "GL error after the size cycles");
+}
+#endif
+
 static void segcam_timing(void) {
     const char *names[] = {"Overlay", "Motion matte", "Box matte", "Swarm"};
     int sizes[][2] = {{1280, 720}, {1920, 1080}};
@@ -287,3 +345,7 @@ static void segcam_timing(void) {
         free_frame(&f);
     }
 }
+
+#ifdef _WIN32
+#include "quit.h"
+#endif

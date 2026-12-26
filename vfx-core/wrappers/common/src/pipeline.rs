@@ -2,14 +2,19 @@
 //! textures is the expensive part of a render, so an instance is prepared once per
 //! (device, size) and then reused.
 //!
-//! Each render leases an instance from the pool and returns it when the lease drops. With
+//! Each render leases an instance from the pool and returns it with [`Lease::keep`]. With
 //! Multi-Frame Rendering several renders run at once, and each one gets its own. The CPU
 //! path fills the lease's frames from RAM; the GPU-native paths fill them on the GPU.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use vfx_core::wgpu;
-use vfx_core::{Context, DeviceFaults, Effect, Frame, Gpu, ParamValues, Processor, Readback};
+use vfx_core::{
+    Context, DeviceFaults, Effect, Frame, Gpu, ParamValues, PollFailure, Processor, Readback,
+    ReadbackError, RenderError,
+};
 
 /// Render format. Float keeps HDR values intact; hosts convert 8- and 16-bit pixels.
 pub const FRAME_FORMAT: vfx_core::wgpu::TextureFormat = vfx_core::wgpu::TextureFormat::Rgba32Float;
@@ -50,7 +55,9 @@ pub struct Spec<'a> {
 }
 
 /// A prepared instance borrowed from the pool, for one frame. Fill `input` (and
-/// `layer`), call [`Lease::render`], then read `output`.
+/// `layer`), call [`Lease::render`], then read `output`. Once the render is known to have caused
+/// no error, [`Lease::keep`] returns the instance to the pool. Dropping the lease drops the
+/// instance, because one whose textures failed to allocate fails every later render.
 pub struct Lease<'a> {
     prepared: Option<Prepared>,
     spec: &'a Spec<'a>,
@@ -97,10 +104,8 @@ impl<'a> Lease<'a> {
         p.effect
             .render_layers(gpu, &p.input, layers, &p.output, spec.values, &spec.ctx);
     }
-}
 
-impl Drop for Lease<'_> {
-    fn drop(&mut self) {
+    pub fn keep(mut self) {
         if let Some(prepared) = self.prepared.take() {
             put_back(prepared);
         }
@@ -114,43 +119,135 @@ pub struct Job<'a> {
     pub layer: Option<&'a [f32]>,
 }
 
-/// How long [`run`] waits for the software draw lock, as long as segcam waits for a render
-/// on a software adapter, which can hold it.
-#[cfg(not(target_arch = "wasm32"))]
-const SOFTWARE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a live host's render waits for the software draw lock, as long as segcam waits for
+/// a render on a software adapter, which can hold it.
+pub const LIVE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Why [`run`] failed.
+/// The same for an editor, where a dozen renders can queue for the lock.
+#[cfg(not(target_arch = "wasm32"))]
+const EDITOR_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The effect's render panicked.
 #[derive(Debug, thiserror::Error)]
-pub enum RunError {
-    /// One of the render's calls caused a validation error.
-    #[error(transparent)]
-    Validation(#[from] wgpu::Error),
-    /// On a software adapter, other draws held the process's software draw lock.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[error(transparent)]
-    SoftwareLock(#[from] vfx_core::device::LockTimeout),
-}
+#[error("the render panicked")]
+struct RenderPanicked;
 
 /// Renders `job` on `gpu`, with what was prepared under the pool key `device`. On a
-/// software adapter it holds the process's software draw lock until the readback is done.
-pub fn run(gpu: &Gpu, device: usize, job: &Job) -> Result<Vec<f32>, RunError> {
+/// software adapter it holds the process's software draw lock until the readback is done, and
+/// waits up to `lock_timeout` for it.
+pub fn run(
+    gpu: &Gpu,
+    device: usize,
+    job: &Job,
+    #[cfg_attr(target_arch = "wasm32", expect(unused_variables))] lock_timeout: Duration,
+) -> Result<Vec<f32>, RenderError> {
     #[cfg(not(target_arch = "wasm32"))]
-    let _software = vfx_core::device::software_draw_lock(&gpu.device, SOFTWARE_LOCK_TIMEOUT)?;
-    Ok(checked(gpu, || render_pixels(gpu, device, job))?)
+    let _software = vfx_core::device::software_draw_lock(&gpu.device, lock_timeout)
+        .map_err(|e| RenderError::Internal(Box::new(e)))?;
+    let rendered = catch_unwind(AssertUnwindSafe(|| {
+        checked(gpu, || render_pixels(gpu, device, job))
+    }));
+    let error = match rendered {
+        Ok(Ok(Ok((lease, pixels)))) => {
+            lease.keep();
+            return Ok(pixels);
+        }
+        Ok(Ok(Err(error))) => error.into(),
+        Ok(Err(error)) => error.into(),
+        Err(_) => RenderError::Internal(Box::new(RenderPanicked)),
+    };
+    // Work on a lost device can panic before wgpu reports the loss.
+    let polled = vfx_core::poll_device(&gpu.device, wgpu::PollType::Poll);
+    if matches!(polled, Err(PollFailure::DeviceLost)) || gpu.faults().lost().is_some() {
+        return Err(RenderError::DeviceLost);
+    }
+    Err(error)
 }
 
-/// Runs `render` in a validation error scope and fails with the first error its calls made.
-/// The scope belongs to this thread, so another render's error doesn't fail this one.
+/// Why [`render_for_editor`] has no pixels.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, thiserror::Error)]
+pub enum EditorError {
+    #[error(transparent)]
+    Render(RenderError),
+    /// There is no device, and an earlier render in this outage already waited and timed out.
+    /// The host reports an outage once.
+    #[error(transparent)]
+    StillNoDevice(RenderError),
+}
+
+/// Renders `job` on the core slot's device. If that fails because there is no device, it waits for
+/// the slot's next one ([`crate::wait_for_next_device`]) and renders once more. If the GPU ran out
+/// of memory, it frees the pool's idle instances and renders once more. On an error the host has to
+/// fail its render, because the frame may be part of an export.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_for_editor(log: &crate::diag::Log, job: &Job) -> Result<Vec<f32>, EditorError> {
+    let error = match run_on_slot(log, job) {
+        Err(error) if error.needs_device() => error,
+        rendered => return rendered.map_err(EditorError::Render),
+    };
+    match crate::wait_for_next_device() {
+        crate::NextDevice::Ready => {
+            log.note(&format!("{error}: rendering the frame again"));
+            run_on_slot(log, job).map_err(EditorError::Render)
+        }
+        crate::NextDevice::RanOut => Err(EditorError::Render(error)),
+        crate::NextDevice::StillOut => Err(EditorError::StillNoDevice(error)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_on_slot(log: &crate::diag::Log, job: &Job) -> Result<Vec<f32>, RenderError> {
+    use vfx_core::device::{NoDevice, slot};
+    evict_lost();
+    let device = slot().try_wait().map_err(|why| match why {
+        NoDevice::Lost(_) => RenderError::DeviceLost,
+        NoDevice::Opening => RenderError::DeviceOpening,
+        why => {
+            log.note(&format!("warning: no GPU available: {why}"));
+            RenderError::DeviceOpening
+        }
+    })?;
+    let (gpu, key) = (device.gpu(), crate::pool_key(&device));
+    let rendered = run(gpu, key, job, EDITOR_LOCK_TIMEOUT);
+    if !matches!(rendered, Err(RenderError::OutOfMemory)) {
+        return rendered;
+    }
+    log.note("warning: the GPU ran out of memory, rendering again without idle instances");
+    forget_device(key);
+    // wgpu frees their memory as it's polled, once the GPU is done with them.
+    let _ = vfx_core::poll_device(
+        &gpu.device,
+        wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(5)),
+        },
+    );
+    run(gpu, key, job, EDITOR_LOCK_TIMEOUT)
+}
+
+/// Runs `render` in error scopes and fails if one of its calls caused an error. The scopes belong
+/// to this thread, so another render's error doesn't fail this one.
 pub fn checked<T>(gpu: &Gpu, render: impl FnOnce() -> T) -> Result<T, wgpu::Error> {
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    use wgpu::ErrorFilter::{Internal, OutOfMemory, Validation};
+    let scopes =
+        [Validation, OutOfMemory, Internal].map(|filter| gpu.device.push_error_scope(filter));
     let rendered = render();
-    match pollster::block_on(scope.pop()) {
+    let [validation, out_of_memory, internal] = scopes;
+    // Scopes pop in reverse order. Running out of memory causes validation errors too, so it is
+    // the one to report.
+    let errors = [internal, out_of_memory, validation].map(|s| pollster::block_on(s.pop()));
+    match errors.into_iter().flatten().next() {
         Some(error) => Err(error),
         None => Ok(rendered),
     }
 }
 
-fn render_pixels(gpu: &Gpu, device: usize, job: &Job) -> Vec<f32> {
+fn render_pixels<'a>(
+    gpu: &Gpu,
+    device: usize,
+    job: &'a Job,
+) -> Result<(Lease<'a>, Vec<f32>), ReadbackError> {
     let mut lease = Lease::new(gpu, device, &job.spec);
     lease.input().write(gpu, bytemuck::cast_slice(job.input));
     if let Some(layer) = job.layer {
@@ -161,9 +258,11 @@ fn render_pixels(gpu: &Gpu, device: usize, job: &Job) -> Vec<f32> {
         .prepared
         .as_mut()
         .expect("lease holds an instance until dropped");
-    p.readback
+    let pixels = p
+        .readback
         .get_or_insert_with(|| Readback::new(gpu, &p.output))
-        .read_f32(gpu, &p.output)
+        .read_f32(gpu, &p.output)?;
+    Ok((lease, pixels))
 }
 
 /// Drops what was prepared on the device `device` keys: it's lost, and a new device may be given
@@ -295,5 +394,56 @@ mod tests {
         use vfx_core::device::{DeviceRequest, open};
         let gpu = open(&DeviceRequest::from_env()).expect("a GPU adapter, WARP on Windows");
         assert!(matches!(checked(&gpu, || 7), Ok(7)));
+    }
+
+    mod run {
+        use super::*;
+        use crate::{Info, Kind, Plugin};
+
+        static TEST_PLUGIN: Plugin = Plugin::new(
+            Info {
+                name: "Test",
+                short_name: "Test",
+                category: "Test",
+                description: "",
+                file: "VfxHostTest",
+                id: "com.vfx-core.test",
+                ae_match_name: "VfxHostTest",
+                ffgl_code: "TEST",
+                version: [0, 0, 0],
+            },
+            Kind::Gpu,
+            || Processor::Gpu(Box::new(vfx_core::effects::ColorAdjust::default())),
+        );
+
+        /// Renders one row of `width` pixels under the pool key `device`.
+        fn run_row(device: usize, width: u32) -> Result<Vec<f32>, RenderError> {
+            use vfx_core::device::{DeviceRequest, open};
+            crate::register(&TEST_PLUGIN);
+            let gpu = open(&DeviceRequest::from_env()).expect("a GPU adapter, WARP on Windows");
+            let spec = Spec {
+                values: &crate::plugin().defaults(),
+                ctx: Context::at(0.0),
+                width,
+                height: 1,
+                has_layer: false,
+            };
+            let input = &vec![0.5; width as usize * 4];
+            let layer = None;
+            run(&gpu, device, &Job { spec, input, layer }, LIVE_LOCK_TIMEOUT)
+        }
+
+        #[test]
+        fn failure_drops_instance() {
+            // Wider than any GPU's textures, so they fail to allocate.
+            assert!(run_row(101, 1 << 17).is_err());
+            assert!(!kept_keys().contains(&101));
+        }
+
+        #[test]
+        fn success_keeps_instance() {
+            run_row(102, 4).expect("a render");
+            assert!(kept_keys().contains(&102));
+        }
     }
 }

@@ -22,36 +22,30 @@ use std::time::{Duration, Instant};
 
 use vfx_core::{Frame, Gpu};
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HMODULE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC,
-    D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_RESOURCE_MISC_SHARED,
-    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Query, ID3D11ShaderResourceView, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11DeviceContext, ID3D11Query,
+    ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter1,
-    IDXGIFactory1, IDXGIKeyedMutex, IDXGIResource1,
-};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIKeyedMutex};
 use windows::Win32::System::Memory::{
     FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     OpenFileMappingA, UnmapViewOfFile, VirtualQuery,
 };
-use windows::Win32::System::Threading::{
-    OpenMutexW, OpenSemaphoreW, ReleaseMutex, ReleaseSemaphore, SEMAPHORE_MODIFY_STATE,
-    SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
-};
-use windows::core::{HSTRING, Interface, PCSTR};
+use windows::Win32::System::Threading::{ReleaseMutex, ReleaseSemaphore, WaitForSingleObject};
+use windows::core::{Interface, PCSTR};
 
+use crate::d3d11::{
+    AdapterId, D3d, D3d11Error, Handle, adapter_id, adapter_name, adapters, import_shared,
+};
 use crate::effects::FullscreenPass;
 
 /// The section that lists the running senders.
@@ -126,42 +120,12 @@ pub enum SenderNotFound {
 /// Why a sender's frames could not be opened or read; the text is shown in the panel.
 #[derive(Debug, thiserror::Error)]
 pub enum SpoutError {
-    #[error("Vulkan didn't take the shared texture: {0}")]
-    VulkanImport(#[source] Box<dyn std::error::Error + Send + Sync>),
-    #[error("D3D12 didn't open the shared texture: {0}")]
-    Dx12Open(#[source] windows::core::Error),
-    #[error("D3D12 opened no texture")]
-    Dx12NoTexture,
-    #[error("the preview's GPU backend can't import a shared texture")]
-    ImportUnsupported,
-    #[error("no Direct3D 11 device: {0}")]
-    CreateDevice(#[source] windows::core::Error),
-    #[error("no Direct3D 11 device")]
-    NoDevice,
-    #[error("no Direct3D 11 context")]
-    NoContext,
-    #[error("an adapter with no description")]
-    NoAdapterDescription,
-    #[error("couldn't make a texture: {0}")]
-    CreateTexture(#[source] windows::core::Error),
-    #[error("couldn't make a texture")]
-    NoTexture,
-    #[error("its GPU was reset ({0})")]
-    DeviceReset(#[source] windows::core::Error),
-    #[error("the GPU didn't finish a copy in time")]
-    CopyTimeout,
-    #[error("the GPU failed a copy ({0})")]
-    CopyFailed(#[source] windows::core::Error),
+    #[error(transparent)]
+    D3d11(#[from] D3d11Error),
     #[error("its texture didn't open on any GPU")]
     NotOpened,
     #[error("its pixel format (DXGI {0}) isn't read; set the sender to 8 bit RGBA")]
     PixelFormat(i32),
-    #[error("couldn't share a texture: {0}")]
-    ShareTexture(#[source] windows::core::Error),
-    #[error("couldn't make a query: {0}")]
-    CreateQuery(#[source] windows::core::Error),
-    #[error("couldn't make a query")]
-    NoQuery,
     #[error("its keyed mutex failed ({0})")]
     KeyedMutex(#[source] windows::core::Error),
     #[error("its access mutex failed ({0})")]
@@ -191,22 +155,6 @@ pub fn sender_name(senders: &[String], wanted: &str) -> Result<String, SenderNot
             available: senders.join(", "),
         },
     })
-}
-
-/// The PCI vendor and device ids of the preview's adapter, which DXGI reports too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AdapterId {
-    pub vendor: u32,
-    pub device: u32,
-}
-
-impl AdapterId {
-    pub fn of(info: &wgpu::AdapterInfo) -> Self {
-        Self {
-            vendor: info.vendor,
-            device: info.device,
-        }
-    }
 }
 
 /// How a sender's frames reach the source frame.
@@ -693,66 +641,6 @@ fn import(gpu: &Gpu, link: &Link) -> Result<Imported, SpoutError> {
     })
 }
 
-/// Opens a shared texture's NT handle on the preview's device, through its backend.
-fn import_shared(
-    gpu: &Gpu,
-    handle: HANDLE,
-    desc: &wgpu::TextureDescriptor,
-) -> Result<wgpu::Texture, SpoutError> {
-    use wgpu::hal::api::{Dx12, Vulkan};
-    let hal_desc = wgpu::hal::TextureDescriptor {
-        label: None,
-        size: desc.size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: desc.dimension,
-        format: desc.format,
-        usage: wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_SRC,
-        memory_flags: wgpu::hal::MemoryFlags::empty(),
-        view_formats: Vec::new(),
-    };
-    // SAFETY: the handle names a live D3D11 texture of `desc`'s size and format, made by this
-    // process on the adapter this device is on. Each backend's import holds its own reference to
-    // the memory, so the texture outlives the handle and the D3D11 texture. The memory starts in
-    // no state wgpu knows, hence UNINITIALIZED.
-    unsafe {
-        if let Some(device) = gpu.device.as_hal::<Vulkan>() {
-            let texture = device
-                .texture_from_d3d11_shared_handle(handle, &hal_desc)
-                .map_err(|e| SpoutError::VulkanImport(e.into()))?;
-            drop(device);
-            return Ok(gpu.device.create_texture_from_hal::<Vulkan>(
-                texture,
-                desc,
-                wgpu::TextureUses::UNINITIALIZED,
-            ));
-        }
-        if let Some(device) = gpu.device.as_hal::<Dx12>() {
-            let mut resource = None;
-            device
-                .raw_device()
-                .OpenSharedHandle(handle, &mut resource)
-                .map_err(SpoutError::Dx12Open)?;
-            let resource = resource.ok_or(SpoutError::Dx12NoTexture)?;
-            drop(device);
-            let texture = wgpu::hal::dx12::Device::texture_from_raw(
-                resource,
-                desc.format,
-                desc.dimension,
-                desc.size,
-                1,
-                1,
-            );
-            return Ok(gpu.device.create_texture_from_hal::<Dx12>(
-                texture,
-                desc,
-                wgpu::TextureUses::UNINITIALIZED,
-            ));
-        }
-    }
-    Err(SpoutError::ImportUnsupported)
-}
-
 /// The worker thread's side: D3D11 devices, the connection to the sender, and the sender's sync
 /// objects. Every wait happens here.
 struct Worker {
@@ -769,12 +657,6 @@ struct Worker {
     reported: Option<String>,
     /// Failures in a row since the last frame, for the back off.
     failures: u32,
-}
-
-struct D3d {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    id: AdapterId,
 }
 
 /// The sender's texture opened on one adapter, and what copies its frames.
@@ -1039,124 +921,6 @@ fn sender_info(name: &CStr) -> Option<SharedTextureInfo> {
     (info.width > 0 && info.height > 0).then_some(info)
 }
 
-/// DXGI's adapters with their indices.
-fn adapters() -> Vec<(u32, IDXGIAdapter1)> {
-    // SAFETY: plain DXGI enumeration; each adapter is a counted reference.
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return Vec::new();
-        };
-        (0..)
-            .map_while(|i| factory.EnumAdapters1(i).ok().map(|a| (i, a)))
-            .collect()
-    }
-}
-
-fn adapter_id(adapter: &IDXGIAdapter1) -> Option<AdapterId> {
-    // SAFETY: GetDesc1 fills a plain struct.
-    let desc = unsafe { adapter.GetDesc1() }.ok()?;
-    Some(AdapterId {
-        vendor: desc.VendorId,
-        device: desc.DeviceId,
-    })
-}
-
-fn adapter_name(adapter: &IDXGIAdapter1) -> String {
-    // SAFETY: GetDesc1 fills a plain struct.
-    let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-        return "unknown".into();
-    };
-    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(128);
-    String::from_utf16_lossy(&desc.Description[..len])
-}
-
-impl D3d {
-    fn new(adapter: &IDXGIAdapter1) -> Result<Self, SpoutError> {
-        let (mut device, mut context) = (None, None);
-        // SAFETY: plain device creation; the out pointers live through the call.
-        unsafe {
-            D3D11CreateDevice(
-                adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .map_err(SpoutError::CreateDevice)?;
-        }
-        Ok(Self {
-            device: device.ok_or(SpoutError::NoDevice)?,
-            context: context.ok_or(SpoutError::NoContext)?,
-            id: adapter_id(adapter).ok_or(SpoutError::NoAdapterDescription)?,
-        })
-    }
-
-    /// Opens a sender's legacy share handle. On another adapter than the texture's it fails.
-    fn open(&self, handle: HANDLE) -> windows::core::Result<ID3D11Texture2D> {
-        let mut texture: Option<ID3D11Texture2D> = None;
-        // SAFETY: OpenSharedResource validates the handle and fails cleanly on a wrong one.
-        unsafe { self.device.OpenSharedResource(handle, &mut texture)? };
-        texture
-            .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
-    }
-
-    fn texture(&self, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D, SpoutError> {
-        let mut texture = None;
-        // SAFETY: plain resource creation from a filled description.
-        unsafe { self.device.CreateTexture2D(desc, None, Some(&mut texture)) }
-            .map_err(SpoutError::CreateTexture)?;
-        texture.ok_or(SpoutError::NoTexture)
-    }
-
-    /// Blocks until the GPU has done everything submitted before `query` was ended. Fails when
-    /// the device was removed (a driver reset), or the copy takes past [`COPY_DEADLINE`].
-    fn wait(&self, query: &ID3D11Query) -> Result<(), SpoutError> {
-        // SAFETY: `query` is an event query made on this device, so End and GetData on this
-        // context are valid and GetData writes one BOOL.
-        unsafe { self.context.End(query) };
-        let mut flags = 0;
-        let finished = wait_until(Instant::now() + COPY_DEADLINE, || {
-            let mut done = windows::core::BOOL(0);
-            // SAFETY: as above; the first call flushes the context, later ones don't.
-            let read = unsafe {
-                self.context.GetData(
-                    query,
-                    Some((&raw mut done).cast()),
-                    size_of::<windows::core::BOOL>() as u32,
-                    flags,
-                )
-            };
-            flags = windows::Win32::Graphics::Direct3D11::D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32;
-            read.map(|()| done.as_bool())
-        });
-        // SAFETY: GetDeviceRemovedReason only reads the device's state.
-        match (finished, unsafe { self.device.GetDeviceRemovedReason() }) {
-            (_, Err(removed)) => Err(SpoutError::DeviceReset(removed)),
-            (Err(why), Ok(())) => Err(why),
-            (Ok(()), Ok(())) => Ok(()),
-        }
-    }
-}
-
-/// Polls `done` until it says so, fails, or `until` passes.
-fn wait_until(
-    until: Instant,
-    mut done: impl FnMut() -> windows::core::Result<bool>,
-) -> Result<(), SpoutError> {
-    loop {
-        match done() {
-            Ok(true) => return Ok(()),
-            Ok(false) if Instant::now() < until => std::thread::yield_now(),
-            Ok(false) => return Err(SpoutError::CopyTimeout),
-            Err(e) => return Err(SpoutError::CopyFailed(e)),
-        }
-    }
-}
-
 struct ConnectionSetup {
     generation: u64,
     device_epoch: u64,
@@ -1198,27 +962,8 @@ impl Connection {
         match setup.path {
             Path::Gpu => {
                 for _ in 0..SLOTS {
-                    let texture = d3d.texture(&D3D11_TEXTURE2D_DESC {
-                        MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0
-                            | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
-                            as u32,
-                        ..plain
-                    })?;
-                    // SAFETY: the texture was made shareable by NT handle just above.
-                    let handle = unsafe {
-                        texture.cast::<IDXGIResource1>().and_then(|r| {
-                            r.CreateSharedHandle(
-                                None,
-                                DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
-                                None,
-                            )
-                        })
-                    }
-                    .map_err(SpoutError::ShareTexture)?;
-                    slots.push(Slot {
-                        texture,
-                        handle: Handle(handle),
-                    });
+                    let (texture, handle) = d3d.shared_texture(&plain)?;
+                    slots.push(Slot { texture, handle });
                 }
             }
             Path::Ram => {
@@ -1232,18 +977,6 @@ impl Connection {
         }
         let sender = name.to_string_lossy();
         let count = Handle::semaphore(&format!("{sender}_Count_Semaphore")).map(FrameCount::new);
-        let mut done = None;
-        // SAFETY: plain query creation.
-        unsafe {
-            d3d.device.CreateQuery(
-                &D3D11_QUERY_DESC {
-                    Query: D3D11_QUERY_EVENT,
-                    MiscFlags: 0,
-                },
-                Some(&mut done),
-            )
-        }
-        .map_err(SpoutError::CreateQuery)?;
         Ok(Self {
             generation: setup.generation,
             device_epoch: setup.device_epoch,
@@ -1263,7 +996,7 @@ impl Connection {
                 .collect(),
             slots,
             staging,
-            done: done.ok_or(SpoutError::NoQuery)?,
+            done: d3d.event_query()?,
         })
     }
 
@@ -1296,7 +1029,8 @@ impl Connection {
                 };
                 if !locked(keyed, access, || {
                     copy();
-                    d3d.wait(&self.done)
+                    d3d.wait(&self.done, COPY_DEADLINE, Duration::ZERO)
+                        .map_err(SpoutError::from)
                 })? {
                     return Ok(None);
                 }
@@ -1326,7 +1060,8 @@ impl Connection {
         // sender may draw its next frame the moment it gets the lock back.
         let copy_and_wait = || {
             copy();
-            d3d.wait(&self.done)
+            d3d.wait(&self.done, COPY_DEADLINE, Duration::ZERO)
+                .map_err(SpoutError::from)
         };
         if probed.is_none() {
             if !locked(keyed, access, copy_and_wait)? {
@@ -1548,36 +1283,6 @@ impl FrameCount {
     }
 }
 
-/// An owned kernel handle.
-struct Handle(HANDLE);
-
-// SAFETY: a kernel handle may be used and closed from any thread.
-unsafe impl Send for Handle {}
-
-impl Handle {
-    fn mutex(name: &str) -> Option<Self> {
-        // SAFETY: opens an existing named mutex, closed in Drop.
-        unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(name)) }
-            .ok()
-            .map(Self)
-    }
-
-    fn semaphore(name: &str) -> Option<Self> {
-        let access = SYNCHRONIZATION_SYNCHRONIZE | SEMAPHORE_MODIFY_STATE;
-        // SAFETY: opens an existing named semaphore, closed in Drop.
-        unsafe { OpenSemaphoreW(access, false, &HSTRING::from(name)) }
-            .ok()
-            .map(Self)
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from an open or create call and is closed once.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
 /// A read only view of a named shared memory section; a `len` of 0 maps all of it.
 struct SharedView {
     mapping: HANDLE,
@@ -1630,6 +1335,8 @@ impl Drop for SharedView {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Graphics::Direct3D11::{D3D11_RESOURCE_MISC_SHARED, ID3D11Device};
+
     use super::*;
 
     fn section(names: &[&[u8]], slots: usize) -> Vec<u8> {
@@ -1846,7 +1553,9 @@ mod tests {
                 assert_eq!(at, size);
                 let frame = Frame::new(gpu, size.0, size.1, crate::effects::FRAME_FORMAT);
                 receiver.draw(gpu, &frame);
-                let pixels = vfx_core::Readback::new(gpu, &frame).read_f32(gpu, &frame);
+                let pixels = vfx_core::Readback::new(gpu, &frame)
+                    .read_f32(gpu, &frame)
+                    .unwrap();
                 return pixels.iter().map(|&v| (v * 255.0).round() as u8).collect();
             }
             assert!(
@@ -1914,44 +1623,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         sender.close();
-    }
-
-    mod wait_until {
-        use super::*;
-
-        /// GetData fails this way after a driver reset.
-        #[test]
-        fn fails_on_device_removed() {
-            let removed = || {
-                Err(windows::core::Error::from_hresult(
-                    windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED,
-                ))
-            };
-            let far = Instant::now() + Duration::from_secs(60);
-            assert!(matches!(
-                wait_until(far, removed),
-                Err(SpoutError::CopyFailed(_))
-            ));
-        }
-
-        #[test]
-        fn times_out_at_deadline() {
-            let started = Instant::now();
-            let stalled = wait_until(started + Duration::from_millis(20), || Ok(false));
-            assert!(matches!(stalled, Err(SpoutError::CopyTimeout)));
-            assert!(started.elapsed() < Duration::from_secs(1));
-        }
-
-        #[test]
-        fn returns_when_done() {
-            let far = Instant::now() + Duration::from_secs(60);
-            let mut polls = 0;
-            let finished = wait_until(far, || {
-                polls += 1;
-                Ok(polls == 3)
-            });
-            assert!(finished.is_ok());
-        }
     }
 
     #[test]

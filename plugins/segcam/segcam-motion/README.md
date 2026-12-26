@@ -19,6 +19,9 @@ draws it as labelled boxes, mattes or a collage of windows. To install it, read 
 
 **Mirror** flips the picture and the boxes for a selfie camera.
 
+Colour hidden under transparent pixels, such as footage under an After Effects mask, isn't searched.
+Swarm's windows show those parts black.
+
 **Detect** picks Motion, Threshold or Faces only. Threshold finds areas brighter than **Level**, or
 darker with **Invert**. **Auto level** picks the level for each frame. Its segments are labelled
 `blob#…`.
@@ -29,14 +32,23 @@ matte comes out empty, and Box matte cuts by the face boxes.
 **Swarm backdrop** puts the windows on a transparent canvas (the default), the source frame, or
 black.
 
+**Swarm overlay** draws Overlay's boxes and labels on the newest windows. A window on top of another
+covers its box and label. **Boxes**, **Labels** and
+**Box color** set how they look. It uses the analysis the swarm already made, so it costs much less
+than a second segcam layer.
+
 **Face**, **Eyes**, **Mouth** and **Body** turn on detection of those. Apple's Vision does the work on
 macOS. Windows and Linux use ONNX Runtime models.
 
-Resolume and the preview never wait for faces. They draw without them until the models are up. Each
+Resolume, the preview and the browser never wait for faces. They draw without them until the models are up. Each
 render then uses the newest faces. In After Effects and Resolve a render may be part of an export,
 so it waits for the models and finds that frame's own faces.
 
-The browser has no faces yet.
+The browser finds faces with the same models as Windows. The page downloads them in the
+background once segcam has drawn its first pictures: about 7 MB, and 4 MB more when **Body** is
+switched on. In a browser set to save data, it waits until segcam looks for a face in a video or the
+webcam. A download that fails is tried again by itself, and at once when you switch a face part on. A
+browser that can't run the models draws without faces and says why in its console.
 
 On a slow GPU, live playback finds faces and bodies less often, to leave the GPU more time for the
 picture. Exports still find every frame's faces.
@@ -66,5 +78,6 @@ picture. Exports still find every frame's faces.
 | Swarm max tiles (Swarm) | 1 to 1000 | 100 |
 | Swarm backdrop (Swarm) | Transparent, Source, Black | Transparent |
 | Live windows (Swarm) | on or off | off |
+| Swarm overlay (Swarm) | on or off | off |
 
 The group is in brackets. Some sliders show a narrower range than the limit.

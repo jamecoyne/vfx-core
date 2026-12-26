@@ -34,20 +34,24 @@ with the motion and tiles that depend on them. `FrameSource::with_frame_if_wante
 hash a frame without converting it, and only frames that need analysis get converted.
 
 While Resolve streams, a render reads the current frame and the frames not yet analysed. An edit is
-caught when its frame renders, or at the next full check, which runs on the first two renders after
-a pause or a jump. A frame the host couldn't hand over counts as empty for that render and is read
+caught when its frame renders, or at the next full check. A full check runs on the render after a
+pause or a jump. If the next render comes within 100 ms and asks for another frame, it trusts that
+check. A slower one checks again. So does the render after a failed one. The step back of a swapped pair
+within a second doesn't. A frame the host couldn't hand over counts as empty for that render and is read
 again on the next. In the OpenFX mini host, renders run forwards, backwards, shuffled and cold give
-the same output ([OpenFX](#openfx)). After Effects makes a new effect per render, and Multi Frame
-Rendering on and off give the same frames.
+the same output ([OpenFX](#openfx)). After Effects keeps the work between
+renders until something upstream changes ([host guide](../../../docs/DEVELOPING.md)). Multi Frame Rendering on and off give the same frames.
 
 ### Resolve playback
 
 The OpenFX wrapper (`vfx-core/wrappers/ofx/src/lib.rs`) treats a stream as playback after 8 single
-steps in a row followed by a skipped frame. Playback doesn't fetch the frames Resolve dropped, since
-a dropped frame costs far more to fetch than a decoded one, so playback output can differ from an
-export. A step of more than 16 frames out of a run is a stop, and that render does the full check,
-since its frame stays on screen while paused. No host property separates playback from a render
-Resolve will save, and Resolve's render cache can carry playback pictures into an export. The user
+steps in a row and a skip of two frames or more, or of one frame and another step forward. The render
+that skips one frame still reads it: a TIFF export renders some frames in swapped pairs, and its step
+back comes next. After that playback doesn't fetch the frames Resolve dropped, since a dropped frame
+costs far more to fetch than a decoded one, so playback output can differ from an export. A step of
+more than 16 frames out of a run is a stop, and that render does the full check, since its frame
+stays on screen while paused. No host property separates playback from a render Resolve will save,
+and Resolve's render cache can carry playback pictures into an export. The user
 facing limit is in the [segcam README](../README.md#known-limits).
 
 ### Analysis rate
@@ -82,7 +86,8 @@ the frame its face was found in, and a slow device detects less often instead of
 
 Resolume and the preview hand frames over one at a time and hold only the current one in full
 (`CpuEffect::frames_held`). Earlier frames survive only as their grids, segments and the
-tiles the pile still draws, so a setting changed live reaches new windows only. With pixel input,
+tiles the pile still draws, so a detection or Mirror setting changed live reaches new windows only.
+A Grid width change starts the windows over. With pixel input,
 a picture that holds exactly still counts as one frame (`History::drop_repeat`), and its windows
 stay until it changes.
 
@@ -114,21 +119,33 @@ The web build can't wait, so its Overlay and mattes sit a frame or two behind, a
 windows trail the backdrop. In the other builds the swarm's windows trail the backdrop only when
 the wait runs out.
 
-Faces still need the pixels on macOS, in the web build and on a software adapter. With faces on,
+The web build finds faces from the texture too. The page reads the models' small inputs back
+without blocking, and a Web Worker runs the models (`web_faces.rs`, and segcam-face's `web.rs`).
+
+Faces still need the pixels on macOS and on a software adapter. With faces on,
 once the face models are loaded, segcam reads the frame's pixels from the texture and analyses
 them as pixel input. Until then a live render draws without faces, on the texture input above.
 
-Resolume on macOS hands the frame over as a texture so that a live show doesn't copy every frame
-through the CPU. It does so whenever segcam asks the host to hold none of the earlier frames, with
-faces on or off. The frame comes in through an IOSurface, and its pixels are read only when segcam
-asks for them. Each frame is compared whole with the one before, so a repeat is known exactly.
-A repeat with unchanged values isn't rendered again: the plugin shows the output it kept. It
-renders again only while segcam reports the picture incomplete and the host has stopped
-bringing new frames. The swarm draws frame n with the
-windows of its own analysis when the wait is met. When the wait runs out, it draws them from frame
-n - 1's analysis, and the trail (the windows of the last **Trail frames** analyses) then holds one
-analysed frame fewer. A source backdrop shows frame n. So do live windows (the **Live windows**
-option, windows showing the current frame).
+Resolume on macOS and Windows hands the frame over as a texture so that a live show doesn't copy
+every frame through the CPU. It does so whenever segcam asks the host to hold none of the earlier
+frames, with faces on or off. The frame's pixels are read only when segcam asks for them. Each
+frame is compared whole with the one before, so a repeat is known exactly. A repeat with unchanged
+values isn't rendered again: the plugin shows the output it kept. It renders again only while
+segcam reports the picture incomplete and the host has stopped bringing new frames.
+
+The swarm draws frame n with the windows of its own analysis when the wait is met. When the wait
+runs out, it draws them from an earlier analysis, and the trail (the windows of the last **Trail
+frames** analyses) then holds fewer analysed frames. A source backdrop shows frame n. So do live
+windows (the **Live windows** option, windows showing the current frame).
+
+On macOS the frame comes in through an IOSurface. A wait that runs out draws frame n - 1's
+analysis.
+
+On Windows this needs Resolume's OpenGL on an NVIDIA GPU. With any other GPU every frame comes in
+through RAM. The frame is drawn into an 8 bit Vulkan image shared with OpenGL. A wait that runs out
+draws frame n - 1's or frame n - 2's analysis, which of the two differing from frame to frame. A
+frame that goes through RAM shows its own analysis. Frames go through RAM for a minute after a
+present that timed out. While a lost device is replaced, the source frame is shown.
 
 ### Device loss
 
@@ -137,11 +154,11 @@ shares. When the device is lost, the slot drops it and opens a new one.
 
 While there is no device, as the first one opens or after a loss:
 
-- A Swarm render returns a `RenderError` instead of a frame.
+- A render returns a `RenderError` instead of a frame.
 - Live hosts show their input.
-- Editors (OpenFX, After Effects) wait for the device, up to 30 s, and render the frame
-  again. Resolve's playback does this too once it has dropped frames. So an export and playback
-  draw every frame.
+- Editors (OpenFX, After Effects) wait for the device and render the frame again. The wait is up
+  to 30 s in segcam, then once more in the plugin, for up to 30 s of backoff and 30 s for the
+  open. Resolve's playback waits too once it has dropped frames. So an export and playback draw every frame.
 - If that wait times out, later renders fail right away. They don't wait again until a device is
   back.
 
@@ -149,9 +166,9 @@ On the next device:
 
 - The trail's tiles were on the lost device. The analysis records are kept in RAM, so an editor
   reads the trail's frames again and cuts their tiles, and its first frame draws the whole trail.
-  A live host can't hand earlier frames over again, so its trail fills from new frames.
+  Past Resolve's memory limit the trail starts short and fills up again. A live host can't hand earlier frames over again, so its trail fills from new frames.
 - segcam builds its pipelines with the core's `DeviceBuild`, on a thread of its own. A build that
-  fails is not retried on that device.
+  fails is tried again on that device after 5 s.
 
 When the slot reopens:
 
@@ -174,12 +191,31 @@ Other cases:
   models that keep failing to load are retried on the same delays.
 - Face models on the CPU are released when a D3D12 device is lost, if the CPU was picked while a
   DirectML adapter was timed. The reload times the devices again, since the card may be free.
-- A Swarm render fails when no device opens at all, and with `RenderError::OutOfMemory` for a
-  canvas larger than the device supports.
+- A render fails when no device opens at all, and with `RenderError::OutOfMemory` for a canvas
+  larger than the device supports.
 - A full tile atlas gives up the oldest frames' windows, and the report says so. The first
-  editor render that gives windows up writes one line to the log.
-- In a browser, a Swarm render that can't draw into the host's texture fails, and the page shows
-  its input.
+  editor render that gives windows up writes one line to the log. After Effects fails such a render,
+  since an export must not leave windows out. OpenFX writes a line to the log for each such
+  render that may be exported.
+- In a browser, a render that can't draw into the host's texture fails, and the page shows its
+  input.
+
+### Tile memory
+
+Each instance keeps its windows' pixels in a tile atlas on the GPU (`swarm_pass.rs`).
+
+- Live renders on a device share 2 GiB of atlas, or 256 MiB in a browser.
+- An editor render can grow its own atlas to that limit, whatever the others hold.
+- After Effects renders many frames at once. Each waits until the card has room for it
+  (`tile_gate.rs`). The limit is the card's memory less 5 GiB, and at least 2 GiB.
+- A render short of room can empty the atlases of idle editor instances. They read their trail
+  again on their next render.
+- A live render can also empty the atlas of a live instance that hasn't rendered for 3 s, such as the
+  segcam on a clip that stopped. That trail starts over when the clip plays again.
+- A live instance keeps its atlas after the trail gets shorter, because a new texture costs a slow
+  render. It gives layers back when another instance needs the room. In an editor the atlas shrinks
+  after a while.
+- A live atlas grows before it is full, a few layers a render.
 
 ### Detection and drawing
 
@@ -195,7 +231,7 @@ Without a device a render fails ([Device loss](#device-loss)).
 ```bash
 cargo vfx build -p segcam-motion      # segcam.plugin, .ofx.bundle and .bundle
 cargo vfx package -p segcam-motion    # macOS installers for After Effects and OpenFX
-cargo vfx install -p segcam-motion    # Resolume; prints the sudo commands for the others
+cargo vfx install -p segcam-motion    # Resolume; on macOS prints the sudo commands for the others
 ```
 
 In every host it shows as **segcam**: **Effect ▸ LO.FI.SCI.FI ▸ segcam** in After Effects,
@@ -215,7 +251,8 @@ it was saved with. The files are named `segcam`, and its logs are
 cargo vfx preview -p segcam-motion -- clip.mp4
 ```
 
-opens the preview on segcam, with test patterns, images, video files or a webcam. On the web build,
+opens the preview on segcam, with test patterns, images, video files, a webcam, or Spout or Syphon
+input. On the web build,
 add `?effect=segcam` to the page's address.
 
 The preview hands segcam one frame per render. A new time adds the input to its history. The same
@@ -250,11 +287,16 @@ ffmpeg -i in.mov -vf scale=960:540 -f rawvideo -pix_fmt argb - |
   ffmpeg -f rawvideo -pix_fmt argb -s 960x540 -r 30 -i - -pix_fmt yuv420p out.mp4
 ```
 
+The host harnesses run the CLI as `segcam-motion --cases`, which reads one sequence per line from
+stdin, so many sequences share one GPU device. Tests that draw share one device too, and hold
+`gpu::gpu_test_lock` while they do.
+
 Overlay and Box matte match byte for byte, at sizes up to 1920x1080 and with non default options,
 when the C++ is built with `-ffp-contract=off`. Every output draws on the GPU and holds to the stored
 references (`tests/gpu.rs`). The GPU computes Motion matte's soft edges in 32-bit float, so a few of
 those pixels can be one level apart from the C++, and so can Swarm's. The CLI's `--straight-alpha`
-selects the straight alpha convention and `--float` renders the same 8 bit stream with the float
+selects the straight alpha convention, `--hidden-color` treats colour under transparent pixels as
+masked, as After Effects renders do, and `--float` renders the same 8 bit stream with the float
 core, for the host comparisons.
 
 Two options aren't in the C++ CLI. `--preset 1.1` renders segcam 1.1's look (the benchmark's "1.1
@@ -303,9 +345,19 @@ and straight and premultiplied alpha, each rendered forwards, backwards, shuffle
 comparisons (`--quick`: the 48 at 8 bits). High depth outputs are compared after rounding to 8 bit
 levels; this is not a native 16 bit or HDR precision check.
 
+Six more comparisons use a clip whose left half is transparent with colour under it. On an
+unpremultiplied clip none of that colour may show. On a clip marked opaque it counts as visible.
+
+On Windows the script also removes the D3D12 device in the middle of a run, and quits or unloads the
+plugin while the face models load.
+
 The OpenFX target declares temporal access, except in DaVinci Resolve, where playback needs it off.
 RGBA images are converted to top down ARGB, with either sign of row stride; 8 bit renders in u8, 16
 bit (white 65535) and float render in float. The host's alpha convention is kept.
+
+After Effects, Premiere and unpremultiplied OpenFX clips can hold colour under transparent pixels,
+such as footage under a mask (`Context::hidden_color`). segcam finds nothing in it. Windows stay
+solid and show transparent parts black.
 
 ### Resolume (FFGL)
 
@@ -315,11 +367,19 @@ bit (white 65535) and float render in float. The host's alpha convention is kept
 
 runs the shared FFGL mini host's checks (metadata, padded textures, GL state, the current Windows
 context) with segcam's own cases. It times all four modes at 720p and 1080p after filling the
-history. Then it sends thirty two 48 frame moving object sequences through the plugin and the CLI.
+history. Then it sends 48 frame moving object sequences through the plugin and the CLI.
 They cover exact and padded allocations, partial and zero alpha, non default settings, backwards
-time and resize. Three of them hand each picture over twice, one of those across a rewind and one
-after a resize. The outputs must match byte for byte after converting the CLI's straight ARGB to
+time and resize. Some hand each picture over twice, also across a rewind and after a resize.
+The outputs must match byte for byte after converting the CLI's straight ARGB to
 FFGL's premultiplied ARGB.
+
+That holds for frames through RAM (`VFX_FFGL_PATH=ram`). It holds for a texture input too, with
+the grid wait at a second (`SEGCAM_GRID_WAIT=1000`), so each render draws its own analysis. On
+Windows the mini host also checks that the plugin's log says every frame went in as a texture, so
+run it with OpenGL on an NVIDIA GPU.
+Without the wait a texture input shows an earlier analysis. On macOS that is always the frame
+before's, so the swarm is also compared with the CLI's frame before. On Windows it differs from
+run to run, so that comparison runs on macOS only.
 
 A picture handed over twice must show the same pixels the second time, on every path. The plugin
 counts the repeats it showed from the kept output and the ones it rendered again. Their sum must
@@ -332,7 +392,10 @@ through, and every other repeat must still be kept or rendered again.
 `segcam` skips the frame time benchmark; `segcam-timing` runs only that benchmark; `--work-dir PATH`
 after the case selects where the temporary raw files go. `FFGL_MINIHOST_SOFTWARE=1` selects Apple's
 software GL renderer, as on macOS CI. On Windows, run from Git Bash with `CC` set. `--quick` before
-the case sends only the default settings through each mode (8 of the 32 sequences), for iterating.
+the case sends only the default settings through each mode, for iterating.
+
+On Windows it also reopens a lost device, repeats frame sizes, and deinitialises the plugin while it
+is busy.
 
 FFGL expresses Box color as consecutive Box red, Box green and Box blue parameters. Host time running
 backwards, or a size change, starts the history over. More Background or Trail frames take time to

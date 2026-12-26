@@ -1,0 +1,16 @@
+
+================================================================================
+The Rust standard library
+================================================================================
+
+Copyright (c) The Rust Project Developers (https://thanks.rust-lang.org). Apache License 2.0,
+whose text is at the top of this file. Its character tables come from the Unicode Character
+Database: Copyright (c) 1991-2024 Unicode, Inc., under the Unicode License V3, which is with
+the crates below. The licences of the crates inside it are listed in every Rust release, in
+share/doc/rust/COPYRIGHT-library.html.
+https://github.com/rust-lang/rust
+
+================================================================================
+Rust crates
+================================================================================
+

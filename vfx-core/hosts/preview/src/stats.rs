@@ -45,7 +45,7 @@ impl Counts {
     /// The mean render in ms, when there were renders with a time.
     pub fn render_ms(self) -> Option<f64> {
         (self.rendered > 0 && !self.render_time.is_zero())
-            .then(|| self.render_time.as_secs_f64() * 1000.0 / self.rendered as f64)
+            .then_some(self.render_time.as_secs_f64() * 1000.0 / self.rendered as f64)
     }
 }
 

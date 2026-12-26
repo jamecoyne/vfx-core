@@ -18,11 +18,31 @@ pub struct LumaGrid {
     pub width: i32,
     pub height: i32,
     pub pixels: Vec<u8>,
+    /// The cells whose pixels are transparent, where nothing is found. Empty if there are none.
+    pub hidden: Vec<bool>,
 }
 
 impl LumaGrid {
     pub fn count(&self) -> usize {
         self.width.max(0) as usize * self.height.max(0) as usize
+    }
+
+    /// Clears `mask`, one entry a cell, in the hidden cells.
+    fn clear_hidden(&self, mask: &mut [u8]) {
+        for (m, _) in mask.iter_mut().zip(&self.hidden).filter(|(_, h)| **h) {
+            *m = 0;
+        }
+    }
+
+    /// The level that best splits the cells that aren't hidden ([`otsu`]).
+    fn auto_level(&self) -> i32 {
+        if self.hidden.is_empty() {
+            return otsu(&self.pixels[..self.count()]);
+        }
+        let cells = self.pixels.iter().zip(&self.hidden);
+        otsu(&Vec::from_iter(
+            cells.filter(|(_, h)| !**h).map(|(&v, _)| v),
+        ))
     }
 
     pub fn same_shape(&self, other: &LumaGrid) -> bool {
@@ -259,11 +279,12 @@ pub fn detect_threshold(
         };
     }
     let cells = &grid.pixels[..count];
-    let level = if t.auto { otsu(cells) } else { t.level }.clamp(0, 255) as u8;
-    let mask: Vec<u8> = cells
+    let level = if t.auto { grid.auto_level() } else { t.level }.clamp(0, 255) as u8;
+    let mut mask: Vec<u8> = cells
         .iter()
         .map(|&v| u8::from(if t.invert { v < level } else { v > level }))
         .collect();
+    grid.clear_hidden(&mut mask);
     let min_cells = 4.max((settings.min_area_fraction * count as f64) as i32);
     let mut blobs = label_components(&mask, w, h, min_cells, settings.max_segments);
     for blob in &mut blobs {
@@ -320,6 +341,12 @@ pub struct Segmentation {
     pub height: i32,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The [`detect_motion`] calls on this thread.
+    pub(crate) static DETECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// segcam's segmenter adapts its background frame by frame forever, which a renderer that can
 /// be asked for any frame in any order cannot do. Here the background is rebuilt for every
 /// frame from the `history` grids before it (oldest first): seeded with the oldest, then
@@ -333,6 +360,8 @@ pub fn detect_motion<'a>(
     current: &LumaGrid,
     settings: &MotionSettings,
 ) -> Segmentation {
+    #[cfg(test)]
+    DETECTIONS.set(DETECTIONS.get() + 1);
     let count = current.count();
     let mut result = Segmentation {
         blobs: Vec::new(),
@@ -372,7 +401,8 @@ pub fn detect_motion<'a>(
     // One erode kills sensor speckle, two dilates glue an object back together
     // (a moving arm shows up as changed *edges*, not a filled shape).
     let (w, h) = (current.width, current.height);
-    let mask = dilate(&dilate(&erode(&mask, w, h), w, h), w, h);
+    let mut mask = dilate(&dilate(&erode(&mask, w, h), w, h), w, h);
+    current.clear_hidden(&mut mask);
 
     let min_cells = 4.max((settings.min_area_fraction * count as f64) as i32);
     result.blobs = label_components(&mask, w, h, min_cells, settings.max_segments);

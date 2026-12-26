@@ -274,6 +274,7 @@ fn interop_loaded() -> Result<(), Error> {
 interop_functions! {
     fn glCreateMemoryObjectsEXT(n: GLsizei, objects: *mut GLuint);
     fn glDeleteMemoryObjectsEXT(n: GLsizei, objects: *const GLuint);
+    fn glIsMemoryObjectEXT(object: GLuint) -> u8;
     fn glMemoryObjectParameterivEXT(memory: GLuint, name: GLenum, value: *const GLint);
     fn glImportMemoryWin32HandleEXT(memory: GLuint, size: u64, kind: GLenum, handle: *mut c_void);
     fn glTexStorageMem2DEXT(target: GLenum, levels: GLsizei, format: GLenum, w: GLsizei, h: GLsizei, memory: GLuint, offset: u64);
@@ -395,6 +396,17 @@ pub unsafe fn shared_memory_luid() -> Result<[u8; 8], Error> {
         check_error("OpenGL device LUID")?;
         Ok(luid)
     }
+}
+
+/// `GL_HANDLE_TYPE_OPAQUE_WIN32_EXT`, for imported memory and semaphores.
+#[cfg(target_os = "windows")]
+pub const HANDLE_TYPE_OPAQUE_WIN32_EXT: GLenum = 0x9587;
+
+/// The address of the OpenGL context that is current on this thread, 0 without one.
+#[cfg(target_os = "windows")]
+pub fn current_context() -> usize {
+    // SAFETY: the call takes nothing and only reads this thread's state.
+    unsafe { windows_sys::Win32::Graphics::OpenGL::wglGetCurrentContext() as usize }
 }
 
 /// Clears errors the host or another plugin left on the context, so that [`check_error`] reports

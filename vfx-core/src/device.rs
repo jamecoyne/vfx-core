@@ -24,6 +24,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use crate::background::{self, StopToken};
 use crate::{Gpu, ReopenBackoff};
 
 pub use build::{BuildUser, DeviceBuild};
@@ -242,12 +243,7 @@ pub fn open(request: &DeviceRequest) -> Result<Gpu, NoDevice> {
     let instance = wgpu::Instance::new(instance_descriptor(request.backends()));
     let adapters = pollster::block_on(adapters(&instance, request, |_| true));
     first_opened(adapters, |adapter| {
-        // A readback uses one buffer for a whole frame, so ask for the largest buffer the
-        // adapter allows.
-        let required_limits = wgpu::Limits {
-            max_buffer_size: adapter.limits().max_buffer_size,
-            ..wgpu::Limits::default()
-        };
+        let required_limits = frame_limits(&adapter.limits());
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("vfx-core"),
             required_features: adapter.features() & wgpu::Features::FLOAT32_BLENDABLE,
@@ -259,6 +255,17 @@ pub fn open(request: &DeviceRequest) -> Result<Gpu, NoDevice> {
         Ok(Gpu::from_parts(device, queue))
     })
     .unwrap_or_else(|| Err(NoDevice::NoAdapter(request.clone())))
+}
+
+/// The limits to ask of an adapter that has `supported`: the defaults, with the largest textures
+/// and buffers it allows. A frame is one texture, wider than the default 8192 pixels on an LED
+/// wall, and a readback uses one buffer for a whole frame.
+pub fn frame_limits(supported: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_texture_dimension_2d: supported.max_texture_dimension_2d,
+        max_buffer_size: supported.max_buffer_size,
+        ..wgpu::Limits::default()
+    }
 }
 
 fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
@@ -548,6 +555,80 @@ pub fn luid(adapter: &wgpu::Adapter) -> Option<[u8; 8]> {
     }
 }
 
+/// The bytes of memory `device`'s card has, or on a GPU that shares the machine's memory, the
+/// most it may use. Returns `None` where the backend doesn't tell.
+pub fn memory(device: &wgpu::Device) -> Option<u64> {
+    match device.adapter_info().backend {
+        #[cfg(windows)]
+        wgpu::Backend::Dx12 => {
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4,
+            };
+            // SAFETY: the guard and the D3D12 device it lends are used only in this function.
+            let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
+            // SAFETY: a live D3D12 device, and a factory and adapter made here.
+            let desc = unsafe {
+                let luid = hal.raw_device().GetAdapterLuid();
+                let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+                let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid).ok()?;
+                adapter.GetDesc1().ok()?
+            };
+            // An integrated GPU has a small part of its own and shares the rest.
+            let (own, shared) = (desc.DedicatedVideoMemory, desc.SharedSystemMemory);
+            Some(if own < 1 << 30 { own + shared } else { own } as u64)
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        wgpu::Backend::Vulkan => {
+            use ash::vk::MemoryHeapFlags;
+            // SAFETY: the guard and the physical device it lends are used only in this function.
+            let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            let instance = hal.shared_instance().raw_instance();
+            // SAFETY: the physical device belongs to this instance.
+            let memory = unsafe {
+                instance.get_physical_device_memory_properties(hal.raw_physical_device())
+            };
+            let heaps = memory.memory_heaps_as_slice().iter();
+            let on_card = heaps.filter(|heap| heap.flags.contains(MemoryHeapFlags::DEVICE_LOCAL));
+            on_card.map(|heap| heap.size).max()
+        }
+        #[cfg(target_vendor = "apple")]
+        wgpu::Backend::Metal => {
+            use objc2_metal::MTLDevice;
+            // SAFETY: the guard and the Metal device it lends are used only in this function.
+            let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+            Some(hal.raw_device().recommendedMaxWorkingSetSize())
+        }
+        _ => None,
+    }
+}
+
+/// The bytes of memory on the card this process uses most, which is the host's where the host draws
+/// on another card than the plugin. `None` without a card of its own memory in use.
+#[cfg(windows)]
+pub fn busiest_card_memory() -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+        IDXGIAdapter3, IDXGIFactory1,
+    };
+    use windows::core::Interface;
+    // SAFETY: plain calls on a factory and adapters made here, which write to locals.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let used = |index| {
+            let adapter: IDXGIAdapter3 = factory.EnumAdapters1(index).ok()?.cast().ok()?;
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let local = DXGI_MEMORY_SEGMENT_GROUP_LOCAL;
+            adapter.QueryVideoMemoryInfo(0, local, &mut info).ok()?;
+            let own = adapter.GetDesc1().ok()?.DedicatedVideoMemory as u64;
+            Some((info.CurrentUsage, own))
+        };
+        // An integrated GPU has a small part of its own.
+        let cards = (0..16).filter_map(used);
+        let cards = cards.filter(|&(usage, own)| usage > 0 && own >= 1 << 30);
+        cards.max().map(|(_, own)| own)
+    }
+}
+
 /// A device from the slot. It stays open while anyone holds it. The slot drops its handle
 /// once the device is lost.
 pub struct Device {
@@ -603,20 +684,19 @@ impl Drop for Device {
         // in a `ManuallyDrop`, so `gpu` is forgotten, not dropped, and that's what leaks.
         let alive = std::mem::take(&mut self.alive);
         let parts = std::mem::ManuallyDrop::new((gpu, alive, self.slot, self.id));
-        let _ = std::thread::Builder::new()
-            .name("vfx GPU retire".into())
-            .spawn(move || {
-                let (gpu, alive, slot, id) = std::mem::ManuallyDrop::into_inner(parts);
-                let _ = catch_unwind(AssertUnwindSafe(move || drop(gpu)));
-                drop(alive);
-                if let Some(slot) = slot {
-                    // Under the state lock, so a waiter can't miss it.
-                    let state = slot.state();
-                    slot.open_done.notify_all();
-                    drop(state);
-                    slot.reopen_after_loss(id);
-                }
-            });
+        let stop = StopToken::new();
+        let _ = background::spawn("vfx GPU retire", move || {
+            let (gpu, alive, slot, id) = std::mem::ManuallyDrop::into_inner(parts);
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(gpu)));
+            drop(alive);
+            if let Some(slot) = slot {
+                // Under the state lock, so a waiter can't miss it.
+                let state = slot.state();
+                slot.open_done.notify_all();
+                drop(state);
+                slot.reopen_after_loss(id, stop);
+            }
+        });
     }
 }
 
@@ -626,17 +706,18 @@ impl Drop for Device {
 #[cfg(windows)]
 fn release(held: impl Send + 'static) {
     let held = std::mem::ManuallyDrop::new(held);
-    let _ = std::thread::Builder::new()
-        .name("vfx GPU release".into())
-        .spawn(move || {
-            let held = std::mem::ManuallyDrop::into_inner(held);
-            let _ = catch_unwind(AssertUnwindSafe(move || drop(held)));
-        });
+    let _ = background::spawn("vfx GPU release", move || {
+        let held = std::mem::ManuallyDrop::into_inner(held);
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(held)));
+    });
 }
 
 /// The process's slot, opening [`DeviceRequest::from_env`].
 pub fn slot() -> &'static DeviceSlot {
-    static SLOT: LazyLock<DeviceSlot> = LazyLock::new(|| DeviceSlot::new(open));
+    static SLOT: LazyLock<DeviceSlot> = LazyLock::new(|| {
+        background::on_stop(|| slot().wake());
+        DeviceSlot::new(open)
+    });
     &SLOT
 }
 
@@ -775,6 +856,11 @@ impl DeviceSlot {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The [`Device::id`] of the newest device, the host's included, or 0 before the first.
+    pub fn last_device_id(&self) -> u64 {
+        self.state().last_id
+    }
+
     /// Returns the device without blocking, for live callers. If no device is open it
     /// starts opening one when a retry is due, and returns the reason there isn't one
     /// yet.
@@ -905,9 +991,7 @@ impl DeviceSlot {
     /// callback. If the thread can't start, no listener is called and the next caller
     /// sees the loss.
     fn report_loss(&'static self, device_id: u64) {
-        let _ = std::thread::Builder::new()
-            .name("vfx GPU loss".into())
-            .spawn(move || self.tell_listeners(device_id));
+        let _ = background::spawn("vfx GPU loss", move || self.tell_listeners(device_id));
     }
 
     fn tell_listeners(&'static self, device_id: u64) {
@@ -941,8 +1025,8 @@ impl DeviceSlot {
     /// Reopens after device `lost_id` is dropped, without waiting for a caller. It opens
     /// on the lost adapter after [`REOPEN_AFTER_LOSS`], then retries after the backoff's
     /// delays until an open gives a device. Callers that ask in the meantime share these
-    /// opens. Runs on the retire thread.
-    fn reopen_after_loss(&'static self, lost_id: u64) {
+    /// opens. Runs on the retire thread, until `stop`.
+    fn reopen_after_loss(&'static self, lost_id: u64, stop: StopToken) {
         let mut state = self.state();
         let lost =
             |phase: &Phase| matches!(phase, Phase::Lost { device_id, .. } if *device_id == lost_id);
@@ -950,7 +1034,7 @@ impl DeviceSlot {
             return;
         }
         loop {
-            if Gpu::shared().is_some() {
+            if stop.stopped() || Gpu::shared().is_some() {
                 return;
             }
             let due = match &state.phase {
@@ -1013,15 +1097,13 @@ impl DeviceSlot {
             previous: previous.clone(),
             since: now,
         };
-        let spawned = std::thread::Builder::new()
-            .name("vfx GPU open".into())
-            .spawn(move || {
-                let opened = catch_unwind(AssertUnwindSafe(|| (self.open)(&request)))
-                    .unwrap_or_else(|panic| Err(NoDevice::Panicked(panic_message(&*panic))));
-                self.publish(opened);
-            });
+        let spawned = background::spawn("vfx GPU open", move || {
+            let opened = catch_unwind(AssertUnwindSafe(|| (self.open)(&request)))
+                .unwrap_or_else(|panic| Err(NoDevice::Panicked(panic_message(&*panic))));
+            self.publish(opened);
+        });
         match spawned {
-            Ok(_) => previous,
+            Ok(()) => previous,
             // Opening here would stall the caller.
             Err(e) => Self::set_failed(state, NoDevice::NoThread(Arc::new(e)), now),
         }

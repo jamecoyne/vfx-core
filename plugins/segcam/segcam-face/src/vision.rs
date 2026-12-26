@@ -13,7 +13,7 @@ use objc2_core_video::{
 // Links Vision, whose classes are looked up by name below.
 use objc2_vision as _;
 
-use crate::{Image, Kind, MIN_PART, Parts, Rect, Segment};
+use crate::{Image, Kind, MIN_PART, Parts, Pixels, Rect, Segment};
 
 /// 1.1 gives Vision 1280x720 camera frames, so wider frames are scaled down to this.
 pub const MAX_WIDTH: usize = 1280;
@@ -42,8 +42,27 @@ impl VisionSegmenter {
         if !image.is_usable() || !(faces || parts.body) {
             return &self.segments;
         }
-        let (width, height) = self.fill_bgra(image);
-        let mut found = detect(&mut self.bgra, width, height, faces, parts.body);
+        let mut found = match image.pixels {
+            Pixels::Bgra8(bgra) if image.width <= MAX_WIDTH => {
+                let rows = BgraRows {
+                    bytes: bgra,
+                    width: image.width,
+                    height: image.height,
+                    stride: image.stride * 4,
+                };
+                detect(&rows, faces, parts.body)
+            }
+            _ => {
+                let (width, height) = self.fill_bgra(image);
+                let rows = BgraRows {
+                    bytes: &self.bgra,
+                    width,
+                    height,
+                    stride: width * 4,
+                };
+                detect(&rows, faces, parts.body)
+            }
+        };
         // Vision's order changes between runs on the same frame, and IDs and stacking follow it.
         found.faces.sort_by(|a, b| biggest_first(&a.rect, &b.rect));
         found.bodies.sort_by(biggest_first);
@@ -154,33 +173,38 @@ fn flipped(bounds: CGRect) -> Rect {
     }
 }
 
-/// A BGRA pixel buffer over `bgra`, or `None` if `bgra` is shorter than
-/// `width * height * 4` bytes or CoreVideo fails.
+/// A frame of BGRA bytes, `stride` bytes from one row to the next.
+struct BgraRows<'a> {
+    bytes: &'a [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+}
+
+/// A BGRA pixel buffer over `rows`, or `None` if they reach past their bytes or CoreVideo
+/// fails.
 ///
 /// # Safety
 ///
-/// `bgra` must outlive the buffer and all that retain it, and stay unwritten.
-unsafe fn pixel_buffer(
-    bgra: &mut [u8],
-    width: usize,
-    height: usize,
-) -> Option<CFRetained<CVPixelBuffer>> {
-    let bytes_per_row = width.checked_mul(4)?;
-    if bgra.len() < bytes_per_row.checked_mul(height)? {
+/// The bytes must outlive the buffer and all that retain it. Nothing may write through it.
+unsafe fn pixel_buffer(rows: &BgraRows) -> Option<CFRetained<CVPixelBuffer>> {
+    let row = rows.width.checked_mul(4)?;
+    let before_last = rows.stride.checked_mul(rows.height.checked_sub(1)?)?;
+    if rows.stride < row || rows.bytes.len() < before_last.checked_add(row)? {
         return None;
     }
     let mut buffer = ptr::null_mut();
-    // SAFETY: `bgra` holds `height` rows of `bytes_per_row` bytes, checked above,
-    // and the caller keeps it alive. With no release callback, CoreVideo leaves
-    // the memory to the caller.
+    // SAFETY: the bytes hold `height` rows, checked above, and the caller keeps them alive
+    // and unwritten, so the pointer may come from a shared slice. With no release callback,
+    // CoreVideo leaves the memory to the caller.
     let status = unsafe {
         CVPixelBufferCreateWithBytes(
             None,
-            width,
-            height,
+            rows.width,
+            rows.height,
             kCVPixelFormatType_32BGRA,
-            NonNull::from(bgra).cast(),
-            bytes_per_row,
+            NonNull::from(rows.bytes).cast(),
+            rows.stride,
             None,
             ptr::null_mut(),
             None,
@@ -195,7 +219,7 @@ unsafe fn pixel_buffer(
 }
 
 /// Runs 1.1's requests on one frame: face landmarks and whole-body human rectangles.
-fn detect(bgra: &mut [u8], width: usize, height: usize, faces: bool, bodies: bool) -> Found {
+fn detect(rows: &BgraRows, faces: bool, bodies: bool) -> Found {
     let (Some(face_class), Some(body_class), Some(handler_class)) = (
         AnyClass::get(c"VNDetectFaceLandmarksRequest"),
         AnyClass::get(c"VNDetectHumanRectanglesRequest"),
@@ -203,14 +227,15 @@ fn detect(bgra: &mut [u8], width: usize, height: usize, faces: bool, bodies: boo
     ) else {
         return Found::default();
     };
+    let (width, height) = (rows.width, rows.height);
     if width == 0 || height == 0 {
         return Found::default();
     }
     autoreleasepool(|_| {
-        // SAFETY: `bgra` outlives the pool, which releases the buffer and its
-        // handler, and nothing writes to it until `detect` returns. Vision is
+        // SAFETY: the bytes outlive the pool, which releases the buffer and its
+        // handler, and Vision only reads them. Vision is
         // assumed to keep no reference past its handler.
-        let Some(buffer) = (unsafe { pixel_buffer(bgra, width, height) }) else {
+        let Some(buffer) = (unsafe { pixel_buffer(rows) }) else {
             return Found::default();
         };
         // SAFETY: the selectors and types match Vision's headers, and every result
@@ -337,15 +362,25 @@ mod tests {
         CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
     };
 
+    /// 4 x 2 pixels in `bytes`, each row padded to 24 bytes.
+    fn rows(bytes: &[u8]) -> BgraRows<'_> {
+        BgraRows {
+            bytes,
+            width: 4,
+            height: 2,
+            stride: 24,
+        }
+    }
+
     #[test]
     fn pixel_buffer_wraps_bgra() {
-        let mut bgra = vec![0u8; 4 * 2 * 4];
+        let bgra = vec![0u8; 24 + 4 * 4];
         let start = bgra.as_ptr();
         // SAFETY: `bgra` outlives `buffer` and is not written while it lives.
-        let buffer = unsafe { pixel_buffer(&mut bgra, 4, 2) }.unwrap();
+        let buffer = unsafe { pixel_buffer(&rows(&bgra)) }.unwrap();
         assert_eq!(CVPixelBufferGetWidth(&buffer), 4);
         assert_eq!(CVPixelBufferGetHeight(&buffer), 2);
-        assert_eq!(CVPixelBufferGetBytesPerRow(&buffer), 16);
+        assert_eq!(CVPixelBufferGetBytesPerRow(&buffer), 24);
         assert_eq!(
             CVPixelBufferGetPixelFormatType(&buffer),
             kCVPixelFormatType_32BGRA
@@ -368,9 +403,9 @@ mod tests {
 
     #[test]
     fn pixel_buffer_refuses_short_bgra() {
-        let mut bgra = vec![0u8; 4 * 2 * 4 - 1];
+        let bgra = vec![0u8; 24 + 4 * 4 - 1];
         // SAFETY: no buffer is made.
-        assert!(unsafe { pixel_buffer(&mut bgra, 4, 2) }.is_none());
+        assert!(unsafe { pixel_buffer(&rows(&bgra)) }.is_none());
     }
 
     #[test]

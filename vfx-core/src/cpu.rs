@@ -383,12 +383,19 @@ pub trait FrameSource {
 
     /// Whether a frame's pixels stay as handed over, so an effect that keeps work between
     /// renders needn't read an earlier frame again. True for a host's own copies
-    /// ([`History`]) and for OpenFX in Resolve while renders stream; false where the host
+    /// ([`History`]), for OpenFX in Resolve while renders stream and for After Effects where
+    /// its receipt for the layer says nothing upstream has changed; false where the host
     /// renders earlier frames on request and an edit upstream can change them.
     ///
     /// A source that restarts its numbering hands out a different current frame, which an
     /// effect still checks.
     fn fixed(&self) -> bool {
+        false
+    }
+
+    /// Whether the host renders many frames at once, each with an effect of its own, and waits
+    /// for them all. Their GPU memory adds up, so an effect may let some of them wait.
+    fn many_at_once(&self) -> bool {
         false
     }
 
@@ -410,6 +417,13 @@ pub trait FrameSource {
     /// render may differ from a fresh one until it has read them.
     fn fetch_budget(&self) -> Option<usize> {
         None
+    }
+
+    /// Under a [fetch budget](Self::fetch_budget): whether the host may write this render to a
+    /// file. Then an effect draws nothing it kept from frames it hasn't checked, and leaves out
+    /// what the budget doesn't reach. In playback it may draw what it kept instead.
+    fn may_be_exported(&self) -> bool {
+        false
     }
 }
 

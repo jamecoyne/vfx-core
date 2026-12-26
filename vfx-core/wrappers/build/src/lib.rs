@@ -327,6 +327,13 @@ pub fn configure() {
     }
 }
 
+/// The build part of every effect's version in After Effects, 0 to 511. After Effects keys its
+/// disk cache by the version, so raise this in a release that changes the pictures an effect
+/// makes. Otherwise projects go on showing and exporting the old pictures from the cache.
+const AE_BUILD: u32 = 1;
+// `pf_version` cuts a higher number to these 9 bits without an error.
+const _: () = assert!(AE_BUILD <= 0x1ff);
+
 /// The PiPL resource After Effects reads, and the variables the after-effects crate's
 /// `define_effect!` compiles in. They must agree, so both come from here.
 fn after_effects(meta: &Metadata, target_os: &str) {
@@ -368,7 +375,7 @@ fn after_effects(meta: &Metadata, target_os: &str) {
                 subversion: minor,
                 bugversion: patch,
                 stage: Stage::Develop,
-                build: 0,
+                build: AE_BUILD,
             },
             Property::AE_Effect_Info_Flags(0),
             Property::AE_Effect_Global_OutFlags(OutFlags::from_bits_retain(flags.bits())),

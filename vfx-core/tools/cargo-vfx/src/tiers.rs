@@ -34,11 +34,12 @@ const CORE: [&str; 12] = [
 ];
 const WRAPPERS: [&str; 4] = ["vfx-ae", "vfx-ofx", "vfx-ffgl", "vfx-ffgl-common"];
 /// segcam-motion's test targets whose tests need a GPU segcam draws on, ignored off macOS.
-const HARDWARE_GPU_TESTS: [&str; 6] = [
+const HARDWARE_GPU_TESTS: [&str; 7] = [
     "contract",
     "device_reopen",
     "gpu",
     "shared_device_earlier_error",
+    "swarm_overlay_texture",
     "texture_on_other_device",
     "texture_output",
 ];

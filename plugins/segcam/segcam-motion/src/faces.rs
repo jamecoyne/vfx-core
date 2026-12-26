@@ -1,72 +1,122 @@
 //! Faces, eyes, mouths and bodies from segcam-face: Vision on macOS, ONNX Runtime models on
-//! other platforms. Not in the web build yet.
+//! Windows and Linux, ONNX Runtime Web in browsers (`web_faces`).
 
 use vfx_core::Reading;
 
 use crate::motion::{Blob, SegmentKind};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::pixel::Argb;
+use crate::pixel::{Argb, weigh_color};
 use crate::pixel::{Channel, View};
 use crate::render::FaceParts;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod models {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::{LazyLock, Mutex, MutexGuard, Once, OnceLock};
-    use std::time::Instant;
+    use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
 
     use segcam_face::{Image, Parts, Pixels, Segmenter};
     use vfx_core::ReopenBackoff;
+    use vfx_core::background::{self, StopToken};
 
-    pub(super) static MODELS: OnceLock<Mutex<Option<Segmenter>>> = OnceLock::new();
-    static START: Once = Once::new();
+    use super::Found;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Unloaded,
+        Loading,
+        /// Loaded, or failed to.
+        Loaded,
+    }
+
+    static PHASE: Mutex<Phase> = Mutex::new(Phase::Unloaded);
+    static LOAD_DONE: Condvar = Condvar::new();
+    pub(super) static MODELS: Mutex<Option<Segmenter>> = Mutex::new(None);
     static RUNS_ON: Mutex<Option<&'static str>> = Mutex::new(None);
 
     /// The models, once they have loaded or failed to. A panic while they ran leaves them usable:
     /// each detection starts over, so only that detection's faces are lost; a poisoned lock would
     /// drop faces from every later render without a word.
     pub(super) fn lock() -> Option<MutexGuard<'static, Option<Segmenter>>> {
-        let models = MODELS.get()?;
-        Some(models.lock().unwrap_or_else(|poisoned| {
+        if *phase() != Phase::Loaded {
+            return None;
+        }
+        Some(MODELS.lock().unwrap_or_else(|poisoned| {
             eprintln!("segcam Motion: the face models panicked; carrying on with them");
-            models.clear_poison();
+            MODELS.clear_poison();
             poisoned.into_inner()
         }))
     }
 
+    fn phase() -> MutexGuard<'static, Phase> {
+        PHASE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The phase once no load is under way.
+    fn settled_phase() -> MutexGuard<'static, Phase> {
+        LOAD_DONE
+            .wait_while(phase(), |phase| *phase == Phase::Loading)
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Loads the models every instance shares, on first use, in the background: timing each device
-    /// and loading on the best takes seconds, which would stall a live render.
+    /// and loading on the best takes seconds, which would stall a live render. A
+    /// [`background::stop`] cancels the load, and the next start loads them again.
     pub fn start() {
-        START.call_once(|| {
-            let spawned = std::thread::Builder::new()
-                .name("segcam faces".into())
-                .spawn(load)
-                .is_ok();
-            if !spawned {
-                load();
+        {
+            let mut phase = phase();
+            if *phase != Phase::Unloaded {
+                return;
             }
-        });
+            *phase = Phase::Loading;
+        }
+        background::on_stop(segcam_face::cancel_load);
+        if background::spawn("segcam faces", load).is_err() {
+            load();
+        }
     }
 
     /// Whether the models have loaded, or failed to: [`super::find`] won't wait.
     pub fn ready() -> bool {
         start();
-        MODELS.get().is_some()
+        *phase() == Phase::Loaded
     }
 
-    /// Waits for the models to load, or fail to.
+    /// Waits for the models to load, or fail to. If a [`background::stop`] cancels the load, it
+    /// loads them again once the stop is over.
     pub fn wait() {
-        start();
-        MODELS.wait();
+        loop {
+            // A load started now would be cancelled too.
+            if StopToken::new().stopped() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            start();
+            if *settled_phase() == Phase::Loaded {
+                return;
+            }
+        }
     }
 
     /// A panic in a broken runtime counts as no models, so [`wait`] and [`ready`] still get an answer.
     fn load() {
-        let _ = MODELS.set(Mutex::new(new_segmenter()));
+        let stop = StopToken::new();
+        let loaded = new_segmenter();
+        // A load a stop cut short may lack some of the models.
+        let next = if stop.stopped() {
+            loaded.into_iter().for_each(release);
+            Phase::Unloaded
+        } else {
+            *MODELS.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+            Phase::Loaded
+        };
+        *phase() = next;
+        LOAD_DONE.notify_all();
     }
 
     fn new_segmenter() -> Option<Segmenter> {
         let started = Instant::now();
+        let stop = StopToken::new();
         let segmenter = catch_unwind(AssertUnwindSafe(load_warmed_segmenter)).unwrap_or(None);
         match &segmenter {
             Some(segmenter) => {
@@ -80,6 +130,7 @@ mod models {
                 *RUNS_ON.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Box::leak(device_name.to_owned().into_boxed_str()));
             }
+            None if stop.stopped() => eprintln!("segcam Motion: stopped loading the face models"),
             None => eprintln!("segcam Motion: no face models"),
         }
         segmenter
@@ -100,6 +151,9 @@ mod models {
         had: Option<(bool, bool)>,
         /// Loads in a row that came up short of `had`.
         short_loads: u32,
+        /// A [`find_through_loss`] ran out of time, and the later ones don't wait. It ends when
+        /// models that lasted [`ReopenBackoff::STABLE_AFTER`] stop working, as a new loss.
+        gave_up: bool,
     }
 
     /// How many short loads to try before keeping what loads: a model that doesn't come back after
@@ -155,9 +209,11 @@ mod models {
             optional: impl Fn(&T) -> (bool, bool),
             release: impl Fn(T),
         ) {
-            if let Some(loaded_at) = self.loaded_at.take() {
-                self.backoff.lost(loaded_at.elapsed());
+            let lived = self.loaded_at.take().map(|at| at.elapsed());
+            if let Some(lived) = lived {
+                self.backoff.lost(lived);
             }
+            self.gave_up &= lived.is_some_and(|lived| lived < ReopenBackoff::STABLE_AFTER);
             self.had.get_or_insert(optional(&old));
             release(old);
             self.next_try = Some(Instant::now() + self.backoff.next_delay());
@@ -179,7 +235,7 @@ mod models {
             && runs_on.ends_with(&format!("({})", adapter.name))
     }
 
-    static RELOAD: LazyLock<Mutex<Reload>> = LazyLock::new(Default::default);
+    pub(super) static RELOAD: LazyLock<Mutex<Reload>> = LazyLock::new(Default::default);
 
     fn reload() -> MutexGuard<'static, Reload> {
         RELOAD.lock().unwrap_or_else(|e| e.into_inner())
@@ -189,15 +245,60 @@ mod models {
         let _ = catch_unwind(AssertUnwindSafe(move || drop(old)));
     }
 
-    /// See [`Reload::keep_working`]. The caller holds the models' lock.
-    pub(super) fn keep_working(models: &mut Option<Segmenter>) {
-        reload().keep_working(
+    /// See [`Reload::keep_working`]. The caller holds the models' lock. Returns whether
+    /// another load is planned.
+    pub(super) fn keep_working(models: &mut Option<Segmenter>) -> bool {
+        let mut reload = reload();
+        reload.keep_working(
             models,
             Segmenter::failing,
             Segmenter::optional_models,
             release,
             new_segmenter,
         );
+        reload.next_try.is_some()
+    }
+
+    /// The wait between two finds while the models don't work.
+    const FIND_AGAIN_AFTER: Duration = Duration::from_millis(10);
+
+    /// Repeats `find` until no model fails in it, for up to `wait`. That gives the models time to
+    /// load again after a driver reset. If the time runs out, it returns what `find` still
+    /// found, and until the next loss a failed find is returned at once. So models that never
+    /// work again cost one wait.
+    ///
+    /// Returns `None` if `device_lost` says the render's own device is gone. The models can't
+    /// load on that GPU while the render holds it.
+    pub(super) fn find_through_loss(
+        reload: &Mutex<Reload>,
+        wait: Duration,
+        mut find: impl FnMut() -> Found,
+        device_lost: impl Fn() -> bool,
+    ) -> Option<Found> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let found = find();
+            if !found.failed {
+                return Some(found);
+            }
+            if device_lost() {
+                return None;
+            }
+            {
+                let mut reload = reload.lock().unwrap_or_else(|e| e.into_inner());
+                reload.gave_up |= Instant::now() >= deadline;
+                if reload.gave_up {
+                    return Some(found);
+                }
+            }
+            std::thread::sleep(FIND_AGAIN_AFTER);
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// How many of this thread's next finds fail as a lost device makes them fail.
+        pub(crate) static FAILED_FINDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     /// Releases the models on a thread of its own if they run with DirectML on `adapter`'s
@@ -220,9 +321,7 @@ mod models {
         let adapter = adapter.clone();
         let release_models = move || {
             // A first load in flight may land on the lost device.
-            if START.is_completed() {
-                MODELS.wait();
-            }
+            drop(settled_phase());
             let Some(mut models) = lock() else {
                 return;
             };
@@ -248,9 +347,7 @@ mod models {
                 reload().set_aside(old, release);
             }
         };
-        let spawned = std::thread::Builder::new()
-            .name("segcam faces release".into())
-            .spawn(release_models.clone());
+        let spawned = background::spawn("segcam faces release", release_models.clone());
         if spawned.is_err() {
             release_models();
         }
@@ -282,9 +379,96 @@ mod models {
 
     #[cfg(test)]
     mod tests {
-        use super::{Reload, SHORT_LOADS_TO_TRY};
+        use super::{Found, Reload, SHORT_LOADS_TO_TRY, find_through_loss};
         use std::cell::Cell;
+        use std::sync::Mutex;
         use std::time::{Duration, Instant};
+
+        /// Finds that fail, as those of models on a lost device.
+        mod failed_find {
+            use super::*;
+            use crate::motion::Blob;
+
+            const FAILED: Found = Found {
+                blobs: Vec::new(),
+                body_time: None,
+                failed: true,
+                load_time: Duration::ZERO,
+            };
+
+            #[test]
+            fn repeats_until_models_work() {
+                let mut finds = 0;
+                let find = || {
+                    finds += 1;
+                    match finds {
+                        1..=3 => FAILED,
+                        _ => Found {
+                            blobs: vec![Blob::default()],
+                            ..Found::default()
+                        },
+                    }
+                };
+                let wait = Duration::from_secs(60);
+                let found = find_through_loss(&Mutex::default(), wait, find, || false);
+                assert_eq!(found.expect("the device is there").blobs.len(), 1);
+            }
+
+            #[test]
+            fn ends_on_lost_device() {
+                let wait = Duration::from_secs(60);
+                let found = find_through_loss(&Mutex::default(), wait, || FAILED, || true);
+                assert!(found.is_none());
+            }
+
+            /// Models that don't come back cost one wait, and the renders after it go on without
+            /// faces.
+            #[test]
+            fn waits_once() {
+                let reload = Mutex::default();
+                let found = find_through_loss(&reload, Duration::ZERO, || FAILED, || false);
+                assert!(found.is_some_and(|found| found.blobs.is_empty()));
+                let mut finds = 0;
+                let find = || {
+                    finds += 1;
+                    FAILED
+                };
+                let wait = Duration::from_secs(60);
+                assert!(find_through_loss(&reload, wait, find, || false).is_some());
+                assert_eq!(finds, 1, "waited again");
+            }
+        }
+
+        /// On a PC where no models load, a find has nothing to wait for.
+        #[test]
+        fn models_never_loaded_plan_no_load() {
+            let mut reload = Reload::default();
+            let mut models = None::<i32>;
+            let optional = |_: &i32| (true, true);
+            reload.keep_working(&mut models, |_| false, optional, drop, || panic!("loaded"));
+            assert!(reload.next_try.is_none());
+        }
+
+        /// Whether finds go on skipping the wait once models that loaded `lived` ago are lost.
+        fn gave_up_after(lived: Duration) -> bool {
+            let mut reload = Reload {
+                gave_up: true,
+                loaded_at: Instant::now().checked_sub(lived),
+                ..Reload::default()
+            };
+            reload.release_lost(1, |_| (true, true), drop);
+            reload.gave_up
+        }
+
+        #[test]
+        fn lasting_models_get_new_wait() {
+            assert!(!gave_up_after(Duration::from_secs(120)));
+        }
+
+        #[test]
+        fn short_lived_models_skip_wait() {
+            assert!(gave_up_after(Duration::from_secs(1)));
+        }
 
         /// Models that keep failing go at once, and new ones load, retrying until they do.
         #[test]
@@ -436,17 +620,25 @@ mod models {
     }
 }
 
-/// Detection for one instance's live renders, on the one worker thread instances share, so a render
+/// Detection for one instance's live renders, on the one worker instances share, so a render
 /// never waits for the models or for another instance's detection. A slow device lowers the rate
 /// of face detections instead of the rate of renders.
-#[cfg(not(target_arch = "wasm32"))]
 mod live {
     use std::any::Any;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Sender, channel};
-    use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::sync::{Arc, Mutex};
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::sync::{
+        OnceLock,
+        mpsc::{Sender, channel},
+    };
+    use std::time::Duration;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::time::Instant;
+    #[cfg(target_arch = "wasm32")]
+    use web_time::Instant;
 
     use vfx_core::wgpu;
 
@@ -456,10 +648,12 @@ mod live {
     use crate::pixel::{Argb, Channel, View};
     use crate::render::FaceParts;
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) type Job = Box<dyn FnOnce() + Send>;
 
     /// The queue of the worker thread, started by the first request. Each instance has at most one
     /// request queued, so instances take turns and the queue stays short.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn worker() -> Option<&'static Sender<Job>> {
         static WORKER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
         WORKER
@@ -478,10 +672,10 @@ mod live {
     /// `d` is followed by the next no sooner than `d` times this after it started. Back to back
     /// detections on a GPU that also draws the renders leave the renders waiting behind them.
     /// On macOS, where a Vision detection answers within a frame, the next follows the last at
-    /// once.
-    #[cfg(target_os = "macos")]
+    /// once. So it does in a browser, whose worker keeps off the GPU.
+    #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
     const DETECTION_PACE: u32 = 1;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     const DETECTION_PACE: u32 = 2;
 
     /// The least time after a request whose read failed before the next one goes, so reads that
@@ -504,6 +698,10 @@ mod live {
 
     /// The frame a detection's faces were found in, which their windows are cut from.
     enum DetectionFrame {
+        #[cfg_attr(
+            target_arch = "wasm32",
+            expect(dead_code, reason = "a page has only textures")
+        )]
         Pixels {
             pixels: Arc<dyn Any + Send + Sync>,
             width: i32,
@@ -533,6 +731,52 @@ mod live {
                     (width as i32, height as i32)
                 }
             }
+        }
+    }
+
+    /// A request on its way: where its answer goes, and what the answer is marked with.
+    /// Dropping it lets the instance send the next one.
+    struct Request {
+        answer: Arc<Mutex<Option<Detection>>>,
+        requested: Arc<AtomicBool>,
+        failed_read: Arc<Mutex<Option<Instant>>>,
+        generation: u64,
+        looked_for_bodies: bool,
+    }
+
+    impl Request {
+        /// Whether the instance still waits for the answer.
+        fn wanted(&self) -> bool {
+            Arc::strong_count(&self.answer) > 1
+        }
+
+        /// Leaves the answer of a detection that started at `started`, or paces the next
+        /// request after a failed read, which is `None`.
+        fn answer(&self, started: Instant, found: Option<(super::Found, DetectionFrame)>) {
+            let Some((found, found_in)) = found else {
+                if let Ok(mut retry_at) = self.failed_read.lock() {
+                    let wait = (started.elapsed() * DETECTION_PACE).max(FAILED_READ_PACE);
+                    *retry_at = Some(started + wait);
+                }
+                return;
+            };
+            if let Ok(mut answer) = self.answer.lock() {
+                *answer = Some(Detection {
+                    blobs: found.blobs,
+                    generation: self.generation,
+                    looked_for_bodies: self.looked_for_bodies,
+                    started,
+                    took: started.elapsed().saturating_sub(found.load_time),
+                    body_time: found.body_time,
+                    found_in,
+                });
+            }
+        }
+    }
+
+    impl Drop for Request {
+        fn drop(&mut self) {
+            self.requested.store(false, Ordering::Release);
         }
     }
 
@@ -772,11 +1016,67 @@ mod live {
             }
         }
 
+        /// A request for `parts`, and the parts it looks for: bodies have a pace of their own.
+        fn start_request(&self, parts: FaceParts) -> (Request, FaceParts) {
+            let looked_for_bodies =
+                parts.body && self.next_bodies.is_none_or(|at| Instant::now() >= at);
+            self.requested.store(true, Ordering::Release);
+            let request = Request {
+                answer: Arc::clone(&self.answer),
+                requested: Arc::clone(&self.requested),
+                failed_read: Arc::clone(&self.failed_read),
+                generation: self.generation,
+                looked_for_bodies,
+            };
+            let run_parts = FaceParts {
+                body: looked_for_bodies,
+                ..parts
+            };
+            (request, run_parts)
+        }
+
+        /// Starts a detection of `frame` in the page's worker. Returns whether the frame
+        /// counts as asked, which it doesn't while PicoDet, which `parts` need, still loads.
+        #[cfg(target_arch = "wasm32")]
+        fn request<C: Channel>(
+            &mut self,
+            frame: AnalysedImage<'_, C>,
+            parts: FaceParts,
+            cells: usize,
+        ) -> bool {
+            // A browser draws only from textures, so pixels are never shown.
+            let AnalysedImage::Texture { copy, face_inputs } = frame else {
+                return true;
+            };
+            let Some(models) = crate::web_faces::models() else {
+                return true;
+            };
+            let Some(inputs) = face_inputs.map(Arc::clone) else {
+                return false;
+            };
+            let bodies_loading = parts.body && crate::web_faces::loading_bodies(&models);
+            let copy = Arc::clone(copy);
+            let (request, run_parts) = self.start_request(FaceParts {
+                body: parts.body && models.finds_bodies(),
+                ..parts
+            });
+            wasm_bindgen_futures::spawn_local(async move {
+                let started = Instant::now();
+                let found = crate::web_faces::find(&models, &copy, inputs, run_parts, cells).await;
+                if request.wanted() {
+                    let found = found.map(|found| (found, DetectionFrame::Texture(copy)));
+                    request.answer(started, found);
+                }
+            });
+            !bodies_loading
+        }
+
         /// Sends a detection of `frame` to the worker. Returns whether the frame counts as
         /// asked: a request went out, or no models run to answer one. It doesn't when:
         /// - the worker thread couldn't start,
         /// - `frame` is a copy with no readback to read it through,
         /// - the worker's queue is gone.
+        #[cfg(not(target_arch = "wasm32"))]
         fn request<C: Channel>(
             &mut self,
             frame: AnalysedImage<'_, C>,
@@ -790,12 +1090,7 @@ mod live {
             let Some(worker) = worker() else {
                 return false;
             };
-            let looked_for_bodies =
-                parts.body && self.next_bodies.is_none_or(|at| Instant::now() >= at);
-            let run_parts = FaceParts {
-                body: looked_for_bodies,
-                ..parts
-            };
+            let (request, run_parts) = self.start_request(parts);
             // A panic in a broken runtime counts as no faces, so the request still gets an
             // answer. A failed read gives `None`, which leaves the faces held.
             let find: Box<dyn FnOnce() -> Option<(super::Found, DetectionFrame)> + Send> =
@@ -843,46 +1138,17 @@ mod live {
                         })
                     }
                 };
-            let answer = Arc::clone(&self.answer);
-            let requested = Arc::clone(&self.requested);
-            let failed_read = Arc::clone(&self.failed_read);
-            let generation = self.generation;
             let job = move || {
-                if Arc::strong_count(&answer) > 1 {
+                if request.wanted() {
                     let started = Instant::now();
-                    let found = find();
-                    if found.is_none()
-                        && let Ok(mut retry_at) = failed_read.lock()
-                    {
-                        let wait = (started.elapsed() * DETECTION_PACE).max(FAILED_READ_PACE);
-                        *retry_at = Some(started + wait);
-                    }
-                    if let Some((found, found_in)) = found
-                        && let Ok(mut answer) = answer.lock()
-                    {
-                        *answer = Some(Detection {
-                            blobs: found.blobs,
-                            generation,
-                            looked_for_bodies,
-                            started,
-                            took: started.elapsed(),
-                            body_time: found.body_time,
-                            found_in,
-                        });
-                    }
+                    request.answer(started, find());
                 }
-                requested.store(false, Ordering::Release);
             };
             #[cfg(test)]
             {
                 self.requests_sent += 1;
             }
-            self.requested.store(true, Ordering::Release);
-            if worker.send(Box::new(job)).is_err() {
-                self.requested.store(false, Ordering::Release);
-                return false;
-            }
-            true
+            worker.send(Box::new(job)).is_ok()
         }
 
         /// Drops the faces held and any answer on its way: the frames changed, a render stopped
@@ -993,6 +1259,20 @@ mod live {
             });
         }
 
+        /// Answers a request for `parts` with what a detection that started at `started`
+        /// found.
+        #[cfg(test)]
+        pub(crate) fn answer_found(
+            &mut self,
+            parts: FaceParts,
+            started: Instant,
+            found: super::Found,
+        ) {
+            self.parts = parts;
+            let (request, _) = self.start_request(parts);
+            request.answer(started, Some((found, no_pixels())));
+        }
+
         /// Leaves an answer as a request sent before the last change of parts would.
         #[cfg(test)]
         pub fn answer_from_earlier_generation(&mut self, blobs: Vec<Blob>) {
@@ -1053,31 +1333,38 @@ pub fn lock_models() -> std::sync::MutexGuard<'static, Option<segcam_face::Segme
     models::lock().expect("the models have loaded")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use live::LiveFaces;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use models::FAILED_FINDS;
 #[cfg(not(target_arch = "wasm32"))]
 pub use models::{ready, runs_on, start, wait};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use models::{release_on_d3d12_adapter, set_aside_on_d3d12_adapter};
 
 #[cfg(target_arch = "wasm32")]
-pub fn start() {}
-
-#[cfg(target_arch = "wasm32")]
-pub fn ready() -> bool {
-    true
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn wait() {}
+pub use crate::web_faces::{hold_load, ready, runs_on, start};
 
 /// The `parts` in `frame`, each face and then its parts, then the bodies. `cells` is the luma
 /// grid's cell count, which blob sizes are measured in. Waits for the models to load: a live
-/// render checks [`ready`] first and draws without faces until then.
+/// render checks [`ready`] first and draws without faces until then. With `hidden_color` the
+/// models see colour weighted by alpha ([`RenderSettings::hidden_color`]).
+///
+/// Models that stop working get as long as a lost device ([`next_device_wait`]) to load again.
+/// If they don't, the answer is what was found without them. Returns `None`, which is not an
+/// answer to keep, if they fail and `device_lost` says the render's device is gone too.
+///
+/// [`next_device_wait`]: crate::incremental::next_device_wait
+/// [`RenderSettings::hidden_color`]: crate::RenderSettings::hidden_color
 #[cfg(not(target_arch = "wasm32"))]
-pub fn find<C: Channel>(frame: &View<C>, parts: FaceParts, cells: usize) -> Vec<Blob> {
+pub fn find<C: Channel>(
+    frame: &View<C>,
+    parts: FaceParts,
+    cells: usize,
+    hidden_color: bool,
+    device_lost: impl Fn() -> bool,
+) -> Option<Vec<Blob>> {
     if !parts.any() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     wait();
     // The models read rows of one slice, and a host's rows may have gaps between them.
@@ -1085,8 +1372,15 @@ pub fn find<C: Channel>(frame: &View<C>, parts: FaceParts, cells: usize) -> Vec<
     for y in 0..frame.height {
         pixels.extend_from_slice(frame.row(y));
     }
+    if hidden_color {
+        for p in &mut pixels {
+            *p = weigh_color(*p);
+        }
+    }
     let image = packed_image(&pixels, frame.width, frame.height);
-    find_in(&image, parts, cells).blobs
+    let find = || find_in(&image, parts, cells);
+    let wait = crate::incremental::next_device_wait();
+    models::find_through_loss(&models::RELOAD, wait, find, device_lost).map(|found| found.blobs)
 }
 
 /// A frame of tightly packed rows as the models read it. The models sample the pixels at
@@ -1108,11 +1402,18 @@ fn packed_image<C: Channel>(pixels: &[Argb<C>], width: i32, height: i32) -> segc
 }
 
 /// What [`find_in`] found, and how long its body detection took if it ran one.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct Found {
-    blobs: Vec<Blob>,
-    body_time: Option<std::time::Duration>,
+pub(crate) struct Found {
+    pub(crate) blobs: Vec<Blob>,
+    pub(crate) body_time: Option<std::time::Duration>,
+    /// Faces may be missing: a model's run failed, or the models wait to load again.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "a page only renders live")
+    )]
+    pub(crate) failed: bool,
+    /// How long the find spent loading models, which says nothing about the next one.
+    pub(crate) load_time: std::time::Duration,
 }
 
 /// The frame an analysis reads: its pixels, or its RGBA8 copy on the GPU. A live detection
@@ -1123,7 +1424,6 @@ pub(crate) enum AnalysedImage<'a, C> {
     Pixels(&'a View<'a, C>),
     Texture {
         copy: &'a std::sync::Arc<crate::analysed_frame::FrameCopy>,
-        #[cfg(not(target_arch = "wasm32"))]
         face_inputs:
             Option<&'a std::sync::Arc<std::sync::Mutex<crate::face_inputs::FaceInputReadback>>>,
     },
@@ -1143,8 +1443,7 @@ impl<C> AnalysedImage<'_, C> {
 
 /// How long the face worker waits for model inputs made on the GPU. A wait that runs out
 /// finds nothing in that frame.
-#[cfg(not(target_arch = "wasm32"))]
-const INPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const INPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// [`find_in`] in `copy`, an analysed frame's RGBA8 copy. YuNet's and PicoDet's inputs are
 /// made from it on the GPU and read back first, a face's mesh crop when the mesh asks.
@@ -1211,8 +1510,7 @@ fn find_on_gpu(
 
 /// Locks `readback` for one read. A read that panicked leaves at most a slot taken, which the
 /// next read frees, so a poisoned lock is still used.
-#[cfg(not(target_arch = "wasm32"))]
-fn lock_readback(
+pub(crate) fn lock_readback(
     readback: &std::sync::Mutex<crate::face_inputs::FaceInputReadback>,
 ) -> std::sync::MutexGuard<'_, crate::face_inputs::FaceInputReadback> {
     readback
@@ -1271,147 +1569,93 @@ impl segcam_face::ModelInputs for GpuModelInputs<'_> {
 /// [`find`] in `frame`, once the models have loaded.
 #[cfg(not(target_arch = "wasm32"))]
 fn find_in(frame: &dyn segcam_face::ModelInputs, parts: FaceParts, cells: usize) -> Found {
-    use segcam_face::{Kind, Parts};
-
-    use crate::motion::{NormRect, SegmentKind};
-
     let Some(mut slot) = models::lock() else {
         return Found::default();
     };
-    models::keep_working(&mut slot);
+    #[cfg(test)]
+    if let Some(left) = models::FAILED_FINDS.get().checked_sub(1) {
+        models::FAILED_FINDS.set(left);
+        return Found {
+            failed: true,
+            ..Found::default()
+        };
+    }
+    let started = std::time::Instant::now();
+    let reload_planned = models::keep_working(&mut slot);
+    let load_time = started.elapsed();
     let Some(segmenter) = slot.as_mut() else {
-        return Found::default();
+        return Found {
+            failed: reload_planned,
+            ..Found::default()
+        };
     };
-    let wanted = Parts {
+    let blobs = blobs(segmenter.find(frame, wanted_parts(parts)), cells);
+    let body_time = segmenter.body_time().filter(|_| parts.body);
+    Found {
+        blobs,
+        body_time,
+        failed: segmenter.failed(),
+        load_time,
+    }
+}
+
+pub(crate) fn wanted_parts(parts: FaceParts) -> segcam_face::Parts {
+    segcam_face::Parts {
         face: parts.face,
         eyes: parts.eyes,
         mouth: parts.mouth,
         body: parts.body,
+    }
+}
+
+/// The segments a find gave, as blobs on a luma grid of `cells`.
+pub(crate) fn blobs(segments: &[segcam_face::Segment], cells: usize) -> Vec<Blob> {
+    use segcam_face::Kind;
+
+    use crate::motion::NormRect;
+
+    let norm = |r: segcam_face::Rect| NormRect {
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
     };
-    let blobs = segmenter
-        .find(frame, wanted)
-        .iter()
-        .map(|s| Blob {
-            bounds: NormRect {
-                x: s.rect.x,
-                y: s.rect.y,
-                w: s.rect.w,
-                h: s.rect.h,
-            },
-            cell_count: (s.rect.w * s.rect.h * cells as f64).round() as i32,
-            kind: match s.kind {
-                Kind::Face => SegmentKind::Face,
-                Kind::EyeLeft => SegmentKind::EyeLeft,
-                Kind::EyeRight => SegmentKind::EyeRight,
-                Kind::Mouth => SegmentKind::Mouth,
-                Kind::Body => SegmentKind::Body,
-            },
-            reused_from: None,
-            window_waits: false,
-            detected_bounds: s.detected.map(|r| NormRect {
-                x: r.x,
-                y: r.y,
-                w: r.w,
-                h: r.h,
-            }),
-            landmarks: s
-                .landmarks
-                .map(|points| points.map(|(x, y)| (x as f32, y as f32))),
-        })
-        .collect();
-    let body_time = segmenter.body_time().filter(|_| parts.body);
-    Found { blobs, body_time }
+    let blob = |s: &segcam_face::Segment| Blob {
+        bounds: norm(s.rect),
+        cell_count: (s.rect.w * s.rect.h * cells as f64).round() as i32,
+        kind: match s.kind {
+            Kind::Face => SegmentKind::Face,
+            Kind::EyeLeft => SegmentKind::EyeLeft,
+            Kind::EyeRight => SegmentKind::EyeRight,
+            Kind::Mouth => SegmentKind::Mouth,
+            Kind::Body => SegmentKind::Body,
+        },
+        reused_from: None,
+        window_waits: false,
+        detected_bounds: s.detected.map(norm),
+        landmarks: s
+            .landmarks
+            .map(|points| points.map(|(x, y)| (x as f32, y as f32))),
+    };
+    segments.iter().map(blob).collect()
 }
 
+/// A page can't wait for the models, and only a render that isn't live would ask it to.
 #[cfg(target_arch = "wasm32")]
-pub fn find<C: Channel>(_frame: &View<C>, _parts: FaceParts, _cells: usize) -> Vec<Blob> {
-    Vec::new()
+pub fn find<C: Channel>(
+    _frame: &View<C>,
+    _parts: FaceParts,
+    _cells: usize,
+    _hidden_color: bool,
+    _device_lost: impl Fn() -> bool,
+) -> Option<Vec<Blob>> {
+    Some(Vec::new())
 }
 
-/// No face models in the web build, so nothing is ever found.
-#[cfg(target_arch = "wasm32")]
-#[derive(Default)]
-pub struct LiveFaces;
-
-#[cfg(target_arch = "wasm32")]
-impl LiveFaces {
-    pub(crate) fn exchange<C: Channel>(
-        &mut self,
-        _image: AnalysedImage<'_, C>,
-        _parts: FaceParts,
-        _cells: usize,
-        _frame: i64,
-        _first_index: usize,
-    ) {
-    }
-
-    pub fn faces_on(&self, _frame: i64) -> impl Iterator<Item = Blob> + '_ {
-        std::iter::empty()
-    }
-
-    pub fn found_in<C: Channel>(&self) -> Option<View<'_, C>> {
-        None
-    }
-
-    pub(crate) fn found_in_copy(&self) -> Option<&vfx_core::wgpu::TextureView> {
-        None
-    }
-
-    pub(crate) fn found_in_size<C: Channel>(&self) -> Option<(i32, i32)> {
-        None
-    }
-
-    pub(crate) fn take_released_copies(
-        &mut self,
-    ) -> impl Iterator<Item = std::sync::Arc<crate::analysed_frame::FrameCopy>> {
-        std::iter::empty()
-    }
-
-    pub fn windows_leave_before(&self, _next: i64, _trail_len: i64) -> bool {
-        false
-    }
-
-    pub fn windows_cut_on(&mut self, _frame: i64) {}
-
-    pub fn forget(&mut self) {}
-
-    pub fn holds_faces(&self) -> bool {
-        false
-    }
-
-    pub fn windows_wait(&self) -> bool {
-        false
-    }
-
-    pub fn forget_asked(&mut self) {}
-
-    pub fn answer_waiting(&self) -> bool {
-        false
-    }
-
-    pub fn request_out(&self) -> bool {
-        false
-    }
-
-    pub fn unasked(&self, _frame: i64) -> bool {
-        false
-    }
-
-    pub fn may_request(&self) -> bool {
-        false
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn runs_on() -> Option<&'static str> {
-    None
-}
-
-/// The web build has no face models.
+/// The browser's models don't run on the page's GPU device.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn release_on_d3d12_adapter(_adapter: &vfx_core::wgpu::AdapterInfo) {}
 
-/// The web build has no face models.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn set_aside_on_d3d12_adapter(_adapter: &vfx_core::wgpu::AdapterInfo) {}
 
@@ -1651,6 +1895,8 @@ mod tests {
             use crate::face_inputs::{FaceInputPass, FaceInputReadback};
 
             let _gpu_lock = crate::gpu::gpu_test_lock();
+            // No request goes out before the models have loaded.
+            drop(lock_models());
             let context = crate::gpu::test_context();
             let (device, queue) = (context.swarm.device(), context.swarm.queue());
             let size = (64, 36);
@@ -1958,6 +2204,29 @@ mod tests {
         drop(models);
     }
 
+    #[test]
+    fn model_load_keeps_request_pace() {
+        let _gpu_lock = crate::gpu::gpu_test_lock();
+        let models = lock_models();
+        let pixels = vec![crate::pixel::Argb::<u8>::default(); 16];
+        let view = View::from_pixels(&pixels, 4, 4);
+        let parts = FaceParts {
+            face: true,
+            ..FaceParts::default()
+        };
+        let load_time = Duration::from_secs(10);
+        let started = std::time::Instant::now().checked_sub(load_time);
+        let found = Found {
+            load_time,
+            ..Found::default()
+        };
+        let mut live = LiveFaces::default();
+        live.answer_found(parts, started.expect("10 s since boot"), found);
+        live.exchange(AnalysedImage::Pixels(&view), parts, 1, 0, 0);
+        assert_eq!(live.requests_sent, 1, "the load held the request back");
+        drop(models);
+    }
+
     /// A detection that left bodies out keeps the bodies held, and one that looked for them
     /// replaces them.
     #[test]
@@ -2158,7 +2427,7 @@ mod tests {
         });
         assert!(panicked.join().is_err());
         assert!(models::lock().is_some());
-        assert!(!models::MODELS.get().unwrap().is_poisoned());
+        assert!(!models::MODELS.is_poisoned());
     }
 
     fn reading_value(readings: &[Reading], name: &str) -> Option<f32> {

@@ -25,6 +25,10 @@ pollster = "1.0.1"
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 ash = "0.38.0"
 
+# The version wgpu-hal uses: `device::memory` asks the Metal device through it.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
+
 [target.'cfg(windows)'.dependencies]
 libloading = "0.9.0"
 windows = { version = "0.62.2", features = [

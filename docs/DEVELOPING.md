@@ -7,9 +7,9 @@ packages them:
 
 | Host target | Crate | Hosts | Checked with the generic target |
 |---|---|---|---|
-| After Effects | `vfx-core/wrappers/adobe` (`vfx-ae`) | After Effects 2026 (Premiere untested) | builds and unit tests; checked in After Effects with the earlier per-effect wrappers |
-| OpenFX | `vfx-core/wrappers/ofx` (`vfx-ofx`) | DaVinci Resolve, Nuke, Natron… | VFX Preview (`plugins/vfx-chain`) and segcam Motion pass their mini host checks; Resolve 21 and Natron 2.5 were checked with the earlier wrappers |
-| FFGL | `vfx-core/wrappers/ffgl` (`vfx-ffgl`) | Resolume Avenue / Arena | VFX Preview and segcam Motion pass the mini host (GPU sharing, RAM and software GL); Avenue was checked with the earlier wrappers |
+| After Effects | `vfx-core/wrappers/adobe` (`vfx-ae`) | After Effects 2026 (Premiere Pro: see [Known gaps](#known-gaps)) | builds and unit tests; VFX Preview and segcam Motion pass their After Effects harnesses |
+| OpenFX | `vfx-core/wrappers/ofx` (`vfx-ofx`) | DaVinci Resolve, Nuke, Natron… | VFX Preview (`plugins/vfx-chain`) and segcam Motion pass their mini host checks, and segcam Motion runs in Resolve 21; Natron 2.5 was checked with the earlier wrappers |
+| FFGL | `vfx-core/wrappers/ffgl` (`vfx-ffgl`) | Resolume Avenue / Arena | VFX Preview and segcam Motion pass the mini host (GPU sharing, RAM and software GL); segcam Motion runs in Resolume Arena and Avenue |
 | Preview app | `vfx-core/hosts/preview` (`vfx-preview`) | desktop and browser (WebGPU, or WebGL2 without it) | shows any one effect, with expressions and MP4 export; the web build deploys to [GitHub Pages](https://jamecoyne.github.io/vfx-core/) |
 
 ## An effect crate
@@ -82,7 +82,29 @@ first render.
 
 A `CpuEffect` that keeps work between renders returns `true` from `keeps_state`. OpenFX, FFGL and
 the preview then keep one per instance (`vfx_host::CpuInstance`). `CpuInstance` also rebuilds the effect
-after a panic. After Effects never keeps one.
+after a panic.
+
+After Effects keeps one effect for each input layer and `state_key` (`vfx-ae`'s
+`kept.rs`). Its receipt for the layer (`PF_GetCurrentState`) changes with every edit upstream, and a
+new receipt starts a new effect. Multi-Frame Rendering's threads take turns with it. Renders with an
+effect of their own run side by side, and segcam lets them wait until the graphics card has room for
+their windows (`tile_gate.rs`). A kept effect is dropped after 10 s without a render, and when After
+Effects unloads the plugin.
+
+`state_key` names the values that decide what the effect keeps. By default those are all of them, so
+every change of a parameter starts a new effect. An effect can leave out the values that only change
+how it draws. The user can then change or animate those, and the kept work stays.
+`contract::check_state_key` tests an effect for that.
+
+Some renders still get an effect of their own:
+- on an adjustment layer, because the receipt leaves out the layers below;
+- while a parameter in the `state_key` is animated;
+- on a layer that plays backwards;
+- for 10 s after a frame came with other pixels as the current one than as an earlier one. A script
+  that starts a render slightly before a frame's time causes that.
+
+`VFX_AE_KEEP=1` in After Effects' environment turns keeping on where it is off, and `VFX_AE_KEEP=0`
+turns it off, to compare the two.
 
 When a host's frames stop following on, it calls `clear_history`. That happens on a seek back, a clip
 loop or a resize. An effect that holds GPU resources implements `clear_history`, so those resources
@@ -114,7 +136,9 @@ In a render:
 - A live render calls `try_wait`. It never blocks. It returns `NoDevice::Opening` while the build
   runs, and the `Arc<Pipelines>` once it is done.
 - An export calls `wait`, which blocks until the build is done.
-- A build that fails returns `NoDevice::Unusable` with its error. It is not retried on that device.
+- A build that fails returns `NoDevice::Unusable` with its error. It is retried after 5 s if the
+  device reported the error, which another effect or a full card may have caused. If the build
+  itself returned the error, it is not retried on that device.
 
 What an instance keeps on the device, such as textures and buffers, goes in
 `PIPELINES.user_with(state, release, on_last)`. `lock` gives access to it.
@@ -141,8 +165,9 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `CpuEffect`: `params`, `frames_before` (the frame rate) and `render`. `render` gets its output as a `FrameOut`, which is a texture (`GpuFrame`) or pixels | vfx-core |
 | `RenderError`, what `render` returns when it fails: `DeviceLost`, `DeviceOpening`, `OutOfMemory`, `Timeout` (the GPU didn't answer in time; the device is kept), `Gpu` with wgpu's error, and `Internal` for the effect's own errors | vfx-core |
 | `CpuEffect::keeps_state` | vfx-core |
+| `CpuEffect::state_key`: names the values that decide what a kept effect keeps. After Effects starts a new effect when it changes. By default every value counts | vfx-core |
 | `DeviceFaults::error_count` and `DeviceFaults::last_error` replace `errors`. They give how many errors a device has reported and the most recent one, which `RenderError::Gpu` carries | vfx-core |
-| `DeviceFaults`, `Gpu::faults`, `Gpu::shared_faults`, `Gpu::watch_faults` (the error and loss callbacks of a device, which `Gpu::share` takes over; each device has its own record), `poll_device` (a poll that returns device loss as an error) | vfx-core |
+| `DeviceFaults`, `Gpu::faults`, `Gpu::shared_faults`, `Gpu::watch_faults` (the error and loss callbacks of a device, which `Gpu::share` takes over; each device has its own record), `poll_device` (a poll that returns device loss as an error, also one wgpu hasn't noticed) | vfx-core |
 | `CpuEffect::clear_history` (forget earlier frames, keeping GPU resources; default `false`, and the host rebuilds the effect) | vfx-core |
 | `CpuEffect::frames_held` (how many of the frames before a render a live host holds in full) | vfx-core |
 | `CpuEffect::values_known` (the values a host holds, ahead of a render) | vfx-core |
@@ -150,20 +175,29 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | `FrameOut::with_pixels` and `GpuFrame::write`: an effect that draws in RAM uses them to upload its pixels into a texture output | vfx-core |
 | `FrameIn`, the `input` of `CpuEffect::render`: `Pixels`, or `Texture` with the frame on the shared device, whose pixels the host then reads only when the effect asks | vfx-core |
 | `CpuEffect::report`, `Report`, `Reading` (where the last render's work ran and what it found; default empty) | vfx-core |
+| `Report::atlas_bytes`: the GPU memory the effect's tile atlas holds | vfx-core |
+| `Report::atlas_hint`: a sentence on what to change so that the tile atlas needs less room | vfx-core |
+| `FrameSource::fixed` (whether the frame at a number can't have changed since it was last read; default `false`) | vfx-core |
+| `FrameSource::many_at_once` (the host renders many frames at once, so an effect may make some wait for GPU memory; default `false`) | vfx-core |
+| Native only: `device::memory`, the memory of a device's card, or `None` where the backend doesn't tell | vfx-core |
+| Native only: `DeviceSlot::last_device_id`, the id of the newest device, the host's included, or 0 before the first | vfx-core |
 | `Report::incomplete`: the last render drew less than its time and values ask for. Work it needs hasn't finished yet. A host that skips unchanged renders doesn't skip them after it, up to a bound | vfx-core |
 | `CpuEffect::device_lost`, `CpuInstance::device_lost` (the host's shared device was lost: the effect lets go of everything on it, so the host can open a new one; default does nothing) | vfx-core |
 | `Context`: `time`, `frame`, `scale`, `premultiplied` | vfx-core |
 | `Context::frame_rate` | vfx-core |
-| `Region`, `Processor`, `EffectChain`, `Frame`, `Readback` | vfx-core |
+| `Region`, `Processor`, `EffectChain`, `Frame`, `Readback` (`read_f32` returns a `ReadbackError` when the GPU doesn't answer or is lost) | vfx-core |
+| `Context::hidden_color`: transparent pixels may hold colour that isn't meant to be seen (After Effects, Premiere, unpremultiplied OpenFX clips) | vfx-core |
 | `ReadbackRing` reads small GPU results back through three mapped buffers. `newest_finished` is for live callers and never blocks. `wait` is for exports, native only. A result is at most two submissions old, and never older than one already returned. `ReadbackError`, `readback::Finished` | vfx-core |
 | `ReadbackRing<T, P>`: `submit_with` gives one submission a payload `P`, any value the caller picks. It comes back with the result, in the `payload` field of `readback::Finished` (and of segcam's `FinishedGrid`). A result that is never returned hands its payload to `take_expired`, and `forget_submitted` does that for every pending submission. `oldest_returnable` is gone | vfx-core |
 | `ReadbackRing::pending`: whether a submitted result may still be returned | vfx-core |
 | Native only: `ReadbackRing::wait_for` waits up to a timeout for the result of one submission, named by the index `submit` returned. Older results are freed | vfx-core |
 | `CpuEffect::prepare`: gets ready what the first render would otherwise wait for, such as a device. A host calls it off the render path, on an instance that doesn't render. Default does nothing | vfx-core |
 | `FrameSource`: `with_frame`; `History` | vfx-core |
+| Native only: `background::spawn` runs work on a thread that `background::stop` waits for. Long work checks a `StopToken`, and an `on_stop` hook cancels what can't. An app that links an effect ends with `background::exit`, since returning from `main` can crash while models load | vfx-core |
 | `FrameSource::held`; `History::push_slot(before, held)` | vfx-core |
 | `FrameSource::live` (true for `History`) | vfx-core |
 | `FrameSource::fetch_budget` (the distinct earlier frames one render may ask for, at least 2, plus up to as many again that one analysis of the current frame needs and nothing was kept from, for a host that holds every frame it hands out until the render returns; default `None`, as many as it needs) | vfx-core |
+| `FrameSource::may_be_exported` (under a fetch budget, whether the host may write this render to a file: then nothing kept from frames it hasn't checked is drawn) | vfx-core |
 | `DeviceFaults::same_device` (whether two records are one device, across wgpu instances), `ReopenBackoff` (when to try for a new device after a loss) | vfx-core |
 | `FrameSource::with_frame_if_wanted`, `Image::byte_rows`, `View::byte_rows` (a frame's bytes as the source holds them, so an effect can tell it hasn't changed before the source converts it; by default the bytes `with_frame` shows) | vfx-core |
 | `Gpu::from_parts` | vfx-core |
@@ -175,7 +209,7 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | Native only: `DeviceBuild::built`, the value built on the slot's device if the build is done. It starts no open and no build | vfx-core |
 | Native only: `device::software_draw_lock`, one lock per process for drawing on a software adapter. Hold the guard from the submit until the GPU finishes. After the timeout it returns `LockTimeout`. A hardware adapter gets `Ok(None)` | vfx-core |
 | Native only: `device::BuildUser`, one instance's handle on a `DeviceBuild`. `DeviceBuild::user` makes one; when the last one drops, a value built on a host's device is released. `DeviceBuild::user_with` also stores the instance's state, reached with `BuildUser::lock`, and releases it when the slot loses the device, without waiting for a render | vfx-core |
-| `d3d12_device_lock`: hold it while making or dropping a D3D12 device. segcam-face re-exports it and takes it around each DirectML session, so don't hold it around a call into segcam-face | vfx-core |
+| Native only: `d3d12_device_lock`: hold it while making or dropping a D3D12 device. segcam-face re-exports it and takes it around each DirectML session, so don't hold it around a call into segcam-face | vfx-core |
 | `Gpu::share`, `Gpu::shared` | vfx-core |
 | `Gpu::unshare` (a host whose device was lost stops sharing it before dropping it, which D3D12 needs to offer the adapter again) | vfx-core |
 | `Gpu::memory_hints` (allocator block sizes for a device a host or effect opens) | vfx-core |
@@ -184,21 +218,22 @@ keep compiling. Once 1.0 is released, nothing here is removed or renamed.
 | Parameters: `ParamSpec`, `ParamKind`, `ParamValue`, `ParamValues`, `ParamError`, `Requires`, `Unit` | vfx-core |
 | `contract::check` and `Clip` (a kept render equals a fresh one; under a fetch budget, in order, and after a jump within `held_catch_up_renders` for a held frame and `stream_catch_up_renders` for a stream) | vfx-host |
 | `CpuInstance` and `CpuRenderError` (one kept effect per host instance) | vfx-host |
-| `device` (for exports, waits) and `try_device` (for live renders, never blocks): the core slot's device, for GPU effects that go through RAM. `pool_key`. `release_own_device`, which a target calls after it shares a device | vfx-host |
-| `pipeline::run` returns a `Result` and fails on a validation error in its own calls (`pipeline::checked`). `pipeline::evict_lost` | vfx-host |
+| `try_device`: the core slot's device for a live render, never blocks. `pipeline::render_for_editor`: a GPU effect's render in an editor, which waits for a device. `pool_key`. `release_own_device`, which a target calls after it shares a device | vfx-host |
+| `pipeline::run` returns a `Result`. It fails on a panic or a wgpu error (`pipeline::checked`), and takes how long to wait for the software draw lock. `pipeline::evict_lost` | vfx-host |
 | `remove_d3d12_device` and `RemoveDeviceError`: removes a D3D12 device through D3D12's own call, for device loss tests | vfx-host |
 | `wait_for_next_device` and `NextDevice`: an editor waits for the slot's next device after a render failed because there was none. Once a wait has timed out, later renders don't wait again until a device is back | vfx-host |
 | `CpuInstance::frames_held` | vfx-host |
 | `CpuInstance::values_known` | vfx-host |
 | `CpuInstance::report` | vfx-host |
+| `unload`: a target calls it when the host unloads the plugin. It stops the background threads and waits for them, at most 2 s (`background::STOP_LIMIT`). The plugin works again if the host goes on to use it | vfx-host |
 | `pin_module`: keeps the plugin binary loaded for the life of the process, so a thread an effect started never returns into unloaded code. Repeat calls do nothing | vfx-host |
 | `plugin::register`, `plugin`, `gpu` | vfx-host |
 | `controls::layout` | vfx-host |
 | `by_rows` (a frame in row bands over a work queue) | vfx-host |
 
 A target implements `FrameSource` for its frames. It fills a `Context` for each render. It keeps a
-`CpuInstance` if it keeps effects, and it lays out parameters with `controls::layout`. The browser
-items (`share`, `shared`) are the only parts that depend on the platform.
+`CpuInstance` if it keeps effects, and it lays out parameters with `controls::layout`. The rows
+marked native only aren't in the browser build.
 
 ## Layout
 
@@ -228,6 +263,7 @@ vfx-core/
     ffgl-common/        FFGL bindings, GL transfers and pixel repacking
     package-win.sh      the Windows release: one installer (Inno Setup) and segcam's zips
     package-mac.sh      the macOS release: one installer (productbuild) and segcam's zips
+    notices/            the third party notices in every download, and notices.sh, which checks them
   tools/cargo-vfx/      cargo vfx: builds, packages and installs effect crates
   hosts/preview/        the preview: a library host (`vfx_preview::run`) and the repository's app
     src/catalog.rs      the effects it offers (effect crates listed by build.rs)
@@ -237,7 +273,8 @@ plugins/
   gaussian-blur/        Gaussian Blur (own README)
   vignette/             Vignette (own README)
   blend/                Blend (own README)
-  vfx-chain/            VFX Preview, the four core effects above as one chain: the sample plugin
+  content-aware-scale/  Content Aware Scale (own README)
+  vfx-chain/            VFX Preview, Colour Adjust, Blur, Vignette and Blend chained: the sample plugin
     examples/ae_reference.rs   its After Effects render path without After Effects
   segcam/
     segcam-motion/      segcam, ported from C++ (own README)
@@ -248,8 +285,8 @@ plugins/
 
 ## Building and running
 
-Needs a current stable Rust (egui needs 1.95+; CI uses latest stable). The desktop preview needs
-`ffmpeg` and `ffprobe` on PATH, for video files, webcams and Record, and `ffplay` for sound. They
+Needs Rust 1.100 or later (CI uses latest stable). The desktop preview needs
+`ffmpeg` 5.1 or later and `ffprobe` on PATH, for video files, webcams and Record, and `ffplay` for sound. They
 aren't bundled: get them from [ffmpeg.org](https://ffmpeg.org/download.html), `brew install ffmpeg`
 or `winget install ffmpeg`.
 macOS bundles are universal, so add the targets once:
@@ -266,19 +303,19 @@ acts on every effect crate; output goes to `target/vfx-plugin/`.
 | The effects | `cargo vfx list` | each effect crate and its identity |
 | A new effect | `cargo vfx new my-glow` | `plugins/my-glow`, added to the workspace and the preview |
 | segcam's benchmark | `cargo vfx bench clip.mp4 [--preset overlay] [--depth 8] [--runs 2] [--reference DIR]` | the offline rows of `plugins/segcam/BENCHMARK.md`, timed on the release CLI; needs ffmpeg |
-| Checks | `cargo vfx check` | effects missing from the preview, and installed After Effects plugins that share a match name; `--quick` and `--full` run the test tiers ([Testing](#testing)) |
+| Checks | `cargo vfx check` | effects missing from the preview, and on macOS installed After Effects plugins that share a match name; `--quick` and `--full` run the test tiers ([Testing](#testing)) |
 | Plugins | `cargo vfx build [-p segcam-motion] [--hosts ae,ofx,ffgl] [--native]` | `<file>.plugin`, `.ofx.bundle` and `.bundle` on macOS (one universal binary; `--native` builds this Mac's architecture only); `.aex`, `.ofx.bundle` and `.dll` on Windows |
 | macOS installers | `cargo vfx package` | `<file>-adobe.pkg` (Adobe's MediaCore folder) and `<file>-ofx.pkg` (`/Library/OFX/Plugins`) for each effect |
 | macOS release | `vfx-core/wrappers/package-mac.sh` | `segcam-<version>-macOS.pkg` with every effect, and segcam's zips |
-| Install | `cargo vfx install [--hosts ffgl]` | copies FFGL bundles into Resolume's Extra Effects; for After Effects and OpenFX, prints the `sudo installer` commands |
+| Install | `cargo vfx install [--hosts ffgl]` | copies FFGL bundles into Resolume's Extra Effects; for After Effects and OpenFX, prints the `sudo installer` commands on macOS, and on Windows where the bundles are |
 | Windows release | `vfx-core/wrappers/package-win.sh` | `segcam-<version>-Windows-Setup.exe` with every effect, and segcam's zips (needs [Inno Setup](https://jrsoftware.org/isinfo.php)) |
 | Preview (desktop) | `cargo vfx preview [-p segcam-motion] [-- clip.mp4]` | the preview, opened on the effect; drop an image or video on it |
 | Preview (web) | `vfx-core/hosts/preview/web/build.sh --serve` | http://localhost:8123, or `?effect=segcam` to open on an effect (needs `wasm-bindgen-cli` at the lockfile's version) |
 | Tests | `cargo test -p vfx-core -p vfx-host -p vfx-chain -p colour-adjust -p gaussian-blur -p vignette -p blend -p segcam-motion` | headless GPU and CPU tests |
 
-`cargo vfx package` signs and notarizes only when `SIGN_IDENTITY`, `NOTARY_PROFILE` and
-`INSTALLER_IDENTITY` are set; without them the packages are unsigned (fine locally). With
-all three, the bundles and the `.pkg` installers are both notarized and stapled. To sign
+`cargo vfx package` leaves the packages unsigned (fine locally) unless these are set.
+`SIGN_IDENTITY` signs the bundles and `INSTALLER_IDENTITY` the `.pkg` installers.
+`NOTARY_PROFILE` notarizes and staples both, and needs the other two. To sign
 with your own Developer ID certificates (`security find-identity -v` lists them), store
 notarization credentials once, then package:
 
@@ -295,21 +332,24 @@ Each plugin writes a line of notes about which render path ran to
 
 ## The preview
 
-The preview runs one effect on a test pattern, image, video, webcam or Windows Spout source. It
+The preview runs one effect on a test pattern, image, video, webcam, or another app's Spout
+(Windows) or Syphon (macOS) output. It decodes H.264 and H.265 files on the GPU where it can. It
 builds the control panel from the effect's parameters. Every float and integer parameter has an
 expression box (`sin(time/4)`, `bass * 2`, face tracking). Record saves the live output as a video.
 
 The preview links the effects it offers, so the same build runs on the desktop and in the browser.
-Its build script lists every effect crate as a dependency. For segcam Motion, the entry is
+Its build script lists every effect crate as a dependency. The preview leaves out VFX Preview,
+whose four effects it offers on their own. For segcam Motion, the entry is
 `Entry::plugin(&segcam_motion::VFX_PLUGIN)`, where `segcam_motion` is the crate's name in Rust.
 `vfx-core/hosts/preview/src/catalog.rs` adds the core effects.
 
 Another crate's effect can use the preview as a library:
 `vfx_preview::run(vec![Entry::plugin(&my_effect::VFX_PLUGIN)])`.
 
-[The preview's README](../vfx-core/hosts/preview/README.md) lists its keys, flags and Spout
-details. The browser build uses WebGPU where the browser has it. Otherwise it falls back to WebGL2.
-Record needs WebGPU in the browser.
+[The preview's README](../vfx-core/hosts/preview/README.md) lists its keys and flags, which video
+files the GPU decodes, and what Spout and Syphon input take. The browser build uses WebGPU where the browser has it. Otherwise it
+falls back to WebGL2. Record needs WebGPU in the browser. The first browser build downloads ONNX
+Runtime Web from npm, for segcam's faces.
 
 On the desktop, a lost GPU device is reopened in place. In the browser, the page says to reload.
 
@@ -332,14 +372,13 @@ as the run's artifacts, without a release. The files are named after segcam:
 
 | File | What |
 |---|---|
-| `segcam-<version>-macOS.pkg` | macOS installer for After Effects and OpenFX: segcam, the other effects as options |
+| `segcam-<version>-macOS.pkg` | macOS installer for OpenFX, Resolume and After Effects: segcam, the other effects as options for OpenFX and After Effects |
 | `segcam-<version>-Windows-Setup.exe` | Windows installer for OpenFX, Resolume and After Effects: segcam, the other effects as options |
 | `segcam-<version>-<macOS or Windows>-OpenFX.zip` | segcam's OpenFX bundle, to copy by hand |
 | `segcam-<version>-<macOS or Windows>-Resolume.zip` | segcam's FFGL plugin, for Extra Effects |
 | `segcam-<version>-<macOS or Windows>-AfterEffects.zip` | segcam's After Effects plugin |
 
-Both installers remove v0.1.0's `SegcamMotionRust` files, except the macOS Resolume bundle,
-which no installer replaces. The Windows installer keeps segcam's v0.1.0 AppId
+Both installers remove v0.1.0's `SegcamMotionRust` files for the apps you pick. The Windows installer keeps segcam's v0.1.0 AppId
 (`windows-installer-id`), so it replaces that install in Apps.
 
 Every Windows plugin loads `dxcompiler.dll` from `Common Files/vfx-core/dxc-<tag>`, where
@@ -352,6 +391,13 @@ rather than taking whatever Windows SDK the machine has. `package-win.sh` stops 
 can't fetch it; `cargo vfx build`, `install` and `preview` put it next to what they build
 too and go on without it, so local builds offline still work. To move to a newer DXC, change
 `dxc-tag` and the zip and sha256 in the script.
+
+Every zip, both installers and the browser page carry `THIRD-PARTY-NOTICES.txt`: this
+repository's licences, then those of the crates, libraries, models and SDK headers in it.
+`vfx-core/wrappers/notices/notices.sh` puts it together from the texts beside it. CI and both
+package scripts stop when a crate has no entry. After a change to `Cargo.lock`, run
+`notices.sh update`, which needs [cargo-about](https://github.com/EmbarkStudios/cargo-about).
+The texts for ONNX Runtime, DirectML, the models and the headers are changed by hand.
 
 macOS signing and notarization run when the repository owner sets these secrets (Settings,
 Secrets and variables, Actions). A fork sets its own to sign its own builds. Without them the
@@ -398,13 +444,14 @@ conversions. Each host also has a harness that runs the effects:
 - OpenFX. `vfx-core/wrappers/ofx/minihost/run.sh` loads VFX Preview into a small C host built on
   the real OpenFX headers and checks pixels, depths, row order, premultiplication, render scale,
   and regions of definition and interest. `plugins/segcam/segcam-motion/ofx-tests/run.sh` renders
-  segcam through the same host at every depth, row order and alpha convention, and compares 36
-  sequences with its CLI. Both run in CI on macOS and Windows (from Git Bash, with `CC` and
-  `OFX_INCLUDE` set).
+  segcam through the same host at every depth, row order and alpha convention, and compares the
+  output with its CLI. It also quits or unloads the plugin while it is busy, on Windows. Both run in
+  CI on macOS and Windows (from Git Bash, with `CC` and `OFX_INCLUDE` set). To run segcam's by hand,
+  set `SEGCAM_TEST_DIR` to a scratch folder too.
 - FFGL. `vfx-core/wrappers/ffgl/minihost/run.sh` does the same for FFGL with a headless OpenGL
   context, checking metadata, pixels, padded textures, the GL state left behind, and frame times.
   `EFFECT=<crate>` checks another effect. `plugins/segcam/segcam-motion/ffgl-tests/run.sh` adds
-  segcam's cases and compares 960 frames with its CLI. `FFGL_MINIHOST_SOFTWARE=1` uses Apple's
+  segcam's cases and compares its frames with the CLI's. `FFGL_MINIHOST_SOFTWARE=1` uses Apple's
   software renderer, as the macOS CI runners do, and `VFX_FFGL_PATH=ram` forces the RAM path.
 
 ## Design notes
@@ -425,30 +472,39 @@ conversions. Each host also has a harness that runs the effects:
 - Frames stay on the GPU where a host allows it. With Metal acceleration, After Effects hands over
   `MTLBuffer`s. The plugin opens wgpu on After Effects' own device and wraps them. Resolume's GL
   textures are drawn into IOSurfaces that wgpu's Metal device shares. On Windows they go into Vulkan
-  images shared with OpenGL. Everything else, and any setup failure, goes through RAM. If the GPU
-  fails, a GPU effect's frame passes through unchanged instead of failing the host's render.
-- When a CPU effect's render returns a `RenderError`, what happens depends on the host:
+  images shared with OpenGL. Everything else, and any setup failure, goes through RAM.
+- When an effect can't render a frame, what happens depends on the host. The frame can be part of an
+  export, so an editor never gets the input in place of the effect's picture.
   - Live hosts (the preview, FFGL) show the input for that frame.
   - Editors (OpenFX, After Effects) check `RenderError::needs_device`. If the render failed
     because there was no device, they wait for the slot's next one, for as long as
-    `DeviceSlot::wait` does, and render the frame again. The second render runs as an export
-    render, so the effect also waits for its own pipelines.
+    `DeviceSlot::wait` does, and render the frame again. For a CPU effect the second render runs
+    as an export render, so the effect also waits for its own pipelines. A GPU effect's render goes
+    through `vfx_host::pipeline::render_for_editor`, which does all of this.
+  - On After Effects' own Metal device the render fails without a second try, because the plugin
+    can't open that device again. Later frames go through RAM, until After Effects sets a device up.
+  - If a GPU effect's render runs out of GPU memory in an editor, the pool's idle instances are freed
+    and the frame renders once more. An instance goes back into the pool only after a render without
+    errors.
+  - OpenFX tries a CPU effect's frame again for up to 10 seconds if an export may write it. It does so
+    after a GPU error, a timeout, or when the graphics card or the host is out of memory. If no try succeeds, later
+    failures aren't tried again until a render succeeds.
   - If the frame fails again, the render fails. OpenFX returns `kOfxStatFailed` and shows one
     error through the message suite. After Effects returns an error code.
   - Once a wait has timed out, later renders that find no device fail right away, and OpenFX
     doesn't show another message. That lasts until the slot has a device again, so one outage shows
     one message.
-- A CPU effect that draws on the GPU can leave its output there. On Windows, the FFGL target shares
-  the device of its Vulkan images (`Gpu::share`) before the effect's first render. It hands each
+- A CPU effect that draws on the GPU can leave its output there. On Windows and macOS, the FFGL target
+  shares the device of its shared images (`Gpu::share`) before the effect's first render. It hands each
   render a texture on that device as its output (`FrameOut::Texture`), which is shown with no trip
-  through RAM. An effect that draws in RAM uploads into it. On Windows FFGL passes `FrameIn::Pixels`. On macOS
-  it passes `FrameIn::Texture`, the frame on an IOSurface, to an effect whose `frames_held` is 0,
-  once the IOSurface frames are ready. Before that, and to any other effect, it passes
-  `FrameIn::Pixels`. For a texture frame it compares the whole frame with the last on every
-  frame to detect a repeat exactly. A repeat with unchanged values shows the kept output
-  (`vfx_core::hold`). The
-  preview also hands over the input as a texture (`FrameIn::Texture`). It reads the frame back
-  only when the effect asks the source for pixels.
+  through RAM. An effect that draws in RAM uploads into it. FFGL passes `FrameIn::Texture` to an
+  effect whose `frames_held` is 0, once its shared frames are ready. On macOS the frame is on an
+  IOSurface. On Windows it is in a Vulkan image shared with OpenGL, on NVIDIA GPUs only. Before
+  that, and to any other effect, it passes `FrameIn::Pixels`. For a texture frame it compares the
+  whole frame with the last on every frame to detect a repeat exactly. A repeat with unchanged
+  values shows the kept output (`vfx_core::hold`). The effect gets the pixels only when it asks
+  for them. The preview also hands over the input as a texture (`FrameIn::Texture`). It reads the
+  frame back only when the effect asks the source for pixels.
 - The OpenFX and FFGL bindings are bindgen's output, committed so a build needs neither
   bindgen nor libclang: `vfx-core/wrappers/ofx/src/sys.rs` from the OpenFX 1.5.1 headers, and
   `vfx-core/wrappers/ffgl-common/src/sys.rs` from `FFGL.h` in Resolume's SDK, with its licence.
@@ -467,8 +523,9 @@ conversions. Each host also has a harness that runs the effects:
   and the render queue; the VFX Preview harness is macOS only. Natron was last checked with the
   earlier wrappers, which were one per effect.
 - Premiere Pro 2026 on Windows loads the same `.aex` and plays and exports segcam, but has no
-  SmartFX: CPU effects get no earlier frames there, so segcam shows faces only. Signing and
-  notarization have never run.
+  SmartFX: CPU effects get no earlier frames there, so segcam shows faces only. With `VFX_AE_KEEP=1`
+  in its environment the target asks Premiere Pro for them. That is off by
+  default, because it has had little testing.
 - OpenFX frames cross through RAM. Effects can still draw on the GPU, but taking the host's GPU frames
   (Resolve's Metal extension) isn't done, and neither is an FFGL thumbnail.
 - Hosts with no target yet: TouchDesigner (a Custom TOP), and EffectCraft, whose only plugin API

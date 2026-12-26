@@ -7,13 +7,14 @@ use vfx_core::{
     Context, CpuEffect, FrameIn, FrameOut, ParamSpec, ParamValues, RenderError, Report, Unit,
 };
 
+use crate::incremental::KeptSettings;
 use crate::{
     AnalysisStep, Color, DetectionMode, FaceParts, IncrementalRenderer, MotionSettings, OutputMode,
     RenderSettings, SwarmBackground, ThresholdSettings,
 };
 
-/// Detect starts as segcam 1.1 does, on faces. Browsers have no face models, where that would
-/// show nothing at all.
+/// Detect starts as segcam 1.1 does, on faces. The web preview opens on a test pattern, where
+/// faces alone would show nothing at all.
 const DETECT_DEFAULT: i32 = if cfg!(target_arch = "wasm32") { 0 } else { 2 };
 
 /// The output starts as Swarm, the look segcam 1.1 has (index 3 of [`OutputMode::NAMES`]).
@@ -99,6 +100,9 @@ pub const PARAMS: &[ParamSpec] = &[
     ParamSpec::toggle("live_windows", false)
         .label("Live windows")
         .group("Swarm"),
+    ParamSpec::toggle("swarm_overlay", false)
+        .label("Swarm overlay")
+        .group("Swarm"),
 ];
 
 /// One frame's settings, analysing every frame. `premultiplied` says how the host's frames
@@ -135,6 +139,7 @@ pub fn settings_from_params(p: &ParamValues, premultiplied: bool) -> RenderSetti
         boxes: p.bool("boxes"),
         labels: p.bool("labels"),
         straight_alpha: !premultiplied,
+        hidden_color: false,
         box_color: Color { r, g, b },
         trail_frames: p.int("trail"),
         max_tiles: p.int("max_tiles"),
@@ -144,6 +149,7 @@ pub fn settings_from_params(p: &ParamValues, premultiplied: bool) -> RenderSetti
             _ => SwarmBackground::Transparent,
         },
         live_windows: p.bool("live_windows"),
+        swarm_overlay: p.bool("swarm_overlay"),
         analysis_step: AnalysisStep::EVERY_FRAME,
     }
 }
@@ -214,6 +220,11 @@ impl CpuEffect for SegcamMotion {
         true
     }
 
+    fn state_key(&self, params: &ParamValues) -> String {
+        let kept = KeptSettings::new(&settings_from_params(params, false));
+        format!("{kept:?}")
+    }
+
     fn clear_history(&mut self) -> bool {
         self.renderer.lock().clear_history();
         true
@@ -259,8 +270,11 @@ impl CpuEffect for SegcamMotion {
         };
         let s = RenderSettings {
             analysis_step: AnalysisStep::for_frame_rate(ctx.frame_rate),
+            hidden_color: ctx.hidden_color,
             ..settings_from_params(params, ctx.premultiplied)
         };
+        #[cfg(target_arch = "wasm32")]
+        crate::web_faces::note_wanted(s.faces);
         let mut renderer = self.renderer.lock();
         let (renderer, n) = (&mut *renderer, ctx.frame);
         self.drew_into_texture = false;
@@ -293,7 +307,9 @@ impl CpuEffect for SegcamMotion {
     }
 
     fn report(&self) -> Report {
-        self.renderer.lock().report()
+        let mut report = self.renderer.lock().report();
+        report.atlas_hint = Some("Lowering Trail frames or Swarm max tiles helps.");
+        report
     }
 
     fn device_lost(&mut self) {
@@ -310,8 +326,17 @@ impl CpuEffect for SegcamMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vfx_core::ParamKind;
     use vfx_core::cpu::{Argb, History, ViewMut};
+    use vfx_core::{ParamKind, ParamValue};
+
+    #[test]
+    fn atlas_hint_uses_labels() {
+        let hint = SegcamMotion::default().report().atlas_hint.unwrap();
+        for name in ["trail", "max_tiles"] {
+            let label = PARAMS.iter().find(|p| p.name == name).unwrap().label;
+            assert!(hint.contains(label), "{label}");
+        }
+    }
 
     #[test]
     fn default_params_match_segcam_1_1() {
@@ -331,6 +356,48 @@ mod tests {
         assert_eq!(s.motion.threshold(), expected.motion.threshold());
         s.motion.sensitivity = expected.motion.sensitivity;
         assert_eq!(s, expected);
+    }
+
+    /// A parameter that detection doesn't use lands in this list, so a new one fails here
+    /// until it is added to the list or to [`KeptSettings`].
+    #[test]
+    fn state_key_ignores_look_params() {
+        let effect = SegcamMotion::default();
+        let defaults = ParamValues::new(PARAMS);
+        let ignored = PARAMS.iter().filter(|p| {
+            let mut changed = defaults.clone();
+            changed.set(p.name, other_value(p)).unwrap();
+            effect.state_key(&changed) == effect.state_key(&defaults)
+        });
+        assert_eq!(
+            ignored.map(|p| p.name).collect::<Vec<_>>(),
+            [
+                "output",
+                "boxes",
+                "labels",
+                "box_color",
+                "trail",
+                "max_tiles",
+                "swarm_background",
+                "live_windows",
+                "swarm_overlay",
+            ]
+        );
+    }
+
+    /// A value of `param` that isn't its default.
+    fn other_value(param: &ParamSpec) -> ParamValue {
+        match param.kind {
+            ParamKind::Float { min, max, default } => {
+                ParamValue::Float(if default == min { max } else { min })
+            }
+            ParamKind::Int {
+                min, max, default, ..
+            } => ParamValue::Int(if default == min { max } else { min }),
+            ParamKind::Bool { default } => ParamValue::Bool(!default),
+            ParamKind::Color { default } => ParamValue::Color(default.map(|v| 1.0 - v)),
+            ParamKind::Point { default } => ParamValue::Point(default.map(|v| 1.0 - v)),
+        }
     }
 
     #[test]
@@ -366,6 +433,7 @@ mod tests {
             ("max_tiles", "int"),
             ("swarm_background", "choice 3"),
             ("live_windows", "bool"),
+            ("swarm_overlay", "bool"),
         ];
         let current: Vec<(&str, String)> = PARAMS
             .iter()

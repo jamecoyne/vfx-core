@@ -629,13 +629,16 @@ static int log_path(char *name, size_t size) {
 /* The log's length before the plugin loads: this process's entries all come after it. */
 static long log_start = 0;
 
-static void mark_log_start(void) {
+static long log_length(void) {
     char name[LOG_PATH_MAX];
     FILE *log = log_path(name, sizeof name) ? fopen(name, "rb") : NULL;
-    if (!log) return;
-    if (!fseek(log, 0, SEEK_END)) log_start = ftell(log);
+    if (!log) return 0;
+    long length = fseek(log, 0, SEEK_END) ? 0 : ftell(log);
     fclose(log);
+    return length;
 }
+
+static void mark_log_start(void) { log_start = log_length(); }
 
 /* Check only this process's log entries, never a successful path from an earlier run. With
  * `number`, it takes the number right after `message` in the latest entry that has one. */
@@ -660,6 +663,27 @@ static int logged_entry(const char *message, double *number) {
 }
 
 static int logged_message(const char *message) { return logged_entry(message, NULL); }
+
+#ifdef SEGCAM_CHECKS
+/* Checks the counts of repeats an instance deleted since the log was `since` long: some showed the
+ * kept output, and `expected` in all. main sets VFX_FFGL_NUMBER_REPEAT_COUNTS, so each instance
+ * writes a line of its own. */
+static void check_logged_repeats(long since, int expected) {
+    char name[LOG_PATH_MAX], prefix[64], line[2048];
+    int right = 0;
+    FILE *log = log_path(name, sizeof name) ? fopen(name, "rb") : NULL;
+    snprintf(prefix, sizeof prefix, "[pid %lu] repeats shown from the kept output: ", process_id());
+    if (log && log_start > 0) fseek(log, log_start, SEEK_SET);
+    for (long at = log_start; log && fgets(line, sizeof line, log); at = ftell(log)) {
+        int kept, again;
+        if (strncmp(line, prefix, strlen(prefix))
+            || sscanf(line + strlen(prefix), "%d, rendered again: %d", &kept, &again) != 2) continue;
+        if (at >= since) right = kept > 0 && kept + again == expected;
+    }
+    if (log) fclose(log);
+    CHECK(right, "the log's repeats aren't %d in all, some of them from the kept output", expected);
+}
+#endif
 
 #ifdef _WIN32
 
@@ -1049,9 +1073,67 @@ static void case_gpu_wait(void) {
 #endif
 
 #if defined(SEGCAM_CHECKS) && defined(_WIN32)
-/* A CPU effect's output on the GPU, with the loss found by the present: frames go through RAM until
- * a new device is up, renders go on across it without waiting for the open, and the effect draws on
- * the new device. A panic there fails a render and starts the effect over. */
+/* What a swarm render of `segcam_texture(w, h, side)` shows: 'S' the source frame, unprocessed,
+ * 'W' windows on the transparent backdrop, 'E' the backdrop alone. */
+static char classify_render(const Frame *f, int w, int h, int side) {
+    int source = 1, drawn = 0;
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        const float *o = &f->out[((size_t)y * w + x) * 4];
+        int moving = x > (side ? w * 3 / 5 : w / 5) && x < (side ? w * 4 / 5 : w * 2 / 5)
+                     && y > h / 4 && y < h / 2;
+        /* The red of `segcam_texture`: 0.9 in its box, 0.05 around it, both opaque. */
+        if (fabsf(o[0] - (moving ? 0.9f : 0.05f)) > 0.01f || fabsf(o[3] - 1) > 0.01f) source = 0;
+        if (o[3] > 0) drawn = 1;
+    }
+    return source ? 'S' : drawn ? 'W' : 'E';
+}
+
+/* A texture input, then a present that doesn't finish in time while the device stays up: the
+ * frames after it go through RAM. The viewer sees the source frame once, for the frame whose
+ * present failed, and the swarm from the next render on. */
+static void segcam_ram_fallback(void) {
+    _putenv_s("VFX_FFGL_HANG_IN_PRESENT", "30");
+    int w = 640, h = 360;
+    void *inst = instantiate(w, h);
+    segcam_options(inst, 3, 0);
+    Frame f = frame(w, h, w, h);
+    GLuint textures[2] = {segcam_texture(w, h, 0), segcam_texture(w, h, 1)};
+    GLuint original = f.input;
+    char shown[121] = {0};
+    int hung_render = -1;
+    for (int n = 0; n < 120; n++) {
+        f.input = textures[n & 1];
+        double time = n / 30.0;
+        CHECK(call(SET_TIME, ptr(&time), inst).u == 0, "set time failed");
+        CHECK(render(inst, &f), "render %d failed", n);
+        _putenv_s("VFX_FFGL_HANG_IN_PRESENT", "");
+        shown[n] = classify_render(&f, w, h, n & 1);
+        if (hung_render < 0 && logged_message("shared GPU render failed, using RAM")) hung_render = n;
+    }
+    printf("  shown per render (S source, W windows, E empty), present failed in render %d:\n  %s\n",
+           hung_render, shown);
+    CHECK(hung_render > 0, "no present failed");
+    CHECK(logged_message("render path: CPU effect, frames kept on the GPU"),
+          "the frame never went in as a texture");
+    CHECK(logged_message("render path: CPU effect through RAM"), "no frame went through RAM");
+    if (hung_render > 0) {
+        CHECK(shown[hung_render - 1] == 'W', "no windows before the present failed");
+        CHECK(shown[hung_render] == 'S', "the frame whose present failed doesn't show the source");
+        for (int n = hung_render + 1; n < 120; n++) {
+            if (shown[n] != 'W') { CHECK(0, "render %d through RAM shows '%c'", n, shown[n]); break; }
+        }
+    }
+    CHECK(call(DEINSTANTIATE_GL, u(0), inst).u == 0, "delete after the fall back");
+    glDeleteTextures(2, textures);
+    f.input = original;
+    free_frame(&f);
+    CHECK(glGetError() == GL_NO_ERROR, "GL error after the fall back");
+}
+
+/* A CPU effect's frames on the GPU, with the loss found by the present. Until a new device is up
+ * the plugin takes frames through RAM, where segcam can't draw without its device, so the source
+ * frame shows. Renders go on across the open without waiting for it, and the effect draws on the
+ * new device. A panic there fails a render and starts the effect over. */
 static void segcam_device_reopen(void) {
     _putenv_s("VFX_FFGL_LOSE_DEVICE_IN_PRESENT", "30");
     int w = 1920, h = 1080;
@@ -1062,7 +1144,8 @@ static void segcam_device_reopen(void) {
     GLuint original = f.input;
     /* When each render returned, up to the one that brought the new device into use. */
     static double returned[3000];
-    int back_frames = 0, back_render = -1;
+    static char shown[3001];
+    int back_frames = 0, back_render = -1, lost_render = -1, renders = 0;
     double waited_at = 0, worst_render = 0;
     /* Each picture comes twice, as from a 30 fps clip in a 60 fps composition, so the 30th
      * present, which finds the loss, is of a repeat shown from the kept output. */
@@ -1072,11 +1155,16 @@ static void segcam_device_reopen(void) {
         CHECK(call(SET_TIME, ptr(&time), inst).u == 0, "set time failed");
         double started = now();
         CHECK(render(inst, &f), "render %d failed", n);
+        shown[n] = classify_render(&f, w, h, (n / 2) & 1);
+        renders = n + 1;
         /* What the host's render thread waits for through the reopen: every render from the one
          * whose present finds the loss on. */
         double took = now() - started;
         _putenv_s("VFX_FFGL_LOSE_DEVICE_IN_PRESENT", "");
-        if (!waited_at && logged_message("shared GPU render failed, using RAM")) waited_at = now();
+        if (!waited_at && logged_message("shared GPU render failed, using RAM")) {
+            waited_at = now();
+            lost_render = n;
+        }
         if (waited_at && took > worst_render) worst_render = took;
         returned[n] = now();
         if (logged_message("shared frames back on a new device")) {
@@ -1106,6 +1194,8 @@ static void segcam_device_reopen(void) {
     printf("  renders during the open: %d, the worst render through the reopen: %.1f ms, the open "
            "on its thread: %.0f ms, finishing it on the render thread: %.0f ms\n",
            gap_renders, worst_render * 1000, open_ms, finish_ms);
+    printf("  shown per render (S source, W windows, E empty), loss found in render %d, new device "
+           "in render %d:\n  %.*s\n", lost_render, back_render, renders, shown);
     CHECK(waited_at, "the present never found the loss");
     CHECK(back_frames >= 60, "no new device after the loss");
     CHECK(timed, "no time for the open in the log");
@@ -1117,6 +1207,16 @@ static void segcam_device_reopen(void) {
      * process (`segcam-device-reopen` in main). */
     CHECK(logged_message("a CPU effect's frame drawn on a new device reached the host"),
           "the effect didn't draw on the new device");
+    /* The frame went in as a texture before the loss, and does again on the new device. */
+    CHECK(logged_message("render path: CPU effect, frames kept on the GPU"),
+          "the frame never went in as a texture");
+    CHECK(logged_message("reached the host, from a texture input"),
+          "the frame didn't go in as a texture on the new device");
+    /* Without its device segcam draws nothing, so the source shows until the new one is in use. */
+    for (int n = lost_render; n >= 0 && n < back_render; n++) {
+        if (shown[n] == 'W') { CHECK(0, "render %d drew windows without a device", n); break; }
+    }
+    CHECK(lost_render < 0 || shown[lost_render] == 'S', "the render that found the loss doesn't show the source");
     CHECK(!logged_message("CPU render panicked"), "a render panicked after the new device");
     CHECK(call(DEINSTANTIATE_GL, u(0), inst).u == 0, "delete after the new device");
     /* Repeats on the GPU were shown from the kept output, and the repeats after the failed
@@ -1154,8 +1254,10 @@ static Case cases[] = {
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: minihost <plugin binary> [case]\n"); return 2; }
 #ifdef _WIN32
+    _putenv_s("VFX_FFGL_NUMBER_REPEAT_COUNTS", "1");
     if (!create_context()) { fprintf(stderr, "no OpenGL 4.1 core context (error %lu)\n", GetLastError()); return 2; }
 #else
+    setenv("VFX_FFGL_NUMBER_REPEAT_COUNTS", "1", 1);
     /* Prefer the GPU. Virtual machines (CI runners) have no accelerated OpenGL, so fall
        back to Apple's software renderer; the plugin then takes its RAM path. */
     CGLPixelFormatAttribute accelerated[] = {
@@ -1197,6 +1299,11 @@ int main(int argc, char **argv) {
         call(DEINITIALISE, u(0), NULL);
         return result;
     }
+    if (segcam && !strcmp(only, "segcam-streams")) {
+        int result = segcam_streams();
+        call(DEINITIALISE, u(0), NULL);
+        return result;
+    }
     if (segcam && !strcmp(only, "segcam-small-change")) {
         int result = segcam_small_change();
         printf("segcam-small-change: %d failure(s)\n", failures);
@@ -1212,9 +1319,22 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifdef _WIN32
+    if (segcam && !strcmp(only, "segcam-quit") && argc == 7) return segcam_quit(argv);
     if (segcam && !strcmp(only, "segcam-device-reopen")) {
         segcam_device_reopen();
         printf("segcam-device-reopen: %d failure(s)\n", failures);
+        call(DEINITIALISE, u(0), NULL);
+        return failures ? 1 : 0;
+    }
+    if (segcam && !strcmp(only, "segcam-size-cycles")) {
+        segcam_size_cycles();
+        printf("segcam-size-cycles: %d failure(s)\n", failures);
+        call(DEINITIALISE, u(0), NULL);
+        return failures ? 1 : 0;
+    }
+    if (segcam && !strcmp(only, "segcam-ram-fallback")) {
+        segcam_ram_fallback();
+        printf("segcam-ram-fallback: %d failure(s)\n", failures);
         call(DEINITIALISE, u(0), NULL);
         return failures ? 1 : 0;
     }

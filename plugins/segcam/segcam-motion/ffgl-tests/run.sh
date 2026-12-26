@@ -17,14 +17,22 @@ case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) plugin="$target/release/segcam_motion.dll" host="$target/ffgl-minihost/minihost.exe" cli="$target/release/segcam-motion.exe" ;;
   *) plugin="$target/release/libsegcam_motion.dylib" host="$target/ffgl-minihost/minihost" cli="$target/release/segcam-motion" ;;
 esac
-# On the GPU, in a process of its own, since a process has one device slot. Windows only, like the
-# shared frames it needs.
+# On the GPU, each in a process of its own, since a process has one device slot. Windows only,
+# like the shared frames they need.
 if [ "$case_name" = all ] && [ "${host%.exe}" != "$host" ]; then
   "$host" "$plugin" segcam-device-reopen
+  "$host" "$plugin" segcam-ram-fallback
+  "$host" "$plugin" segcam-size-cycles
 fi
 # A change between the rows a sample would read, in a process of its own for the same reason.
 if [ "$case_name" = all ]; then
   "$host" "$plugin" segcam-small-change
+fi
+if [ "$case_name" = all ] && [ "${host%.exe}" != "$host" ]; then
+  # A host that deinitialises the plugin while a lost device is replaced, and while the face models
+  # load, to initialise it again.
+  VFX_FFGL_LOSE_DEVICE_IN_PRESENT=30 timeout 120 "$host" "$plugin" segcam-quit loss 0 unload 1
+  timeout 120 "$host" "$plugin" segcam-quit load 40 again 2
 fi
 # A failed texture input read, macOS only, like the IOSurface it reads.
 if [ "$case_name" = all ] && [ "$(uname -s)" = Darwin ]; then

@@ -3,18 +3,16 @@
 //!
 //! [`FaceInputReadback::read`] draws YuNet's, PicoDet's, a Face Mesh crop's or Vision's input
 //! bytes with one render pass each and waits for them through a [`ReadbackRing`]. The face
-//! worker calls it, never a render. YuNet's, PicoDet's and Vision's bytes equal what they make
-//! from the frame's pixels; a crop's sample points are computed in single precision.
+//! worker calls it, never a render. A browser awaits them with `read_in_page`. YuNet's,
+//! PicoDet's and Vision's bytes equal what they make from the frame's pixels; a crop's sample
+//! points are computed in single precision.
 
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
 use segcam_face::{mesh, picodet, yunet};
-#[cfg(not(target_arch = "wasm32"))]
-use vfx_core::ReadbackError;
-use vfx_core::{ReadbackRing, wgpu};
+use vfx_core::{ReadbackError, ReadbackRing, wgpu};
 
 /// The width of an input target in bytes: 256 RGBA8 texels, a multiple of
 /// [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`].
@@ -398,6 +396,30 @@ impl FaceInputReadback {
                 return Err(ReadbackError::Timeout);
             }
         }
+        self.submit(copy, frame_size, inputs)?;
+        let used: usize = inputs.iter().map(|input| input.bytes() as usize).sum();
+        let ring = self.ring(inputs);
+        Ok(ring.wait(timeout, |_, bytes| bytes[..used].to_vec())?.value)
+    }
+
+    /// The ring `inputs` are read through.
+    fn ring(&mut self, inputs: &[ModelInput<'_>]) -> &mut ReadbackRing<InputTargets> {
+        match inputs {
+            [ModelInput::Mesh(_), ..] => &mut self.crops,
+            #[cfg(target_os = "macos")]
+            [ModelInput::Vision(_), ..] => &mut self.vision,
+            _ => &mut self.detectors,
+        }
+    }
+
+    /// Draws `inputs`, as [`Self::read`], and starts reading them back. Returns the result's
+    /// index in its ring.
+    fn submit(
+        &mut self,
+        copy: &wgpu::TextureView,
+        frame_size: (u32, u32),
+        inputs: &[ModelInput<'_>],
+    ) -> Result<u64, ReadbackError> {
         let crops = inputs
             .iter()
             .any(|input| matches!(input, ModelInput::Mesh(_)));
@@ -439,17 +461,47 @@ impl FaceInputReadback {
             (targets, encoder.finish())
         };
         let size = u64::from(size);
-        if ring.submit(&pass.queue, size, record)?.is_none() {
-            // Reads that timed out left every slot taken. Taking their finished results
-            // frees those slots; slots still in flight stay taken.
-            ring.newest_finished(|_, _| ())?;
-            if ring.submit(&pass.queue, size, record)?.is_none() {
-                return Err(ReadbackError::Timeout);
-            }
+        if let Some(index) = ring.submit(&pass.queue, size, record)? {
+            return Ok(index);
         }
-        let used: usize = inputs.iter().map(|input| input.bytes() as usize).sum();
-        Ok(ring.wait(timeout, |_, bytes| bytes[..used].to_vec())?.value)
+        // Reads that timed out left every slot taken. Taking their finished results
+        // frees those slots; slots still in flight stay taken.
+        ring.newest_finished(|_, _| ())?;
+        ring.submit(&pass.queue, size, record)?
+            .ok_or(ReadbackError::Timeout)
     }
+}
+
+/// [`FaceInputReadback::read`] for a page: it lets the page run while the GPU works.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn read_in_page(
+    readback: &std::sync::Mutex<FaceInputReadback>,
+    copy: &wgpu::TextureView,
+    frame_size: (u32, u32),
+    inputs: &[ModelInput<'_>],
+    timeout: Duration,
+) -> Result<Vec<u8>, ReadbackError> {
+    use crate::faces::lock_readback;
+
+    /// Browsers wait at least 4 ms in a chain of timers.
+    const POLL_INTERVAL: Duration = Duration::from_millis(4);
+
+    let deadline = web_time::Instant::now() + timeout;
+    let used: usize = inputs.iter().map(|input| input.bytes() as usize).sum();
+    let index = lock_readback(readback).submit(copy, frame_size, inputs)?;
+    while web_time::Instant::now() < deadline {
+        if segcam_face::web::sleep(POLL_INTERVAL).await.is_err() {
+            break;
+        }
+        let finished = lock_readback(readback)
+            .ring(inputs)
+            .newest_finished(|_, bytes| bytes[..used].to_vec())?;
+        // An earlier read that timed out may finish first.
+        if let Some(finished) = finished.filter(|finished| finished.index == index) {
+            return Ok(finished.value);
+        }
+    }
+    Err(ReadbackError::Timeout)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

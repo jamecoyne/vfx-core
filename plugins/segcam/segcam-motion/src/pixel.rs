@@ -10,6 +10,21 @@ pub struct Color {
     pub b: f32,
 }
 
+/// `p` with its colour weighted by alpha, for a straight pixel whose colour may be hidden.
+pub fn weigh_color<C: Channel>(p: Argb<C>) -> Argb<C> {
+    let alpha = p.alpha.to_unit();
+    if alpha >= 1.0 {
+        return p;
+    }
+    let weigh = |c: C| C::from_unit(c.to_unit() * alpha.max(0.0));
+    Argb {
+        alpha: p.alpha,
+        red: weigh(p.red),
+        green: weigh(p.green),
+        blue: weigh(p.blue),
+    }
+}
+
 /// A premultiplied pixel of `c` at `alpha`.
 pub fn make_pixel<C: Channel>(c: Color, alpha: f32) -> Argb<C> {
     Argb {

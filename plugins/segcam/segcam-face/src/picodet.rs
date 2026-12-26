@@ -10,6 +10,23 @@ const BINS: usize = 8;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
+pub const SCORE_THRESHOLD: f32 = 0.4;
+pub const NMS_THRESHOLD: f32 = 0.5;
+/// People covering more of the frame than this are left out as close-ups.
+pub const MAX_AREA: f64 = 0.6;
+
+/// The gain and offset that normalize each channel's bytes.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const BYTE_SCALING: [(f32, f32); 3] = {
+    let mut scaling = [(0.0, 0.0); 3];
+    let mut c = 0;
+    while c < 3 {
+        scaling[c] = (1.0 / (255.0 * STD[c]), -MEAN[c] / STD[c]);
+        c += 1;
+    }
+    scaling
+};
+
 /// A detected person, normalized to the frame: origin top-left, y down.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {

@@ -26,6 +26,7 @@ use crate::render::RenderSettings;
 use crate::swarm::{ShadowKernel, Tile};
 pub use crate::swarm_pass::{AtlasAllocation, Slot};
 use crate::swarm_pass::{DrawError, DrawFrame, Layers, SwarmPass, SwarmPipelines};
+use crate::tile_gate::Entry;
 
 /// Holds segcam's pipelines on one device, along with that device's loss and error record.
 pub struct GpuContext {
@@ -173,6 +174,11 @@ const LIVE_READBACK_TIMEOUT: Duration = Duration::from_secs(1);
 /// software adapter. A software adapter shares the CPU's cores with the host's work, so
 /// it can be slow without hanging.
 const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a render that isn't live waits for the software draw lock. Another render holds the
+/// lock while it reads its frames, which takes long for a cold trail.
+#[cfg(not(target_arch = "wasm32"))]
+const EXACT_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Says whether there is a GPU to draw on, or why not. It waits for the first open and
 /// its pipelines. After a loss it waits for the first attempt at a replacement.
@@ -331,12 +337,11 @@ pub(crate) fn gpu_test_lock() -> MutexGuard<'static, ()> {
     GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The device slot the tests share, because software adapters run out of memory with a
-/// device per test.
+/// The device slot the tests share: the process's, because WARP can crash while two devices
+/// draw, and software adapters run out of memory with a device per test.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn test_slot() -> &'static DeviceSlot {
-    static SLOT: std::sync::OnceLock<DeviceSlot> = std::sync::OnceLock::new();
-    SLOT.get_or_init(|| DeviceSlot::new(vfx_core::device::open))
+    vfx_core::device::slot()
 }
 
 /// Makes a [`SlotContext`] on the devices of [`test_slot`].
@@ -450,14 +455,18 @@ impl Drawer {
     }
 
     /// Call this as a render starts. Errors the device reported before then don't count
-    /// against this render. A `live` render waits [`LIVE_READBACK_TIMEOUT`] for its draw.
-    pub fn begin_render(&mut self, live: bool) {
+    /// against this render. A `live` render waits [`LIVE_READBACK_TIMEOUT`] for its draw and
+    /// shares the tile budget with the other instances. Any other render has to be exact.
+    /// Returns whether the tiles cut in earlier renders are gone ([`SwarmPass::begin_render`]).
+    #[must_use]
+    pub fn begin_render(&mut self, live: bool) -> bool {
         let timeout = if live && !self.software {
             LIVE_READBACK_TIMEOUT
         } else {
             READBACK_TIMEOUT
         };
         self.pass.set_readback_timeout(timeout);
+        let tiles_lost = self.pass.begin_render(!live);
         self.faulted = false;
         // A browser reports errors in a later task, after this render has finished, so there the
         // count carries over and the next render fails.
@@ -465,14 +474,74 @@ impl Drawer {
         {
             self.errors_at_render_start = self.dev.error_count();
         }
+        tiles_lost
     }
 
-    /// Widens the tile atlas so a tile `canvas_width` wide fits.
-    pub(crate) fn fit_tile_atlas(&mut self, canvas_width: u32) {
-        self.pass.fit_tile_atlas(canvas_width);
+    /// See [`SwarmPass::end_render`].
+    pub(crate) fn end_render(&self) {
+        self.pass.end_render();
     }
 
-    /// Whether the atlas is waiting for the GPU to answer a request to grow (browsers).
+    /// Drops the textures and buffers made for the canvas, one of which the GPU may have refused.
+    /// The next draw makes them again. The atlases stay, except on a drawer that never drew, whose
+    /// first atlas may be refused too. Returns whether the atlases went.
+    #[must_use]
+    pub(crate) fn drop_canvas_textures(&mut self) -> bool {
+        let never_drew = self.drawn == 0;
+        if never_drew {
+            self.pass = SwarmPass::new(self.dev.swarm.clone());
+        } else {
+            self.pass.drop_canvas_textures();
+        }
+        never_drew
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_texture(&mut self, label: &'static str) {
+        self.pass.refuse_texture(label);
+    }
+
+    /// Whether a render began and didn't end.
+    #[cfg(test)]
+    pub(crate) fn rendering(&self) -> bool {
+        self.pass.rendering()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_atlas(&mut self) {
+        self.pass.refuse_atlas();
+    }
+
+    /// See [`SwarmPass::enter_gate`].
+    pub(crate) fn enter_gate(&mut self, entry: Entry) {
+        self.pass.enter_gate(entry);
+    }
+
+    pub(crate) fn leave_gate(&mut self) {
+        self.pass.leave_gate();
+    }
+
+    /// See [`SwarmPass::room_refused`].
+    pub(crate) fn room_refused(&self) -> bool {
+        self.pass.room_refused()
+    }
+
+    /// See [`SwarmPass::start_over_alone`].
+    pub(crate) fn start_over_alone(&mut self, entry: Entry) {
+        self.pass.start_over_alone(entry);
+    }
+
+    /// See [`SwarmPass::fit_tile_atlas`].
+    pub(crate) fn fit_tile_atlas(&mut self, canvas: (u32, u32)) {
+        self.pass.fit_tile_atlas(canvas);
+    }
+
+    /// The GPU memory the tile and title bar atlases hold.
+    pub(crate) fn atlas_bytes(&self) -> u64 {
+        self.pass.atlas_bytes()
+    }
+
+    /// See [`SwarmPass::atlas_growing`].
     pub(crate) fn atlas_growing(&self) -> bool {
         self.pass.atlas_growing()
     }
@@ -482,6 +551,34 @@ impl Drawer {
     #[cfg(test)]
     pub(crate) fn limit_tile_atlas(&mut self, side: u32, layers: u32) {
         self.pass.limit_tile_atlas(side, layers);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_atlas_growth(&mut self) {
+        self.pass.refuse_growth();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_idle(&mut self) {
+        self.pass.make_idle();
+    }
+
+    /// Empties every atlas on the device that another instance may, this one's included.
+    #[cfg(test)]
+    pub(crate) fn empty_stopped(&self) {
+        (self.dev.swarm.tile_budget()).empty_idle(&self.dev.device, Duration::ZERO, || false);
+    }
+
+    /// Fills the tile atlas and starts growing it, as in a browser, where the growth ends
+    /// in a later render.
+    #[cfg(test)]
+    pub(crate) fn start_atlas_growth(&mut self) {
+        self.pass.start_growth();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_atlas_growth(&mut self) {
+        self.pass.finish_growth();
     }
 
     /// The tile atlas's size and its free space, in texels.
@@ -582,10 +679,18 @@ impl Drawer {
 
     /// Takes the process's software draw lock for one render, when this device is on a
     /// software adapter. Fails with [`RenderError::Timeout`] if other draws held it for
-    /// [`READBACK_TIMEOUT`].
+    /// [`READBACK_TIMEOUT`] in a `live` render, or for [`EXACT_LOCK_TIMEOUT`] in any other.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn software_render(&self) -> Result<Option<SoftwareRender>, RenderError> {
-        let lock = vfx_core::device::software_draw_lock(&self.dev.device, READBACK_TIMEOUT)
+    pub(crate) fn software_render(
+        &self,
+        live: bool,
+    ) -> Result<Option<SoftwareRender>, RenderError> {
+        let timeout = if live {
+            READBACK_TIMEOUT
+        } else {
+            EXACT_LOCK_TIMEOUT
+        };
+        let lock = vfx_core::device::software_draw_lock(&self.dev.device, timeout)
             .map_err(|_| RenderError::Timeout)?;
         Ok(lock.map(|lock| SoftwareRender {
             device: self.dev.device.clone(),
@@ -607,8 +712,9 @@ impl Drawer {
     ) -> Result<(), RenderError> {
         self.check_device_faults()?;
         let drawn = self.pass.draw(out, layers, frame, s, shadow);
-        drawn.map_err(|e| self.draw_failure(e))?;
+        // A refused readback buffer fails the map too, and the device's error says why.
         self.check_device_faults()?;
+        drawn.map_err(|e| self.draw_failure(e))?;
         self.drawn += 1;
         Ok(())
     }

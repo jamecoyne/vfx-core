@@ -2,13 +2,14 @@
 //!
 //! An effect that [keeps state](vfx_core::CpuEffect::keeps_state) is kept for the instance
 //! by a host that can keep one (OpenFX, FFGL, the preview), and made anew for every
-//! render otherwise, as After Effects must for its cache and Multi-Frame Rendering.
+//! render otherwise. After Effects keeps some by what they read, not by instance
+//! (`vfx-ae`'s `kept` module).
 //! Either way the output must be what a new effect renders from the same frames:
 //! [`crate::contract`] checks that. A render that panicked can leave the effect half
 //! updated, so the effect is made again.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use vfx_core::cpu::FrameSource;
 use vfx_core::{
@@ -19,6 +20,8 @@ use vfx_core::{
 pub struct CpuInstance {
     make: fn() -> Processor,
     kept: Option<Mutex<Box<dyn CpuEffect>>>,
+    /// The report of the last effect made for one call.
+    unkept_report: Mutex<Report>,
 }
 
 /// Why [`CpuInstance::render`] drew nothing.
@@ -40,7 +43,11 @@ impl CpuInstance {
         };
         crate::pin::pin_module();
         let kept = (host_keeps && effect.keeps_state()).then(|| Mutex::new(effect));
-        Some(Self { make, kept })
+        Some(Self {
+            make,
+            kept,
+            unkept_report: Mutex::default(),
+        })
     }
 
     pub fn is_kept(&self) -> bool {
@@ -59,7 +66,12 @@ impl CpuInstance {
                 });
                 f(&mut **effect)
             }
-            None => f(&mut *cpu_effect(self.make)),
+            None => {
+                let mut effect = cpu_effect(self.make);
+                let result = f(&mut *effect);
+                *self.unkept_report() = effect.report();
+                result
+            }
         }
     }
 
@@ -104,12 +116,16 @@ impl CpuInstance {
         }
     }
 
-    /// The kept effect's [`CpuEffect::report`]; an effect that isn't kept has none.
+    /// The effect's [`CpuEffect::report`]. One that isn't kept gives the report of the last call.
     pub fn report(&self) -> Report {
         match &self.kept {
             Some(_) => self.with(|e| e.report()),
-            None => Report::default(),
+            None => self.unkept_report().clone(),
         }
+    }
+
+    fn unkept_report(&self) -> MutexGuard<'_, Report> {
+        (self.unkept_report.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Tells the kept effect the host's shared device was lost
@@ -154,6 +170,7 @@ pub(crate) fn cpu_effect(make: fn() -> Processor) -> Box<dyn CpuEffect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use vfx_core::ParamSpec;
     use vfx_core::cpu::{Argb, ImageMut, ViewMut};
@@ -260,7 +277,10 @@ mod tests {
         renders: u8,
     }
 
-    static MADE_CLEARS_IN_PLACE: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        /// Per thread, since another test makes this effect too.
+        static MADE_CLEARS_IN_PLACE: Cell<usize> = const { Cell::new(0) };
+    }
 
     impl CpuEffect for ClearsInPlace {
         fn params(&self) -> &[ParamSpec] {
@@ -272,6 +292,11 @@ mod tests {
         fn clear_history(&mut self) -> bool {
             self.renders = 0;
             true
+        }
+        fn report(&self) -> Report {
+            let mut report = Report::default();
+            report.atlas_full = self.renders > 0;
+            report
         }
         fn render(
             &mut self,
@@ -291,7 +316,7 @@ mod tests {
     }
 
     fn make_clears_in_place() -> Processor {
-        MADE_CLEARS_IN_PLACE.fetch_add(1, Ordering::SeqCst);
+        MADE_CLEARS_IN_PLACE.set(MADE_CLEARS_IN_PLACE.get() + 1);
         Processor::Cpu(Box::new(ClearsInPlace::default()))
     }
 
@@ -299,9 +324,21 @@ mod tests {
     fn clear_history_in_place_skips_rebuild() {
         let kept = CpuInstance::new(make_clears_in_place, true).expect("a CPU effect");
         assert_eq!((render(&kept), render(&kept)), (Some(1), Some(2)));
-        let made = MADE_CLEARS_IN_PLACE.load(Ordering::SeqCst);
+        let made = MADE_CLEARS_IN_PLACE.get();
         kept.clear_history();
         assert_eq!(render(&kept), Some(1));
-        assert_eq!(MADE_CLEARS_IN_PLACE.load(Ordering::SeqCst), made);
+        assert_eq!(MADE_CLEARS_IN_PLACE.get(), made);
+    }
+
+    /// After Effects fails a render whose windows didn't fit, kept or not.
+    #[test]
+    fn reports_last_render() {
+        for host_keeps in [true, false] {
+            let instance =
+                CpuInstance::new(make_clears_in_place, host_keeps).expect("a CPU effect");
+            assert!(!instance.report().atlas_full);
+            render(&instance);
+            assert!(instance.report().atlas_full, "kept: {host_keeps}");
+        }
     }
 }

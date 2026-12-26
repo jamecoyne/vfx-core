@@ -13,14 +13,18 @@
 //! and tiles the pile no longer draws release their pixels.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{RangeBounds, RangeInclusive};
+use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
+use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use vfx_core::cpu::{FrameSource, Image};
 use vfx_core::{Reading, RenderError, Report};
 use vfx_plugin::vfx_host::by_rows;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use crate::analysed_frame::{AnalysedFrames, FinishedFrame};
 use crate::faces::{AnalysedImage, LiveFaces};
@@ -33,10 +37,11 @@ use crate::output_pass::Marks;
 use crate::pixel::{Argb, Channel, Depth, View, ViewMut};
 use crate::render::{
     AnalysisStep, DetectionMode, FaceParts, OutputMode, Pile, PileEntry, RenderSettings,
-    SwarmBackground, downsample, frame_tiles, history_frames, previous_frames_needed,
+    SwarmBackground, frame_tiles, history_frames, previous_frames_needed,
 };
 use crate::swarm::{self, SwarmMetrics, Tile};
-use crate::swarm_pass::{DrawError, DrawFrame, Layers, Occlusion};
+use crate::swarm_pass::{DrawError, DrawFrame, Layers};
+use crate::tile_gate::{Entry, OnThread};
 
 /// The render error for a grid that couldn't be made or read back.
 fn grid_failure(error: GridError) -> RenderError {
@@ -54,6 +59,7 @@ struct HistoryFormat {
     height: i32,
     channel_bytes: usize,
     grid_width: i32,
+    hidden_color: bool,
 }
 
 /// Settings a frame's segments depend on, besides the grids.
@@ -66,6 +72,40 @@ struct DetectionSettings {
     faces_every: i64,
     threshold: ThresholdSettings,
     faces: FaceParts,
+}
+
+impl DetectionSettings {
+    fn new(s: &RenderSettings) -> Self {
+        Self {
+            detection_mode: s.detection_mode,
+            motion: s.motion,
+            background_frames: s.background_frames,
+            every: s.analysis_step.every,
+            faces_every: s.analysis_step.faces_every,
+            threshold: s.threshold,
+            faces: s.faces,
+        }
+    }
+}
+
+/// The settings that decide what is kept of a frame. The others change only which of it
+/// a render draws, and how.
+#[derive(Debug)]
+#[expect(dead_code, reason = "read through Debug")]
+pub(crate) struct KeptSettings {
+    detection: DetectionSettings,
+    grid_width: i32,
+    mirror: bool,
+}
+
+impl KeptSettings {
+    pub(crate) fn new(s: &RenderSettings) -> Self {
+        Self {
+            detection: DetectionSettings::new(s),
+            grid_width: s.grid_width,
+            mirror: s.mirror,
+        }
+    }
 }
 
 /// Cache key of a frame's analysis and tiles, besides its pixel hash.
@@ -128,12 +168,68 @@ struct KeptFrame {
     last_checked: u64,
 }
 
+/// Renders of neighbouring frames that each check the earlier ones, as every render does in an
+/// export slower than the host's idea of a stream. A render that comes soon enough to be a stream
+/// checks nothing. The run goes on after a few of those, but playback ends it.
+#[derive(Clone, Copy, Default)]
+struct SlowRun {
+    /// The last render's frame and when it ended, if it succeeded.
+    last: Option<(i64, Instant)>,
+    renders: u32,
+    /// Renders in a row that were part of a stream.
+    streamed: u32,
+}
+
+impl SlowRun {
+    /// The most frames between two neighbours. A swapped pair steps two forward.
+    const MAX_STEP: u64 = 2;
+
+    /// Renders before a run counts as one. The first may follow an edit, and so may the one after
+    /// a seek.
+    const SETTLED: u32 = 3;
+
+    /// The kept frames each render checks at least, while others still wait to be read. An edit to
+    /// the whole clip shows in any of them.
+    const CHECKS: usize = 2;
+
+    /// The most renders in a row that are part of a stream. More are playback, which people pause
+    /// to edit.
+    const MOST_STREAMED: u32 = 8;
+
+    /// The longest time between two renders of a run. An edit made in between would show late, so
+    /// this is less than a person takes to edit a clip and start the next export.
+    const MAX_GAP: Duration = Duration::from_secs(3);
+
+    /// Starts a render of `number`, which `checks` earlier frames or is part of a stream. Returns
+    /// whether it checks and goes on with a settled run.
+    fn start(&mut self, number: i64, checks: bool) -> bool {
+        let goes_on = self.last.take().is_some_and(|(last, ended)| {
+            (1..=Self::MAX_STEP).contains(&last.abs_diff(number))
+                && ended.elapsed() <= Self::MAX_GAP
+        });
+        self.streamed = match checks {
+            true => 0,
+            false => self.streamed.saturating_add(1),
+        };
+        if !goes_on || self.streamed > Self::MOST_STREAMED {
+            self.renders = 0;
+        }
+        self.renders = self.renders.saturating_add(u32::from(checks));
+        checks && self.renders >= Self::SETTLED
+    }
+
+    fn end(&mut self, number: i64) {
+        self.last = Some((number, Instant::now()));
+    }
+}
+
 /// How long a render that isn't live waits for the next device after a loss, so an editor's
-/// export draws the frame on it instead of failing it. The wait is 30 s, or
+/// export draws the frame on it instead of failing it. Face models that stop working get as
+/// long to load again. The wait is 30 s, or
 /// `SEGCAM_NEXT_DEVICE_WAIT_MS` milliseconds when that is set. The OpenFX mini host sets it
 /// to test a device that doesn't come back.
 #[cfg(not(target_arch = "wasm32"))]
-fn next_device_wait() -> Duration {
+pub(crate) fn next_device_wait() -> Duration {
     static WAIT: LazyLock<Duration> = LazyLock::new(|| {
         let ms = std::env::var("SEGCAM_NEXT_DEVICE_WAIT_MS").ok();
         let ms = ms.and_then(|ms| ms.trim().parse().ok());
@@ -156,6 +252,7 @@ pub struct IncrementalRenderer {
     /// Frames checked before it are read oldest first with those to rebuild,
     /// so no frame is redone from an unchecked background frame.
     changes_found_at: u64,
+    slow_run: SlowRun,
     /// Created on the first GPU render after the device opens, not per instance, because hosts
     /// create instances often. A frame's tiles enter the atlas on first GPU draw.
     drawer: Option<Box<Drawer>>,
@@ -180,6 +277,14 @@ pub struct IncrementalRenderer {
     /// windows for its mirror, or left out faces whose detection or models weren't ready
     /// ([`Report::incomplete`]).
     incomplete: bool,
+    /// This render may be exported under a fetch budget, so an earlier frame's windows stay out
+    /// until its background is all read.
+    whole_only: bool,
+    /// The windows of the last render beside others didn't fit the GPU although it drew alone.
+    /// The next ones don't try again until they do.
+    full_alone: bool,
+    /// [`RenderPlan::reused_faces_need_windows`] in the last render.
+    reused_faces_had_windows: Option<bool>,
     faces_wanted: bool,
     analyser: Analyser,
     readings: Vec<Reading>,
@@ -230,6 +335,8 @@ struct RenderPlan<'a> {
     live: bool,
     /// The earlier frames this render may read ([`FrameSource::fetch_budget`]).
     fetch_budget: Option<usize>,
+    /// The host may write this render to a file ([`FrameSource::may_be_exported`]).
+    may_be_exported: bool,
     /// A live source numbers each frame once, so a number says which frame it is.
     numbers_identify_frames: bool,
     /// The current frame is analysed again to take what detection found in it, rather than an
@@ -239,6 +346,12 @@ struct RenderPlan<'a> {
 }
 
 impl<'a> RenderPlan<'a> {
+    /// Whether faces need windows on the frames that reuse them, because the trail is too short
+    /// to reach the frame they were found on.
+    fn reused_faces_need_windows(&self) -> bool {
+        self.trail_len <= self.s.analysis_step.every
+    }
+
     fn new(
         s: &'a RenderSettings,
         source: &dyn FrameSource,
@@ -260,6 +373,7 @@ impl<'a> RenderPlan<'a> {
             fixed: source.fixed(),
             live: source.live(),
             fetch_budget: source.fetch_budget(),
+            may_be_exported: source.may_be_exported(),
             numbers_identify_frames: source.fixed() && source.live(),
             takes_faces_on_held_picture: false,
         }
@@ -440,8 +554,96 @@ impl IncrementalRenderer {
     /// [`Self::render_frame`], with the current frame also as `texture` on the host's device.
     /// A live render into an 8-bit texture on the drawer's device draws from it and doesn't
     /// ask `source` for pixels. Overlay and the mattes then show the newest finished analysis
-    /// over this frame. Faces still need the pixels in the web build and on a software adapter.
+    /// over this frame. Faces still need the pixels on a software adapter.
     pub(crate) fn render<C: Depth>(
+        &mut self,
+        s: &RenderSettings,
+        texture: Option<vfx_core::GpuFrame<'_>>,
+        source: &mut dyn FrameSource,
+        count: usize,
+        number: i64,
+        out: &mut ViewMut<C>,
+    ) -> Result<(), RenderError> {
+        let exact = s.mode == OutputMode::Swarm && !source.live();
+        if exact && source.many_at_once() && !cfg!(target_arch = "wasm32") {
+            return self.render_beside_others(s, texture, source, count, number, out);
+        }
+        let slow_run = self.slow_run;
+        let mut rendered = self.render_once(s, texture, source, count, number, out);
+        // A frame that changed since the last render may uncover windows whose room went, after
+        // this render chose the frames to read. The second render cuts them again.
+        if exact && rendered.is_ok() && self.atlas.shows_freed() {
+            // Drawing the frame again is no new render of the run.
+            self.slow_run = slow_run;
+            rendered = self.render_once(s, texture, source, count, number, out);
+        }
+        // One that failed before its submit would keep the atlas from other instances for as long
+        // as this one is stopped.
+        if rendered.is_err()
+            && let Some(drawer) = &self.drawer
+        {
+            drawer.end_render();
+        }
+        rendered
+    }
+
+    /// [`Self::render`] for a host that renders many frames at once. It waits until the GPU has
+    /// room for this one, and draws again alone if the others left too little after all.
+    fn render_beside_others<C: Depth>(
+        &mut self,
+        s: &RenderSettings,
+        texture: Option<vfx_core::GpuFrame<'_>>,
+        source: &mut dyn FrameSource,
+        count: usize,
+        number: i64,
+        out: &mut ViewMut<C>,
+    ) -> Result<(), RenderError> {
+        let _on_thread = OnThread::new();
+        let canvas = (out.width.unsigned_abs(), out.height.unsigned_abs());
+        // The blended canvas, the host's copy of it and the frame, the depth buffer, and the
+        // frame at 8 bit with its upload.
+        let texel_bytes = 3 * size_of::<Argb<C>>() as u64 + 12;
+        let entry = Entry {
+            canvas,
+            other_bytes: u64::from(canvas.0) * u64::from(canvas.1) * texel_bytes,
+            alone: false,
+        };
+        self.open_drawer();
+        if let Some(drawer) = &mut self.drawer {
+            drawer.enter_gate(entry);
+        }
+        if !self.full_alone {
+            self.atlas.end_eviction();
+        }
+        // Drawing the frame again is no new render of the run.
+        let slow_run = self.slow_run;
+        let mut rendered = self.render_once(s, texture, source, count, number, out);
+        // Other renders held the room this one's windows needed.
+        if rendered.is_ok()
+            && self.atlas.evicted_before.is_some()
+            && !self.full_alone
+            && let Some(drawer) = self.drawer.as_mut().filter(|d| d.room_refused())
+        {
+            self.atlas = AtlasPlacements::default();
+            drawer.start_over_alone(entry);
+            self.slow_run = slow_run;
+            rendered = self.render_once(s, texture, source, count, number, out);
+        }
+        self.full_alone = self.atlas.evicted_before.is_some();
+        // A frame that changed since the last render may uncover windows whose room went, after
+        // this render chose the frames to read. The second render cuts them again.
+        if rendered.is_ok() && self.atlas.shows_freed() {
+            self.slow_run = slow_run;
+            rendered = self.render_once(s, texture, source, count, number, out);
+        }
+        if let Some(drawer) = &mut self.drawer {
+            drawer.leave_gate();
+        }
+        rendered
+    }
+
+    /// [`Self::render`] without the second render for uncovered windows.
+    fn render_once<C: Depth>(
         &mut self,
         s: &RenderSettings,
         texture: Option<vfx_core::GpuFrame<'_>>,
@@ -452,7 +654,7 @@ impl IncrementalRenderer {
     ) -> Result<(), RenderError> {
         self.drew_on_gpu = Some(false);
         self.incomplete = false;
-        self.source_is_live = source.live();
+        let after_live = std::mem::replace(&mut self.source_is_live, source.live());
         if out.is_empty() {
             return Ok(());
         }
@@ -478,12 +680,14 @@ impl IncrementalRenderer {
         }
         self.open_drawer();
         // The tile cuts and the draw count against one render.
-        if let Some(drawer) = self.drawer.as_mut() {
-            drawer.begin_render(source.live());
+        if let Some(drawer) = self.drawer.as_mut()
+            && drawer.begin_render(source.live())
+        {
+            self.atlas = AtlasPlacements::default();
         }
         #[cfg(not(target_arch = "wasm32"))]
         let software = match &self.drawer {
-            Some(drawer) => drawer.software_render()?,
+            Some(drawer) => drawer.software_render(source.live())?,
             None => None,
         };
         let (w, h) = (out.width, out.height);
@@ -492,6 +696,7 @@ impl IncrementalRenderer {
             height: h,
             channel_bytes: size_of::<C>(),
             grid_width: s.grid_width,
+            hidden_color: s.hidden_color,
         };
         if self.history_format != Some(history_format) {
             self.clear_history();
@@ -500,17 +705,21 @@ impl IncrementalRenderer {
         if s.mode == OutputMode::Swarm
             && let Some(drawer) = self.drawer.as_mut()
         {
-            drawer.fit_tile_atlas(w.unsigned_abs());
+            drawer.fit_tile_atlas((w.unsigned_abs(), h.unsigned_abs()));
         }
 
         let mut plan = RenderPlan::new(s, source, count, number, (w, h));
+        self.whole_only = plan.may_be_exported && plan.fetch_budget.is_some();
+        let exact = !plan.live;
+        self.atlas.begin_render(number, exact, after_live);
+        self.recut_reused_faces(&plan);
         let current_hash = self.check_for_restart(&plan, source);
         if !plan.live || !s.faces.any() {
             self.analyser.live_faces.forget();
         }
-        // Faces read pixels in the web build and on a software adapter.
-        let faces_on_gpu = cfg!(not(target_arch = "wasm32"))
-            && self.drawer.as_deref().is_some_and(|drawer| {
+        // Faces read pixels on a software adapter, except in a browser, which has no pixels.
+        let faces_on_gpu = cfg!(target_arch = "wasm32")
+            || self.drawer.as_deref().is_some_and(|drawer| {
                 drawer.adapter().device_type != vfx_core::wgpu::DeviceType::Cpu
             });
         let from_texture = (!s.faces.any() || faces_on_gpu)
@@ -533,7 +742,7 @@ impl IncrementalRenderer {
             if self.held_faces_need_answer(&plan) {
                 self.analyser.live_faces.forget_asked();
             }
-            let drawn = self.render_from_texture::<C>(&plan, frame.frame, count);
+            let drawn = self.render_from_texture::<C>(&plan, frame.frame);
             self.last_texture_frame = Some(number);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(software) = software {
@@ -562,18 +771,29 @@ impl IncrementalRenderer {
             // A frame whose room went while hidden and that shows again, as on a step back,
             // is read and cut again before this render draws it.
             let (w, h) = plan.canvas;
-            let pile = build_pile(&self.kept, s, count, number, w, h);
+            let pile = build_pile(&self.kept, s, count, number, (w, h), self.whole_only);
             let visible: Vec<PileEntry> = pile.visible_entries().collect();
             self.atlas.note_shown(number, &visible);
             self.atlas.forget_returning(&visible);
         }
         let (mut checks, mut deferred) = (BTreeSet::new(), Vec::new());
         let (mut all_verified, mut changed) = (false, false);
+        let may_start_export = plan.fetch_budget.is_some() && plan.may_be_exported && !plan.fixed;
+        // Playback that isn't exported may draw frames it kept from before an edit.
+        if plan.fetch_budget.is_none() || !plan.may_be_exported {
+            self.slow_run = SlowRun::default();
+        }
+        let slow_run = self.slow_run.start(number, may_start_export);
         let frames_to_read = match plan.fetch_budget {
             None if plan.fixed => {
                 self.frames_to_read(s, plan.window_start, number, oldest_held_frame)
             }
             None => plan.frames_feeding_analysis(),
+            Some(budget) if may_start_export && !slow_run => {
+                let reads = self.start_over_within(budget, &plan, oldest_held_frame);
+                (checks, deferred) = (reads.checks, reads.deferred);
+                reads.read
+            }
             Some(budget) => {
                 self.budgeted_render_count += 1;
                 if !plan.fixed {
@@ -637,6 +857,13 @@ impl IncrementalRenderer {
                     })
                     .collect();
                 let unverified = BTreeSet::from_iter(unverified);
+                // Playback analyses its frame from all its background at once. The limit of a
+                // render that may be exported is what memory holds, so it keeps to that.
+                let most_inputs = match plan.may_be_exported {
+                    true => budget,
+                    false => budget.saturating_mul(2),
+                };
+                let least_checks = if slow_run { SlowRun::CHECKS } else { 0 };
                 let reads = Self::budgeted_reads(
                     rebuild,
                     &unverified,
@@ -644,7 +871,7 @@ impl IncrementalRenderer {
                     &analysis_inputs,
                     &ahead,
                     number,
-                    budget,
+                    (budget, most_inputs, least_checks),
                 );
                 (checks, deferred) = (reads.checks, reads.deferred);
                 reads.read
@@ -657,7 +884,8 @@ impl IncrementalRenderer {
         let mut missing = BTreeSet::new();
         let mut drawn = Ok(());
         let mut cut_frames = Vec::new();
-        for frame in frames_to_read {
+        let mut forgotten = Vec::new();
+        for &frame in &frames_to_read {
             let index = (frame - plan.window_start) as usize;
             let before = self.read_before(frame);
             // A fixed source's frames are verified only when they are in `checks`; the rest reuse a
@@ -673,6 +901,15 @@ impl IncrementalRenderer {
                 None
             };
             let read = std::cell::Cell::new(read_known);
+            // An edit since the last render, so what this one doesn't read may be old. A render of a
+            // stream finds it too, in a frame that the check before the stream didn't reach.
+            if frame == number && changed && self.whole_only {
+                forgotten = self.forget_unread(&frames_to_read);
+                // Frames between analyses are never read once they have passed, and nothing is made
+                // from them.
+                forgotten.retain(|f| f.rem_euclid(s.analysis_step.every) == 0);
+                self.changes_found_at = self.budgeted_render_count;
+            }
             // A frame found unchanged with nothing left to work out needs no pixels, and
             // converting them is most of what a check costs a host that converts. A fixed
             // source lists only frames it needs, besides checks. Decided here, after
@@ -697,11 +934,17 @@ impl IncrementalRenderer {
                     cut_frames.push(frame);
                 }
                 if frame == number {
+                    // The newest frame, so every other one is analysed. Marked before the draw,
+                    // or it would show windows found against part of a background.
+                    self.mark_deferred_stale(&plan, &deferred);
+                    self.mark_deferred_stale(&plan, &forgotten);
                     drawn = self.draw(s, count, number, view, out);
                 }
             };
             source.with_frame_if_wanted(index, &mut wanted, &mut use_frame);
-            changed |= verify && before.is_some() && read.get().is_some_and(|r| Some(r) != before);
+            let differs = |r| Some(r) != before;
+            // Frames of a clip that got shorter are gone.
+            changed |= verify && before.is_some() && read.get().map_or(slow_run, differs);
             // A frame the host didn't hand over goes to the back too, or it would take the
             // budget every render.
             if plan.fetch_budget.is_some()
@@ -729,21 +972,16 @@ impl IncrementalRenderer {
                 self.invalidate_frame(&plan, frame);
             }
         }
-        // Frames that use a deferred frame without a grid go stale, and so does
-        // the current frame if its face source is deferred. A deferred frame can
-        // be older than frames this render analysed, which its range covers.
-        if deferred.contains(&face_source_frame(s, number, plan.window_start)) {
-            self.mark_stale(number..=number);
-        }
-        deferred.retain(|&f| kept_grid(&self.kept, f).is_none());
-        for frame in deferred {
-            self.mark_stale(frame..=frame + plan.invalidation_reach);
-        }
         let retention_radius = plan.background + plan.trail_len + 2 * AnalysisStep::MAX_EVERY;
         // Later frames are read when they come up. Keeping them from a seek would only compare
         // their hashes then with pixels that needn't match: Resolve hands over different pixels for
         // a frame in playback than for the same frame otherwise, which would clear the history.
         self.retain_frames(number - retention_radius..=number);
+        // A live render goes on showing windows made under a longer background, since it can't cut
+        // their frames again.
+        if !plan.live {
+            self.drop_products_from_before(number - retention_radius);
+        }
         if swarm {
             self.release_undrawn_data(s, count, number, (w, h), oldest_held_frame);
         }
@@ -752,9 +990,17 @@ impl IncrementalRenderer {
         let faces = &self.analyser.live_faces;
         let unasked = finds_own_faces(&plan) && faces.unasked(number);
         self.incomplete |= plan.live && (faces.request_out() || faces.answer_waiting() || unasked);
+        // A later render also cuts the frames that wait for the atlas to grow, if the source
+        // still holds them.
+        let mut readable = plan.to_analyse.range(oldest_held_frame..);
+        self.incomplete |= plan.live && swarm && readable.any(|f| !self.atlas.cut.contains(f));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(software) = software {
             drawn = drawn.and(software.finish());
+        }
+        // A host may fail a render it couldn't hand every frame to, so that ends the run too.
+        if drawn.is_ok() && missing.is_empty() && plan.may_be_exported {
+            self.slow_run.end(number);
         }
         drawn
     }
@@ -768,10 +1014,9 @@ impl IncrementalRenderer {
         &mut self,
         plan: &RenderPlan<'_>,
         frame: &vfx_core::Frame,
-        count: usize,
     ) -> Result<(), RenderError> {
         let mut drawer = self.drawer.take().expect("from_texture checked the drawer");
-        let drawn = self.analyse_and_draw::<C>(&mut drawer, plan, frame, count);
+        let drawn = self.analyse_and_draw::<C>(&mut drawer, plan, frame);
         self.drawer = Some(drawer);
         self.note_draw_failure(&drawn);
         // A device lost during the render drops the drawer, as `try_draw` does.
@@ -826,7 +1071,6 @@ impl IncrementalRenderer {
         drawer: &mut Drawer,
         plan: &RenderPlan<'_>,
         frame: &vfx_core::Frame,
-        count: usize,
     ) -> Result<(), RenderError> {
         let (s, number, (w, h)) = (plan.s, plan.number, plan.canvas);
         let analysed_frames = self
@@ -844,6 +1088,8 @@ impl IncrementalRenderer {
         // Overlay, the mattes, the source backdrop and live windows show the newest frame.
         let shows_frame = !swarm || s.swarm_background == SwarmBackground::Source || s.live_windows;
         let current = shows_frame.then(|| analysed_frames.current(frame, number));
+        // Neither tiles nor faces may come from a copy the GPU refused.
+        drawer.check_device_faults()?;
         let waited = self.wait_for_own_grid(analyses, submitted)?;
         let analysed_frames = self.analysed_frames.as_mut().expect("made above");
         let finished = match waited {
@@ -878,14 +1124,12 @@ impl IncrementalRenderer {
             let complete = KeptProducts::of(&self.kept, analysed.number, &key, s.mirror)
                 .complete(s.mode, in_atlas);
             if analysis_plan.to_analyse.contains(&analysed.number) && (!complete || faces_due) {
-                #[cfg(not(target_arch = "wasm32"))]
                 let face_inputs = s
                     .faces
                     .any()
                     .then(|| Arc::clone(analysed_frames.face_inputs()));
                 let image = AnalysedImage::Texture {
                     copy: &analysed.copy,
-                    #[cfg(not(target_arch = "wasm32"))]
                     face_inputs: face_inputs.as_ref(),
                 };
                 let parts = self.analyser.analyse::<C>(
@@ -895,11 +1139,16 @@ impl IncrementalRenderer {
                     key,
                     Some(image),
                     &BTreeSet::new(),
+                    &|| false,
                 );
                 let kept = self.kept.entry(analysed.number).or_default();
                 if let Some(analysis) = parts.analysis {
                     kept.record.analysis = Some(analysis);
                     kept.stale = false;
+                    // As in `analyse_frame`.
+                    kept.record.tiles = None;
+                    self.atlas.frames.remove(&analysed.number);
+                    self.atlas.cut.remove(&analysed.number);
                 }
                 if let Some(tiles) = parts.tiles {
                     let tiles = &kept.record.tiles.insert(tiles).tiles;
@@ -928,29 +1177,20 @@ impl IncrementalRenderer {
         self.incomplete |=
             self.awaits_own_grid(plan) || own_faces_pending(&self.analyser.live_faces, plan);
         let readings = face_readings(s, motion);
-        let marks = Marks::new::<C>(s, motion, analysed, (w, h));
-        self.show_readings(s, readings);
         let mut visible: Vec<PileEntry> = Vec::new();
+        // The tiles still up, unless a held frame off the cadence covers some only for now.
+        let mut up = None;
         if swarm {
-            let mut pile = build_pile(&self.kept, s, count, number, w, h);
-            // A held frame this render analyses off the cadence draws its windows on top.
-            let window_start = plan.window_start;
-            if plan.to_analyse.contains(&number)
-                && !analysis_frames_used(s, number, window_start).any(|f| f == number)
-            {
-                let key = analysis_key(s, number, window_start);
-                let tiles = KeptProducts::of(&self.kept, number, &key, s.mirror).tiles;
-                for (index, tile) in tiles.into_iter().flatten().enumerate() {
-                    pile.push(PileEntry {
-                        tile,
-                        frame: number,
-                        index,
-                    });
-                }
-            }
+            let pile = live_pile(&self.kept, plan);
+            let on_cadence = !plan.to_analyse.contains(&number)
+                || analysis_frames_used(s, number, plan.window_start).any(|f| f == number);
+            up = on_cadence
+                .then(|| BTreeSet::from_iter(pile.visible_entries().map(|p| (p.frame, p.index))));
             visible = self.atlas.drawn_windows(number, &pile);
             self.atlas.retain_analysed(&plan.to_analyse);
         }
+        let marks = Marks::new::<C>(s, motion, analysed, (w, h))
+            .or_else(|| Marks::over_swarm::<C>(s, motion, analysed, number, &visible, (w, h)));
         let windows = visible.iter().filter_map(|p| {
             let allocation = self.atlas.frames.get(&p.frame)?;
             Some((p.tile, allocation.slots[p.index]))
@@ -959,16 +1199,17 @@ impl IncrementalRenderer {
             .texture
             .as_mut()
             .expect("from_texture checked the offer");
-        let layers = match &marks {
-            Some(marks) => Layers::Marks(marks),
-            None => Layers::Windows(windows, Occlusion::Depth),
-        };
+        let layers = Layers::of_mode(s.mode, windows, marks.as_ref());
         let size = (frame.width as i32, frame.height as i32);
         let shown = match &current {
             Some(view) => DrawFrame::<C>::Texture(view, size),
             None => DrawFrame::None,
         };
         let drawn = drawer.draw_into(&offer.frame, layers, shown, s, &shadow);
+        self.show_readings(s, readings);
+        if let Some(up) = up {
+            self.hide_tiles_outside(&up, number);
+        }
         // Trimmed whether or not the draw worked, so failed draws don't keep their records.
         let retention_radius = plan.background + plan.trail_len + 2 * AnalysisStep::MAX_EVERY;
         self.retain_frames(number - retention_radius..=number);
@@ -1064,8 +1305,8 @@ impl IncrementalRenderer {
             Err(vfx_core::device::NoDevice::Opening | vfx_core::device::NoDevice::Lost(_)) => true,
             // The report says why the slot has no device, for instance when an adapter
             // override found none, so the user who set it sees why it didn't take. A failed
-            // open waits for the slot's retry. A failed pipeline build is not retried on
-            // that device.
+            // open waits for the slot's retry, and a failed pipeline build for the
+            // [`vfx_core::device::DeviceBuild`]'s.
             #[cfg(not(target_arch = "wasm32"))]
             Err(why) => {
                 let message = why.to_string();
@@ -1168,12 +1409,12 @@ impl IncrementalRenderer {
         if self.read_before(frame) != Some(read) {
             // A fixed source's frame read without a check can't have changed what later
             // frames computed from it; in other sources, and in a check, an uncached frame
-            // may have.
-            if verify {
+            // may have. So may one that was missing before.
+            if verify || self.is_known_missing(frame) {
                 self.invalidate_frame(plan, frame);
             }
             let kept = self.kept.entry(frame).or_default();
-            kept.record.grid = Some(downsample(v, plan.s.grid_width));
+            kept.record.grid = Some(plan.s.luma_grid(v));
             kept.read = Some(read);
         }
     }
@@ -1201,17 +1442,33 @@ impl IncrementalRenderer {
             return false;
         }
         let image = view.map(AnalysedImage::Pixels);
-        let analysed = (self.analyser).analyse(plan, &self.kept, frame, key, image, missing);
+        let drawer = self.drawer.as_deref();
+        let device_lost = || drawer.is_none_or(Drawer::lost);
+        let analysed =
+            (self.analyser).analyse(plan, &self.kept, frame, key, image, missing, &device_lost);
         let kept = self.kept.entry(frame).or_default();
         if let Some(analysis) = analysed.analysis {
             kept.record.analysis = Some(analysis);
             kept.stale = false;
+            // Those of the analysis before, which Swarm would take for this one's.
+            kept.record.tiles = None;
+            self.atlas.frames.remove(&frame);
+            self.atlas.cut.remove(&frame);
         }
         let Some(tiles) = analysed.tiles else {
             return false;
         };
-        let tiles = &kept.record.tiles.insert(tiles).tiles;
+        kept.record.tiles = Some(tiles);
         self.atlas.frames.remove(&frame);
+        // A frame can be read again where reads have no budget, so its tiles wait for that.
+        if !plan.live && plan.fetch_budget.is_none() {
+            self.free_buried(plan, frame);
+        }
+        let tiles = (self
+            .kept
+            .get(&frame)
+            .and_then(|kept| kept.record.tiles.as_ref()))
+        .map_or(&[][..], |cut| &cut.tiles);
         let Some(drawer) = self.drawer.as_deref_mut() else {
             return false;
         };
@@ -1220,6 +1477,18 @@ impl IncrementalRenderer {
         let cut_tiles = |d: &mut Drawer| d.cut_tiles(tiles, view, faces.as_ref(), mirrored, height);
         self.atlas.cut(frame, cut_tiles, drawer, plan.live);
         true
+    }
+
+    /// Frees the room of the frames whose windows the frames up to `newest` bury. The frames
+    /// after it only add windows on top, so those stay buried in this render's picture.
+    fn free_buried(&mut self, plan: &RenderPlan<'_>, newest: i64) {
+        let (s, number) = (plan.s, plan.number);
+        let used = analysis_frames_used(s, number, plan.window_start).filter(|&f| f <= newest);
+        let pile = pile_of(&self.kept, s, used, plan.window_start, plan.canvas, |_| {
+            true
+        });
+        let visible = pile.visible_entries().map(|p| p.frame).collect();
+        self.atlas.free_hidden(newest, &visible);
     }
 
     /// Frames before `oldest_held_frame` can't be re-cut. Re-key their cached results to the
@@ -1268,12 +1537,33 @@ impl IncrementalRenderer {
         if !older.any(|(_, kept)| kept.record.tiles.is_some()) {
             return;
         }
-        let visible: BTreeSet<(i64, usize)> =
-            build_pile(&self.kept, s, count, number, width, height)
-                .visible_entries()
-                .map(|p| (p.frame, p.index))
-                .collect();
-        for (&frame, kept) in self.kept.range_mut(..oldest_held_frame) {
+        let visible: BTreeSet<(i64, usize)> = build_pile(
+            &self.kept,
+            s,
+            count,
+            number,
+            (width, height),
+            self.whole_only,
+        )
+        .visible_entries()
+        .map(|p| (p.frame, p.index))
+        .collect();
+        self.hide_tiles_outside(&visible, oldest_held_frame);
+        let oldest_displayed_analysis = number - AnalysisStep::MAX_EVERY;
+        for (_, kept) in self
+            .kept
+            .range_mut(..oldest_held_frame.min(oldest_displayed_analysis))
+        {
+            if let Some(analysis) = &mut kept.record.analysis {
+                analysis.segments.mask = Vec::new();
+            }
+        }
+    }
+
+    /// Hides the tiles of the frames before `end` that aren't in `visible`, frames with a tile's
+    /// index, for good. A higher `max_tiles` doesn't bring back a window that newer ones pushed out.
+    fn hide_tiles_outside(&mut self, visible: &BTreeSet<(i64, usize)>, end: i64) {
+        for (&frame, kept) in self.kept.range_mut(..end) {
             let tiles = kept
                 .record
                 .tiles
@@ -1284,15 +1574,6 @@ impl IncrementalRenderer {
                     tile.hidden = true;
                     tile.crop = None;
                 }
-            }
-        }
-        let oldest_displayed_analysis = number - AnalysisStep::MAX_EVERY;
-        for (_, kept) in self
-            .kept
-            .range_mut(..oldest_held_frame.min(oldest_displayed_analysis))
-        {
-            if let Some(analysis) = &mut kept.record.analysis {
-                analysis.segments.mask = Vec::new();
             }
         }
     }
@@ -1446,7 +1727,8 @@ impl IncrementalRenderer {
         self.last_texture_frame == Some(plan.number)
     }
 
-    /// Logs a failed draw once for each message and drops the drawer after a lost device.
+    /// Logs a failed draw once for each message. It drops the drawer after a lost device, and after
+    /// a GPU error the textures the next render can make again, since a refused one stays refused.
     /// While there is no device, the report keeps why the slot has none.
     fn note_draw_failure(&mut self, drawn: &Result<(), RenderError>) {
         let Err(error) = drawn else {
@@ -1460,8 +1742,25 @@ impl IncrementalRenderer {
             eprintln!("segcam Motion: the GPU failed: {message}");
             self.last_reported_fault = Some(message);
         }
-        if matches!(error, RenderError::DeviceLost) {
-            self.device_lost();
+        match error {
+            RenderError::DeviceLost => self.device_lost(),
+            RenderError::OutOfMemory | RenderError::Gpu(_) | RenderError::Internal(_) => {
+                self.drop_canvas_textures();
+            }
+            _ => {}
+        }
+    }
+
+    /// Drops the textures and buffers made for the canvas and the live frames' copies. The trail
+    /// stays, except on a drawer that never drew ([`Drawer::drop_canvas_textures`]).
+    fn drop_canvas_textures(&mut self) {
+        if let Some(analysed_frames) = &mut self.analysed_frames {
+            analysed_frames.drop_textures();
+        }
+        if let Some(drawer) = &mut self.drawer
+            && drawer.drop_canvas_textures()
+        {
+            self.atlas = AtlasPlacements::default();
         }
     }
 
@@ -1509,12 +1808,14 @@ impl IncrementalRenderer {
             }
             _ => "CPU".to_owned(),
         });
-        report.faces = crate::faces::runs_on()
-            .filter(|_| self.faces_wanted)
-            .map(str::to_owned);
+        let faces = crate::faces::runs_on();
+        #[cfg(target_arch = "wasm32")]
+        let faces = faces.or_else(crate::web_faces::failure);
+        report.faces = faces.filter(|_| self.faces_wanted).map(str::to_owned);
         report.readings = self.readings.clone();
         report.gpu_fault = self.last_reported_fault.clone();
         report.atlas_full = self.atlas.evicted_before.is_some();
+        report.atlas_bytes = self.drawer.as_ref().map_or(0, |d| d.atlas_bytes());
         report.incomplete = self.incomplete;
         report
     }
@@ -1588,23 +1889,22 @@ impl IncrementalRenderer {
         let m = SwarmMetrics::new(h);
         let shadow = swarm::shadow_kernel(m.scale);
         let window_start = number - count as i64 + 1;
-        let (analysis_frame, motion) = self.displayed_analysis(s, number, window_start);
-        let marks = Marks::new::<C>(s, motion, analysis_frame, (w, h));
         let mut visible: Vec<PileEntry> = Vec::new();
-        if marks.is_none() {
-            let pile = build_pile(&self.kept, s, count, number, w, h);
+        if s.mode == OutputMode::Swarm {
+            let pile = build_pile(&self.kept, s, count, number, (w, h), self.whole_only);
             visible = self.atlas.drawn_windows(number, &pile);
             self.atlas
                 .retain_analysed(&frames_to_analyse(s, number, window_start));
         }
+        let (analysis_frame, motion) = self.displayed_analysis(s, number, window_start);
+        let marks = Marks::new::<C>(s, motion, analysis_frame, (w, h)).or_else(|| {
+            Marks::over_swarm::<C>(s, motion, analysis_frame, number, &visible, (w, h))
+        });
         let windows = visible.iter().filter_map(|p| {
             let allocation = self.atlas.frames.get(&p.frame)?;
             Some((p.tile, allocation.slots[p.index]))
         });
-        let layers = match &marks {
-            Some(marks) => Layers::Marks(marks),
-            None => Layers::Windows(windows, Occlusion::Depth),
-        };
+        let layers = Layers::of_mode(s.mode, windows, marks.as_ref());
         if into_texture && let Some(offer) = self.texture.as_mut() {
             drawer.draw_into(&offer.frame, layers, frame.as_ref().into(), s, &shadow)?;
             offer.drawn_into = true;
@@ -1700,9 +2000,99 @@ impl IncrementalRenderer {
         }
     }
 
+    /// Makes the frames that use a deferred frame without a grid stale, and the current frame if
+    /// its face source is deferred. A deferred frame can be older than frames this render analysed,
+    /// which its range covers.
+    fn mark_deferred_stale(&mut self, plan: &RenderPlan<'_>, deferred: &[i64]) {
+        let number = plan.number;
+        if deferred.contains(&face_source_frame(plan.s, number, plan.window_start)) {
+            self.mark_stale(number..=number);
+        }
+        for &frame in deferred {
+            if kept_grid(&self.kept, frame).is_none() {
+                self.mark_stale(frame..=frame + plan.invalidation_reach);
+            }
+        }
+    }
+
+    /// The reads of a render that may start an export, unless it goes on with a [`SlowRun`], whose
+    /// renders check in turn what they keep: the newest `budget` of the earlier frames
+    /// it needs, all of them checked. What was kept of any other frame goes, because an edit may
+    /// have changed it and this render can't tell. The renders after it read the rest.
+    fn start_over_within(
+        &mut self,
+        budget: usize,
+        plan: &RenderPlan<'_>,
+        oldest_held_frame: i64,
+    ) -> BudgetedReads {
+        self.budgeted_render_count += 1;
+        self.last_unfixed_render = self.budgeted_render_count;
+        self.changes_found_at = self.budgeted_render_count;
+        let mut wanted = plan.frames_feeding_analysis();
+        wanted.retain(|&f| f >= oldest_held_frame && f != plan.number);
+        let mut read: BTreeSet<i64> = wanted.iter().rev().take(budget).copied().collect();
+        let checks = read.clone();
+        let deferred: Vec<i64> = wanted.difference(&read).copied().collect();
+        read.insert(plan.number);
+        self.forget_unread(&read);
+        // Another output may read less of the clip than the frames kept from Swarm were made from.
+        self.drop_products_from_before(wanted.first().map_or(plan.number, |&f| f));
+        // What was worked out from a frame this render doesn't read goes too, the current
+        // frame's own included.
+        if let Some(newest) = deferred.last() {
+            for (frame, kept) in self.kept.range_mut(..=newest + plan.invalidation_reach) {
+                kept.record.analysis = None;
+                kept.record.tiles = None;
+                self.atlas.frames.remove(frame);
+                self.atlas.cut.remove(frame);
+            }
+        }
+        BudgetedReads {
+            read,
+            checks,
+            deferred,
+        }
+    }
+
+    /// Drops the analyses and tiles made from a frame before `oldest`, of which nothing is kept: a
+    /// change to that one wouldn't be noticed.
+    fn drop_products_from_before(&mut self, oldest: i64) {
+        let from_before = |key: &AnalysisKey| {
+            let source_start = key
+                .face_source
+                .map(|(_, background_start)| background_start);
+            key.background_start.min(source_start.unwrap_or(i64::MAX)) < oldest
+        };
+        for (frame, kept) in &mut self.kept {
+            let record = &mut kept.record;
+            let analysis = record
+                .analysis
+                .as_ref()
+                .is_some_and(|a| from_before(&a.key));
+            let tiles = record.tiles.as_ref().is_some_and(|t| from_before(&t.key));
+            if analysis || tiles {
+                (record.analysis, record.tiles) = (None, None);
+                self.atlas.frames.remove(frame);
+                self.atlas.cut.remove(frame);
+            }
+        }
+    }
+
+    /// Drops what was kept of every frame not in `read`, and returns those frames.
+    fn forget_unread(&mut self, read: &BTreeSet<i64>) -> Vec<i64> {
+        let unread = self.kept.extract_if(.., |f, _| !read.contains(f));
+        let unread = unread.map(|(f, _)| f).collect();
+        self.atlas.frames.retain(|f, _| read.contains(f));
+        self.atlas.cut.retain(|f| read.contains(f));
+        self.atlas.freed.retain(|f| read.contains(f));
+        self.atlas.evicted.retain(|f| read.contains(f));
+        unread
+    }
+
     /// The frames a render of `number` reads under a budget of `budget` earlier
-    /// frames: the newest of `analysis_inputs`, up to twice the budget, then `ahead`,
-    /// then the oldest of `rebuild` and `unverified`, then the first of `verified`.
+    /// frames: the newest of `analysis_inputs`, up to `most_inputs`, then `ahead`,
+    /// then the oldest of `rebuild` and `unverified`, then the first of `verified`. The reads after
+    /// the analysis inputs leave room for `least_checks` of `verified`.
     fn budgeted_reads(
         rebuild: BTreeSet<i64>,
         unverified: &BTreeSet<i64>,
@@ -1710,12 +2100,12 @@ impl IncrementalRenderer {
         analysis_inputs: &BTreeSet<i64>,
         ahead: &BTreeSet<i64>,
         number: i64,
-        budget: usize,
+        (budget, most_inputs, least_checks): (usize, usize, usize),
     ) -> BudgetedReads {
         let analysis_inputs: BTreeSet<i64> = analysis_inputs
             .iter()
             .rev()
-            .take(budget.saturating_mul(2))
+            .take(most_inputs)
             .copied()
             .collect();
         let budget = budget.max(analysis_inputs.len());
@@ -1729,7 +2119,8 @@ impl IncrementalRenderer {
             .chain(rest)
             .copied()
             .filter(|&f| f != number);
-        let mut read: BTreeSet<i64> = oldest.by_ref().take(budget).collect();
+        let least_checks = (least_checks.min(verified.len())).min(budget - analysis_inputs.len());
+        let mut read: BTreeSet<i64> = oldest.by_ref().take(budget - least_checks).collect();
         let deferred = oldest.filter(|f| rebuild.contains(f)).collect();
         let room = budget - read.len();
         read.extend(verified.iter().take(room));
@@ -1750,6 +2141,25 @@ impl IncrementalRenderer {
         self.kept.retain(|f, _| frames.contains(f));
         self.atlas.frames.retain(|f, _| frames.contains(f));
         self.atlas.cut.retain(|f| frames.contains(f));
+        self.atlas.evicted.retain(|f| frames.contains(f));
+    }
+
+    /// Drops the tiles of frames that reuse an earlier one's faces when the trail got long enough
+    /// to show those on their own frame, or too short. A live source can't hand them over again.
+    fn recut_reused_faces(&mut self, plan: &RenderPlan<'_>) {
+        let own_windows = plan.reused_faces_need_windows();
+        let same = self.reused_faces_had_windows.replace(own_windows) == Some(own_windows);
+        if same || plan.live {
+            return;
+        }
+        for (frame, kept) in &mut self.kept {
+            let analysis = kept.record.analysis.as_ref();
+            if analysis.is_some_and(|found| found.key.face_source.is_some()) {
+                kept.record.tiles = None;
+                self.atlas.frames.remove(frame);
+                self.atlas.cut.remove(frame);
+            }
+        }
     }
 }
 
@@ -1774,6 +2184,13 @@ impl Analyser {
     /// the face source `key` names its grid and, if that entry isn't `stale`,
     /// its analysis. `missing` frames have no grid. Gives an analysis unless a
     /// fresh one is kept, and the swarm's tiles for a frame of `image`'s size.
+    /// Gives neither if the face models failed and `device_lost` says the
+    /// drawer's device is gone, so the draw fails too. The analysis would lack
+    /// faces, and the render on the next device would take it as kept.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call for each kind of source"
+    )]
     fn analyse<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
@@ -1782,12 +2199,21 @@ impl Analyser {
         key: AnalysisKey,
         image: Option<AnalysedImage<'_, C>>,
         missing: &BTreeSet<i64>,
+        device_lost: &dyn Fn() -> bool,
     ) -> RecordParts {
         let kept_analysis = KeptProducts::of(kept, frame, &key, plan.s.mirror).fresh_analysis();
-        let analysis = kept_analysis.is_none().then(|| Analysis {
-            key,
-            segments: self.find_segments(plan, kept, frame, &key, image, missing),
-        });
+        let analysis = if kept_analysis.is_some() {
+            None
+        } else {
+            let found = self.find_segments(plan, kept, frame, &key, image, missing, device_lost);
+            let Some(segments) = found else {
+                return RecordParts {
+                    analysis: None,
+                    tiles: None,
+                };
+            };
+            Some(Analysis { key, segments })
+        };
         let frame_size = image.map(|image| image.size());
         let segments = match &analysis {
             Some(found) => Some(&found.segments),
@@ -1799,7 +2225,9 @@ impl Analyser {
         RecordParts { analysis, tiles }
     }
 
-    /// `frame`'s segments: what moved or passed the threshold, then its faces.
+    /// `frame`'s segments: what moved or passed the threshold, then its faces. `None` if
+    /// [`crate::faces::find`] gives none for `device_lost`.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of `analyse`")]
     fn find_segments<C: Depth>(
         &mut self,
         plan: &RenderPlan<'_>,
@@ -1808,7 +2236,8 @@ impl Analyser {
         key: &AnalysisKey,
         image: Option<AnalysedImage<'_, C>>,
         missing: &BTreeSet<i64>,
-    ) -> Segmentation {
+        device_lost: &dyn Fn() -> bool,
+    ) -> Option<Segmentation> {
         let s = plan.s;
         let empty = LumaGrid::default();
         let grid = kept_grid(kept, frame).unwrap_or(&empty);
@@ -1860,12 +2289,12 @@ impl Analyser {
             } else if let AnalysedImage::Pixels(view) = image {
                 // Any other render may be exported, so it has this frame's own
                 // faces, however long they take.
-                motion
-                    .blobs
-                    .extend(crate::faces::find(view, s.faces, cells));
+                let (parts, hidden_color) = (s.faces, s.hidden_color);
+                let faces = crate::faces::find(view, parts, cells, hidden_color, device_lost)?;
+                motion.blobs.extend(faces);
             }
         }
-        motion
+        Some(motion)
     }
 
     /// Lays out the windows of `frame`, of `frame_size`, to be cut from it.
@@ -1878,14 +2307,13 @@ impl Analyser {
         frame_size: Option<(i32, i32)>,
     ) -> CutTiles {
         let s = plan.s;
-        // Reused faces need tiles here if the trail is at most `every` frames
-        // long, so it draws no earlier analysis, or if the windows of held faces would leave it
+        // Reused faces also need tiles here if the windows of held faces would leave the trail
         // before the next analysis, as a slow detection's do on a short trail.
         let next_analysis = frame + s.analysis_step.every;
         let held_windows_leaving = self
             .live_faces
             .windows_leave_before(next_analysis, plan.trail_len);
-        let include_reused_faces = plan.trail_len <= s.analysis_step.every || held_windows_leaving;
+        let include_reused_faces = plan.reused_faces_need_windows() || held_windows_leaving;
         let tiles = frame_tiles(
             motion,
             frame_size,
@@ -1911,10 +2339,15 @@ impl Analyser {
 #[derive(Default)]
 struct AtlasPlacements {
     frames: BTreeMap<i64, AtlasAllocation>,
-    /// The frames whose tiles were cut on the current drawer, placed or not.
+    /// The frames whose tiles were cut on the current drawer, with room or without it in a
+    /// full atlas. A frame that waits for the atlas to grow isn't one of them.
     cut: BTreeSet<i64>,
     /// Frames before this lost their room when the atlas was full, and aren't drawn.
     evicted_before: Option<i64>,
+    /// The frames without room since then.
+    evicted: BTreeSet<i64>,
+    /// The number of the last render.
+    last_number: i64,
     /// The last render's visible frames.
     shown: Option<ShownFrames>,
     /// Cut frames whose room went while none of their tiles was visible.
@@ -1964,13 +2397,26 @@ impl AtlasPlacements {
         })
     }
 
-    /// The windows of `pile` that render `number` draws: its visible tiles less those of
-    /// evicted frames. Notes them for [`Self::hidden_to_free`].
+    /// Frees the room of the frames before `newest` that aren't in `visible`.
+    fn free_hidden(&mut self, newest: i64, visible: &BTreeSet<i64>) {
+        let hidden = (self.frames).extract_if(..newest, |f, _| !visible.contains(f));
+        self.freed.extend(hidden.map(|(f, _)| f));
+    }
+
+    /// The windows of `pile` that render `number` draws: its visible tiles that have room in
+    /// the atlas. Notes the visible tiles of frames not evicted for [`Self::hidden_to_free`].
     fn drawn_windows<'a>(&mut self, number: i64, pile: &Pile<'a>) -> Vec<PileEntry<'a>> {
         let mut visible = pile.visible_entries().collect();
         self.remove_evicted(&mut visible);
         self.note_shown(number, &visible);
+        // The marks over the swarm take their depth from a window's place in this list.
+        visible.retain(|p| self.frames.contains_key(&p.frame));
         visible
+    }
+
+    /// Whether the last draw's pile shows a freed frame, whose windows that draw left out.
+    fn shows_freed(&self) -> bool {
+        (self.shown.as_ref()).is_some_and(|shown| !shown.visible.is_disjoint(&self.freed))
     }
 
     /// Forgets the cut of every freed frame with a tile in `visible`, so the render reads
@@ -1990,9 +2436,24 @@ impl AtlasPlacements {
             let any_evicted = visible.iter().any(|p| p.frame < first_kept);
             visible.retain(|p| p.frame >= first_kept);
             if !any_evicted {
-                self.evicted_before = None;
+                self.end_eviction();
             }
         }
+    }
+
+    /// Lets evicted frames have room again. One is read and cut again once it is visible.
+    fn end_eviction(&mut self) {
+        self.evicted_before = None;
+        self.freed.append(&mut self.evicted);
+    }
+
+    /// Starts render `number`. An eviction ends on a step back, whose pile may fit, and when an
+    /// exact render repeats a frame or is the first `after_live` ones, which share their room.
+    fn begin_render(&mut self, number: i64, exact: bool, after_live: bool) {
+        if number < self.last_number || exact && (after_live || number == self.last_number) {
+            self.end_eviction();
+        }
+        self.last_number = number;
     }
 
     /// Frees the room of every frame not in `analysed`, the frames a render analyses. A frame
@@ -2001,13 +2462,14 @@ impl AtlasPlacements {
         self.frames.retain(|f, _| analysed.contains(f));
         self.cut.retain(|f| analysed.contains(f));
         self.freed.retain(|f| analysed.contains(f));
+        self.evicted.retain(|f| analysed.contains(f));
     }
 
     /// Cuts frame `frame`'s tiles into `drawer`'s atlas with `cut_tiles`, a call of
     /// [`Drawer::cut_tiles`] or [`Drawer::cut_tiles_from_texture`]. When the atlas can't
     /// grow, hidden frames give up their room first ([`Self::hidden_to_free`]). With none
-    /// left it evicts the oldest frames, or this one if it is the oldest; a browser's growing
-    /// atlas leaves this frame out. A render that isn't `live` logs the first eviction of the
+    /// left it evicts the oldest frames, or this one if it is the oldest. While the atlas waits
+    /// for a larger texture, the frame stays uncut for a later render. A render that isn't `live` logs the first eviction of the
     /// process.
     fn cut(
         &mut self,
@@ -2023,7 +2485,9 @@ impl AtlasPlacements {
         if let Some(shown) = &mut self.shown {
             shown.cut_since.insert(frame);
         }
+        self.evicted.remove(&frame);
         if self.evicted_before.is_some_and(|kept| frame < kept) {
+            self.evicted.insert(frame);
             return;
         }
         loop {
@@ -2032,6 +2496,7 @@ impl AtlasPlacements {
                 return;
             }
             if drawer.atlas_growing() {
+                self.cut.remove(&frame);
                 return;
             }
             if let Some(hidden) = self.hidden_to_free() {
@@ -2047,9 +2512,11 @@ impl AtlasPlacements {
             let evicted = self.frames.keys().next().copied();
             let Some(oldest) = evicted.filter(|&oldest| oldest < frame) else {
                 self.evicted_before = Some(frame + 1);
+                self.evicted.insert(frame);
                 return;
             };
             self.frames.remove(&oldest);
+            self.evicted.insert(oldest);
             self.evicted_before = Some(oldest + 1);
         }
     }
@@ -2086,6 +2553,16 @@ impl<'a> KeptProducts<'a> {
         }
     }
 
+    /// What `entry` holds under whatever settings it was last made.
+    fn of_any_settings(entry: &'a KeptFrame) -> Self {
+        let KeptFrame { record, stale, .. } = entry;
+        Self {
+            analysis: record.analysis.as_ref().map(|found| &found.segments),
+            stale: *stale,
+            tiles: record.tiles.as_ref().map(|cut| cut.tiles.as_slice()),
+        }
+    }
+
     /// The analysis unless it is stale: what later work may build on.
     fn fresh_analysis(&self) -> Option<&'a Segmentation> {
         self.analysis.filter(|_| !self.stale)
@@ -2111,7 +2588,8 @@ impl<'a> KeptProducts<'a> {
 const MAX_ANALYSIS_AGE: i64 = 2;
 
 /// Returns the newest frame up to `plan`'s, at most [`MAX_ANALYSIS_AGE`] analysis steps
-/// behind, whose analysis is cached under the key its own render used, with that analysis.
+/// behind, whose analysis is kept, with that analysis. One under the current settings goes first.
+/// Without one it comes from before a setting changed, so the marks stay until the next analysis.
 /// Returns `plan`'s frame and an empty analysis when there is none. A live render from
 /// textures shows this; [`IncrementalRenderer::displayed_analysis`]
 /// looks for the analysis of `plan`'s own frame, which arrives a render later there.
@@ -2123,13 +2601,20 @@ fn newest_analysis<'a>(
     let step = s.analysis_step;
     let oldest =
         step.analysis_frame(plan.number, plan.window_start) - MAX_ANALYSIS_AGE * step.every;
-    kept.range(oldest..=plan.number)
-        .rev()
-        .find_map(|(&frame, _)| {
-            let key = analysis_key(s, frame, plan.window_start_of(frame));
-            let analysis = KeptProducts::of(kept, frame, &key, s.mirror).analysis;
+    let newest = || kept.range(oldest..=plan.number).rev();
+    let of_settings = newest().find_map(|(&frame, _)| {
+        let key = analysis_key(s, frame, plan.window_start_of(frame));
+        let analysis = KeptProducts::of(kept, frame, &key, s.mirror).analysis;
+        analysis.map(|motion| (frame, motion))
+    });
+    let of_any = || {
+        newest().find_map(|(&frame, entry)| {
+            let analysis = KeptProducts::of_any_settings(entry).analysis;
             analysis.map(|motion| (frame, motion))
         })
+    };
+    of_settings
+        .or_else(of_any)
         .unwrap_or((plan.number, &NO_SEGMENTS))
 }
 
@@ -2147,24 +2632,71 @@ fn kept_grid(kept: &BTreeMap<i64, KeptFrame>, frame: i64) -> Option<&LumaGrid> {
 }
 
 /// The pile of the `kept` tiles a swarm render of frame `number`, the last of `count`, draws
-/// from on a `width` x `height` canvas; empty for other outputs.
+/// from on a `width` x `height` canvas; empty for other outputs. With `whole_only`, an earlier
+/// frame whose background isn't all read yet has no windows in it.
 fn build_pile<'a>(
     kept: &'a BTreeMap<i64, KeptFrame>,
     s: &RenderSettings,
     count: usize,
     number: i64,
-    width: i32,
-    height: i32,
+    (width, height): (i32, i32),
+    whole_only: bool,
 ) -> Pile<'a> {
     let window_start = number - count as i64 + 1;
-    let mut pile = Pile::new(width, height, s.max_tiles);
-    if s.mode == OutputMode::Swarm {
-        for frame in analysis_frames_used(s, number, window_start) {
-            let key = analysis_key(s, frame, window_start);
-            let tiles = KeptProducts::of(kept, frame, &key, s.mirror).tiles;
-            for (index, tile) in tiles.into_iter().flatten().enumerate() {
-                pile.push(PileEntry { tile, frame, index });
-            }
+    if s.mode != OutputMode::Swarm {
+        return Pile::new(width, height, s.max_tiles);
+    }
+    let frames = analysis_frames_used(s, number, window_start);
+    pile_of(
+        kept,
+        s,
+        frames,
+        window_start,
+        (width, height),
+        |(frame, products)| !whole_only || !products.stale || *frame == number,
+    )
+}
+
+/// The pile a live swarm render from textures draws from: the windows last cut for each frame of
+/// the trail. Those from before a setting changed stay, since their frames can't be cut again. A
+/// held frame analysed off the cadence has its windows on top.
+fn live_pile<'a>(kept: &'a BTreeMap<i64, KeptFrame>, plan: &RenderPlan<'_>) -> Pile<'a> {
+    let (s, number, (width, height)) = (plan.s, plan.number, plan.canvas);
+    let mut frames = BTreeSet::from_iter(analysis_frames_used(s, number, plan.window_start));
+    if plan.to_analyse.contains(&number) {
+        frames.insert(number);
+    }
+    let products = frames
+        .into_iter()
+        .filter_map(|frame| Some((frame, KeptProducts::of_any_settings(kept.get(&frame)?))));
+    pile_of_products(products, (width, height), s.max_tiles)
+}
+
+/// The pile of `frames`, oldest first, of those that `shown` takes.
+fn pile_of<'a>(
+    kept: &'a BTreeMap<i64, KeptFrame>,
+    s: &RenderSettings,
+    frames: impl Iterator<Item = i64>,
+    window_start: i64,
+    canvas: (i32, i32),
+    shown: impl Fn(&(i64, KeptProducts<'a>)) -> bool,
+) -> Pile<'a> {
+    let products = frames.map(|frame| {
+        let key = analysis_key(s, frame, window_start);
+        (frame, KeptProducts::of(kept, frame, &key, s.mirror))
+    });
+    pile_of_products(products.filter(shown), canvas, s.max_tiles)
+}
+
+fn pile_of_products<'a>(
+    products: impl Iterator<Item = (i64, KeptProducts<'a>)>,
+    (width, height): (i32, i32),
+    max_tiles: i32,
+) -> Pile<'a> {
+    let mut pile = Pile::new(width, height, max_tiles);
+    for (frame, products) in products {
+        for (index, tile) in products.tiles.into_iter().flatten().enumerate() {
+            pile.push(PileEntry { tile, frame, index });
         }
     }
     pile
@@ -2180,15 +2712,7 @@ fn analysis_key(s: &RenderSettings, frame: i64, window_start: i64) -> AnalysisKe
         oldest.min(frame).max(window_start)
     };
     AnalysisKey {
-        detection: DetectionSettings {
-            detection_mode: s.detection_mode,
-            motion: s.motion,
-            background_frames: s.background_frames,
-            every: s.analysis_step.every,
-            faces_every: s.analysis_step.faces_every,
-            threshold: s.threshold,
-            faces: s.faces,
-        },
+        detection: DetectionSettings::new(s),
         background_start: background_start(frame),
         face_source: Some(face_source_frame(s, frame, window_start))
             .filter(|&source| source != frame)
@@ -2372,6 +2896,32 @@ mod tests {
             .collect()
     }
 
+    /// A grey frame with bright `rects` of x, y, width and height.
+    fn bright(rects: &[[i32; 4]]) -> Vec<Argb<u8>> {
+        let inside = |i: i32| {
+            rects
+                .iter()
+                .any(|&[x, y, w, h]| (x..x + w).contains(&(i % W)) && (y..y + h).contains(&(i / W)))
+        };
+        let level = |i| if inside(i) { 240 } else { 70 };
+        (0..W * H)
+            .map(|i| Argb {
+                alpha: 255,
+                red: level(i),
+                green: level(i),
+                blue: level(i),
+            })
+            .collect()
+    }
+
+    /// Settings under which each rect of a [`bright`] frame becomes one window.
+    fn bright_windows() -> RenderSettings {
+        RenderSettings {
+            detection_mode: DetectionMode::Threshold,
+            ..swarm_settings()
+        }
+    }
+
     /// An instance that draws on the process's device, once it has opened.
     fn renderer() -> IncrementalRenderer {
         gpu::status().expect("an adapter: CI has lavapipe, WARP or Metal");
@@ -2439,6 +2989,25 @@ mod tests {
         fn held(&self) -> usize {
             1
         }
+    }
+
+    /// A live render from textures trims what it keeps with nothing else in between. Its windows
+    /// can't be cut again, so they outlive a shorter Background.
+    #[test]
+    fn trimming_keeps_tiles_of_kept_frames() {
+        let _lock = gpu_test_lock();
+        let s = RenderSettings {
+            background_frames: 6,
+            ..swarm_settings()
+        };
+        let frames = crossing();
+        let last = frames.len() - 1;
+        let mut state = renderer();
+        render_budgeted(&mut state, &s, &frames, last, frames.len());
+        let newest = last as i64;
+        state.retain_frames(newest - 2..=newest);
+        let has_tiles = |f: i64| state.kept[&f].record.tiles.is_some();
+        assert!((newest - 2..=newest).all(has_tiles));
     }
 
     /// A stream that dropped frames reads only what it renders, and the first check after it
@@ -2912,7 +3481,7 @@ mod tests {
 
         /// Live renders from a texture on a hardware adapter's device the test shares, as the
         /// preview gives them, of frames of `size`.
-        struct TextureRenders {
+        pub(super) struct TextureRenders {
             gpu: vfx_core::Gpu,
             input: vfx_core::Frame,
             output: vfx_core::Frame,
@@ -2923,7 +3492,7 @@ mod tests {
         }
 
         impl TextureRenders {
-            fn new(size: (i32, i32)) -> Self {
+            pub(super) fn new(size: (i32, i32)) -> Self {
                 let request = vfx_core::device::DeviceRequest::from_env();
                 let gpu = vfx_core::device::open(&request).expect("a GPU device");
                 assert_ne!(gpu.device.adapter_info().device_type, wgpu::DeviceType::Cpu);
@@ -2946,18 +3515,28 @@ mod tests {
             }
 
             /// Starts the source over: the next frame rendered is frame 0 again.
-            fn restart(&mut self) {
+            pub(super) fn restart(&mut self) {
                 self.history = vfx_core::cpu::History::default();
                 self.history.resize(self.size.0, self.size.1);
             }
 
             /// Renders `frame` as the next one under `s`, or the last one again when `None`.
-            fn render(
+            pub(super) fn render(
                 &mut self,
                 state: &mut IncrementalRenderer,
                 s: &RenderSettings,
                 frame: Option<&[Argb<u8>]>,
             ) {
+                self.try_render(state, s, frame).expect("a render");
+            }
+
+            /// Like [`Self::render`], but it returns the render's error.
+            pub(super) fn try_render(
+                &mut self,
+                state: &mut IncrementalRenderer,
+                s: &RenderSettings,
+                frame: Option<&[Argb<u8>]>,
+            ) -> Result<(), RenderError> {
                 if let Some(pixels) = frame {
                     let before = crate::previous_frames_needed(s) as usize;
                     self.history
@@ -2981,8 +3560,7 @@ mod tests {
                 };
                 let (w, h) = self.size;
                 let view = &mut ViewMut::from_pixels(&mut self.canvas, w, h);
-                (state.render(s, Some(texture), &mut self.history, count, number, view))
-                    .expect("a render");
+                state.render(s, Some(texture), &mut self.history, count, number, view)
             }
         }
 
@@ -2992,6 +3570,69 @@ mod tests {
             inputs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        /// The windows cut before the face models finish loading are still up in the render after.
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn loaded_models_keep_windows() {
+            let _lock = lock_with_models();
+            let mut renders = TextureRenders::new((W, H));
+            let mut state = IncrementalRenderer {
+                simulate_models_loading: true,
+                ..IncrementalRenderer::default()
+            };
+            let s = RenderSettings {
+                trail_frames: 60,
+                ..with_faces(ALL_PARTS)
+            };
+            for (n, frame) in crossing().iter().enumerate() {
+                state.simulate_models_loading = n < 7;
+                renders.render(&mut state, &s, Some(frame));
+                let count = renders.history.len();
+                let number = renders.history.frame_number();
+                let plan = RenderPlan::new(&s, &renders.history, count, number, (W, H));
+                let pile = live_pile(&state.kept, &plan);
+                let shown = BTreeSet::from_iter(pile.visible_entries().map(|p| p.frame));
+                let stayed = shown.range(..7).count();
+                assert!(n != 7 || stayed > 1, "render {n} shows frames {shown:?}");
+            }
+        }
+
+        /// A control moved while the picture holds still: the older windows stay, and the held
+        /// frame gets its own under the new value.
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn held_picture_keeps_older_windows() {
+            let _lock = gpu_test_lock();
+            let mut renders = TextureRenders::new((W, H));
+            let mut state = IncrementalRenderer::default();
+            let before = swarm_settings();
+            let frames = crossing();
+            for held in [6, 7] {
+                state.clear_history();
+                renders.restart();
+                for frame in &frames[..held] {
+                    renders.render(&mut state, &before, Some(frame));
+                }
+                let mut after = before;
+                after.motion.sensitivity += 5.0;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    renders.render(&mut state, &after, None);
+                    if !state.report().incomplete {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "the held frame never settled");
+                }
+                let (count, number) = (renders.history.len(), renders.history.frame_number());
+                let mut plan = RenderPlan::new(&after, &renders.history, count, number, (W, H));
+                assert!(state.shows_settings(&plan, number), "{held} frames");
+                plan.to_analyse.insert(number);
+                let pile = live_pile(&state.kept, &plan);
+                let shown = BTreeSet::from_iter(pile.visible_entries().map(|p| p.frame));
+                assert!(shown.len() > 1, "{held} frames: only {shown:?}");
+            }
         }
 
         /// A held frame that reuses the frame before's faces, after a change those faces'
@@ -4182,6 +4823,43 @@ mod tests {
             );
         }
 
+        /// A render that lost its device while the face models failed on it, then the same
+        /// render on the next device.
+        #[test]
+        fn loss_drops_failed_face_answer() {
+            const N: usize = 8;
+            let _lock = lock_with_models();
+            let slot_context = gpu::unshared_slot_context();
+            let first = gpu::wait_for_context(slot_context);
+            let frames = crossing();
+            let mut state = IncrementalRenderer {
+                test_slot_context: Some(slot_context),
+                test_next_device_wait: Some(Duration::ZERO),
+                ..Default::default()
+            };
+            let mut source = Frames(&frames[..N]);
+            face_detection_calls_in(&mut state, &mut source, N, N as i64 - 1);
+
+            first.device.destroy();
+            crate::faces::FAILED_FINDS.set(1);
+            let clip = &frames[..=N];
+            let s = with_faces(ALL_PARTS);
+            let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+            let view = &mut ViewMut::from_pixels(&mut out, W, H);
+            let lost = state.render_frame(&s, &mut Frames(clip), clip.len(), N as i64, view);
+            assert_eq!(
+                crate::faces::FAILED_FINDS.take(),
+                0,
+                "no face was looked for"
+            );
+            assert!(matches!(lost, Err(RenderError::DeviceLost)), "{lost:?}");
+
+            drop(first);
+            gpu::wait_for_context(slot_context);
+            let calls = face_detection_calls_in(&mut state, &mut Frames(clip), N + 1, N as i64);
+            assert_eq!(calls, 1, "the failed answer was kept");
+        }
+
         #[test]
         fn lost_device_refuses_drawer() {
             let _lock = gpu_test_lock();
@@ -4640,9 +5318,14 @@ mod tests {
         frames: &'a [Vec<Argb<u8>>],
         fixed: bool,
         budget: Option<usize>,
+        exported: bool,
     }
 
     impl FrameSource for Steps<'_> {
+        fn may_be_exported(&self) -> bool {
+            self.exported
+        }
+
         fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
             f(Some(Image::U8(View::from_pixels(
                 &self.frames[index],
@@ -4676,6 +5359,7 @@ mod tests {
                 frames: clip,
                 fixed,
                 budget,
+                exported: false,
             };
             let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
             let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
@@ -4700,6 +5384,413 @@ mod tests {
         differing
     }
 
+    /// An export past the memory limit whose renders come too far apart to be a stream, so each
+    /// one checks earlier frames.
+    mod slow_export {
+        use super::*;
+
+        const BUDGET: usize = 8;
+
+        fn settings() -> RenderSettings {
+            RenderSettings {
+                background_frames: 2,
+                trail_frames: 24,
+                ..swarm_settings()
+            }
+        }
+
+        /// A small square that moves on every frame, so each has a window of its own.
+        fn moving_square(count: usize) -> Vec<Vec<Argb<u8>>> {
+            let grey = |level| Argb {
+                alpha: 255,
+                red: level,
+                green: level,
+                blue: level,
+            };
+            let mut frames = vec![vec![grey(20); (W * H) as usize]; count];
+            for (f, pixels) in frames.iter_mut().enumerate() {
+                let (left, top) = (f * 5 % (W as usize - 12), f * 3 % (H as usize - 12));
+                for row in pixels.chunks_mut(W as usize).skip(top).take(10) {
+                    row[left..left + 10].fill(grey(230));
+                }
+            }
+            frames
+        }
+
+        fn render_from(
+            state: &mut IncrementalRenderer,
+            frames: &[Vec<Argb<u8>>],
+            n: usize,
+            fixed: bool,
+            budget: Option<usize>,
+        ) -> Vec<Argb<u8>> {
+            let s = settings();
+            let needed = crate::previous_frames_needed(&s) as usize;
+            let clip = &frames[n.saturating_sub(needed)..=n];
+            let mut source = Steps {
+                frames: clip,
+                fixed,
+                budget,
+                exported: true,
+            };
+            render_source(state, &mut source, clip.len(), n)
+        }
+
+        fn render_source(
+            state: &mut IncrementalRenderer,
+            source: &mut dyn FrameSource,
+            count: usize,
+            n: usize,
+        ) -> Vec<Argb<u8>> {
+            let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+            let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+            state
+                .render_frame(&settings(), source, count, n as i64, out)
+                .unwrap();
+            pixels
+        }
+
+        fn slow(
+            state: &mut IncrementalRenderer,
+            frames: &[Vec<Argb<u8>>],
+            n: usize,
+        ) -> Vec<Argb<u8>> {
+            render_from(state, frames, n, false, Some(BUDGET))
+        }
+
+        fn fresh(frames: &[Vec<Argb<u8>>], n: usize) -> Vec<Argb<u8>> {
+            render_from(&mut renderer(), frames, n, false, None)
+        }
+
+        /// The renders of `order` that differ from a fresh one.
+        fn differing(order: impl IntoIterator<Item = usize>) -> Vec<usize> {
+            let frames = moving_square(60);
+            let mut state = renderer();
+            order
+                .into_iter()
+                .filter(|&n| slow(&mut state, &frames, n) != fresh(&frames, n))
+                .collect()
+        }
+
+        #[test]
+        fn keeps_trail() {
+            let _lock = gpu_test_lock();
+            assert_eq!(differing(0..45), Vec::<usize>::new());
+        }
+
+        #[test]
+        fn swapped_pairs_keep_trail() {
+            let _lock = gpu_test_lock();
+            let order = (0..30).chain([31, 30, 32, 34, 33, 35, 36]);
+            assert_eq!(differing(order), Vec::<usize>::new());
+        }
+
+        /// From mid clip the trail fills up over the first renders.
+        #[test]
+        fn trail_fills_from_in_point() {
+            let _lock = gpu_test_lock();
+            let differing = differing(30..50);
+            assert!(differing.iter().all(|&n| n < 36), "{differing:?}");
+        }
+
+        /// The slow run checks a few frames, and the stream after it reads others, where it finds the
+        /// edit. Everything moving is gone, so any window is an old one.
+        #[test]
+        fn stream_render_drops_kept_windows() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..=40 {
+                slow(&mut state, &frames, n);
+            }
+            let still = frames[0].clone();
+            frames.fill(still);
+            let streamed = render_from(&mut state, &frames, 41, true, Some(BUDGET));
+            assert!(streamed == fresh(&frames, 41));
+        }
+
+        /// Frame 3 is no analysis's input, so forgetting it leaves the windows of frame 4.
+        #[test]
+        fn edit_keeps_windows_beside_skipped_frame() {
+            let _lock = gpu_test_lock();
+            let s = RenderSettings {
+                analysis_step: AnalysisStep {
+                    every: 2,
+                    faces_every: 2,
+                },
+                ..settings()
+            };
+            let render = |state: &mut IncrementalRenderer, frames: &[Vec<Argb<u8>>], n: usize| {
+                let mut source = Steps {
+                    frames: &frames[..=n],
+                    fixed: false,
+                    budget: Some(BUDGET),
+                    exported: true,
+                };
+                let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+                let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+                state
+                    .render_frame(&s, &mut source, n + 1, n as i64, out)
+                    .unwrap();
+                pixels
+            };
+            let mut frames = moving_square(12);
+            let mut state = renderer();
+            for n in 0..=3 {
+                render(&mut state, &frames, n);
+            }
+            frames.reverse();
+            let edited = render(&mut state, &frames, 5);
+            assert!(edited == render(&mut renderer(), &frames, 5));
+        }
+
+        /// The trail still fills up from the In point, and takes all reads, when everything moving
+        /// goes.
+        #[test]
+        fn filling_trail_notices_edit() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 30..33 {
+                slow(&mut state, &frames, n);
+            }
+            let still = frames[0].clone();
+            frames.fill(still);
+            assert!(slow(&mut state, &frames, 33) == fresh(&frames, 33));
+        }
+
+        /// Everything moving is gone after the edit, so any window is an old one.
+        #[test]
+        fn edit_drops_kept_windows() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..40 {
+                slow(&mut state, &frames, n);
+            }
+            let still = frames[0].clone();
+            frames.fill(still);
+            assert!(slow(&mut state, &frames, 40) == fresh(&frames, 40));
+        }
+
+        /// An edit to one frame that the checks reach last. Its old window shows until then.
+        #[test]
+        fn edit_to_old_frame_shows_late() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..40 {
+                slow(&mut state, &frames, n);
+            }
+            frames[25] = frames[0].clone();
+            let matches: Vec<bool> = (40..50)
+                .map(|n| slow(&mut state, &frames, n) == fresh(&frames, n))
+                .collect();
+            assert_eq!(matches.iter().position(|&same| same), Some(4));
+            assert!(matches[4..].iter().all(|&same| same), "{matches:?}");
+        }
+
+        /// [`Steps`] that can't hand over the frame at one index.
+        struct LosingSteps<'a>(Steps<'a>, usize);
+
+        impl FrameSource for LosingSteps<'_> {
+            fn may_be_exported(&self) -> bool {
+                self.0.may_be_exported()
+            }
+
+            fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
+                match index == self.1 {
+                    true => f(None),
+                    false => self.0.with_frame(index, f),
+                }
+            }
+
+            fn fixed(&self) -> bool {
+                self.0.fixed()
+            }
+
+            fn fetch_budget(&self) -> Option<usize> {
+                self.0.fetch_budget()
+            }
+        }
+
+        /// The frame that a stream's render lacks comes back for the next try.
+        #[test]
+        fn frame_after_failed_read_has_windows() {
+            let _lock = gpu_test_lock();
+            let frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..10 {
+                render_from(&mut state, &frames, n, n > 0, Some(60));
+            }
+            let steps = Steps {
+                frames: &frames[..=10],
+                fixed: true,
+                budget: Some(60),
+                exported: true,
+            };
+            render_source(&mut state, &mut LosingSteps(steps, 10), 11, 10);
+            let retried = render_from(&mut state, &frames, 10, true, Some(60));
+            assert!(retried == fresh(&frames, 10));
+        }
+
+        /// Renders 27 and 28, one of them, `loses`, without a frame it reads. After an edit to an
+        /// old frame, render 29 has to start over, as a new instance does.
+        fn assert_lost_frame_ends_run(loses: usize) {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            let needed = crate::previous_frames_needed(&settings()) as usize;
+            for n in [27_usize, 28] {
+                let clip = &frames[n.saturating_sub(needed)..=n];
+                let steps = Steps {
+                    frames: clip,
+                    fixed: false,
+                    budget: Some(BUDGET),
+                    exported: true,
+                };
+                let lost = if n == loses {
+                    clip.len() - 3
+                } else {
+                    usize::MAX
+                };
+                let mut source = LosingSteps(steps, lost);
+                render_source(&mut state, &mut source, clip.len(), n);
+            }
+            frames[12] = frames[0].clone();
+            let kept_nothing = slow(&mut renderer(), &frames, 29);
+            assert!(slow(&mut state, &frames, 29) == kept_nothing);
+        }
+
+        #[test]
+        fn lost_frame_starts_no_run() {
+            assert_lost_frame_ends_run(27);
+        }
+
+        #[test]
+        fn lost_frame_ends_run() {
+            assert_lost_frame_ends_run(28);
+        }
+
+        /// Some renders come soon enough to be a stream, which checks nothing.
+        #[test]
+        fn stream_renders_keep_trail() {
+            let _lock = gpu_test_lock();
+            let frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..45 {
+                let fixed = [3, 4].contains(&(n % 5));
+                let pixels = render_from(&mut state, &frames, n, fixed, Some(BUDGET));
+                assert!(pixels == fresh(&frames, n), "at {n}");
+            }
+        }
+
+        /// The next export goes on where the last one ended, after an edit to a frame that its
+        /// first checks don't reach.
+        #[test]
+        fn pause_ends_run() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut state = renderer();
+            for n in 0..40 {
+                slow(&mut state, &frames, n);
+            }
+            frames[25] = frames[0].clone();
+            let (_, ended) = state.slow_run.last.as_mut().expect("a render succeeded");
+            *ended -= SlowRun::MAX_GAP;
+            let kept_nothing = slow(&mut renderer(), &frames, 40);
+            assert!(slow(&mut state, &frames, 40) == kept_nothing);
+        }
+
+        /// After playback and a pause, the first renders show only what they read.
+        #[test]
+        fn starts_from_nothing_kept() {
+            let _lock = gpu_test_lock();
+            let mut frames = moving_square(60);
+            let mut played = renderer();
+            for n in 0..=30 {
+                render_from(&mut played, &frames, n, n > 0, Some(BUDGET));
+            }
+            frames[15] = frames[0].clone();
+            let mut new = renderer();
+            for n in [31, 32] {
+                let kept_nothing = slow(&mut new, &frames, n);
+                assert!(slow(&mut played, &frames, n) == kept_nothing, "at {n}");
+            }
+        }
+    }
+
+    /// Overlay analyses its frame again after the edit, and cuts no tiles for it.
+    #[test]
+    fn overlay_analysis_drops_old_tiles() {
+        let _lock = gpu_test_lock();
+        let swarm = RenderSettings {
+            background_frames: 2,
+            ..swarm_settings()
+        };
+        let overlay = RenderSettings {
+            mode: OutputMode::Overlay,
+            ..swarm
+        };
+        let mut frames = crossing();
+        let (last, budget) = (frames.len() - 1, frames.len());
+        let mut state = renderer();
+        render_budgeted(&mut state, &swarm, &frames, last, budget);
+        render_budgeted(&mut state, &overlay, &frames, last, budget);
+        // Nothing moves in the last frame now.
+        let still = frames[last].clone();
+        frames[last - 2..last].fill(still);
+        render_budgeted(&mut state, &overlay, &frames, last, budget);
+        let kept = render_budgeted(&mut state, &swarm, &frames, last, budget).pixels;
+        let fresh = render_budgeted(&mut renderer(), &swarm, &frames, last, budget).pixels;
+        assert!(kept == fresh);
+    }
+
+    /// The matte reads less of the clip than Swarm. A frame it doesn't read is edited, and the
+    /// render after it, which trusts the check, shows windows made from that frame.
+    #[test]
+    fn matte_check_drops_unread_products() {
+        let _lock = gpu_test_lock();
+        let swarm = RenderSettings {
+            background_frames: 1,
+            ..swarm_settings()
+        };
+        let matte = RenderSettings {
+            mode: OutputMode::Matte,
+            ..swarm
+        };
+        let mut frames = crossing();
+        let last = frames.len() - 1;
+        let render = |state: &mut IncrementalRenderer,
+                      s: &RenderSettings,
+                      clip: &[Vec<Argb<u8>>],
+                      fixed: bool| {
+            let n = clip.len() - 1;
+            let needed = crate::previous_frames_needed(s) as usize;
+            let clip = &clip[n.saturating_sub(needed)..];
+            let mut source = Steps {
+                frames: clip,
+                fixed,
+                budget: Some(clip.len()),
+                exported: true,
+            };
+            let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+            let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+            state
+                .render_frame(s, &mut source, clip.len(), n as i64, out)
+                .unwrap();
+            pixels
+        };
+        let mut state = renderer();
+        render(&mut state, &swarm, &frames[..last], false);
+        // Nothing moves in frame `last - 2` now. The matte of `last - 1` reads that one, but not
+        // its background.
+        frames[last - 3] = frames[last - 2].clone();
+        render(&mut state, &matte, &frames[..last], false);
+        let trusting = render(&mut state, &swarm, &frames, true);
+        assert!(trusting == render(&mut renderer(), &swarm, &frames, false));
+    }
+
     /// Renders of a stream, after a settled pause, an edit to earlier frames
     /// and the stream's first render, until its frames match fresh renders and
     /// keep matching.
@@ -4721,6 +5812,7 @@ mod tests {
                 frames: clip,
                 fixed,
                 budget,
+                exported: false,
             };
             let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
             let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
@@ -4850,6 +5942,131 @@ mod tests {
         assert!(!state.atlas.cut.contains(&7), "the faulted frame stays cut");
         render(&mut state, &frames, 7);
         assert!(state.atlas.frames.contains_key(&7), "frame 7 has no tiles");
+    }
+
+    /// A texture the GPU refuses fails one render, and the renders after it make it again.
+    mod refused_texture {
+        use super::*;
+
+        /// Renders frame `n` of [`crossing`] with settings `s`.
+        fn try_render(
+            state: &mut IncrementalRenderer,
+            s: &RenderSettings,
+            n: usize,
+        ) -> Result<Vec<Argb<u8>>, RenderError> {
+            let frames = crossing();
+            let mut out = vec![Argb::default(); (W * H) as usize];
+            let view = &mut ViewMut::from_pixels(&mut out, W, H);
+            state.render_frame(s, &mut Frames(&frames[..=n]), n + 1, n as i64, view)?;
+            Ok(out)
+        }
+
+        /// Refuses each of `labels` in turn in frame 7, and compares the frames after it with a
+        /// renderer the GPU refused nothing.
+        fn recovers(s: &RenderSettings, labels: &[&'static str]) {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = unshared_device();
+            for label in labels {
+                let mut state = on_device(slot_context, &dev);
+                let mut other = on_device(slot_context, &dev);
+                for n in 0..7 {
+                    try_render(&mut state, s, n).expect("a render");
+                }
+                state.drawer.as_mut().unwrap().refuse_texture(label);
+                let refused = try_render(&mut state, s, 7);
+                assert!(refused.is_err(), "{label} wasn't made");
+                for n in 7..14 {
+                    let expected = try_render(&mut other, s, n).expect("a render");
+                    let drawn = try_render(&mut state, s, n);
+                    let drawn = drawn.unwrap_or_else(|e| panic!("{label}, frame {n}: {e}"));
+                    assert!(drawn == expected, "{label}, frame {n} differs");
+                }
+            }
+        }
+
+        #[test]
+        fn swarm_recovers() {
+            let s = RenderSettings {
+                swarm_background: SwarmBackground::Source,
+                ..swarm_settings()
+            };
+            recovers(
+                &s,
+                &[
+                    "segcam swarm pass composed",
+                    "segcam swarm pass depth_buffer",
+                    "segcam swarm pass packed",
+                    "segcam swarm pass frame",
+                    "segcam tile cut frame",
+                ],
+            );
+        }
+
+        #[test]
+        fn matte_recovers() {
+            let s = RenderSettings {
+                mode: OutputMode::Matte,
+                ..swarm_settings()
+            };
+            recovers(&s, &["segcam motion mask", "segcam motion mask samples"]);
+        }
+
+        #[test]
+        fn first_atlas_recovers() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = unshared_device();
+            let mut state = on_device(slot_context, &dev);
+            state.drawer.as_mut().unwrap().refuse_atlas();
+            let s = swarm_settings();
+            assert!(try_render(&mut state, &s, 7).is_err(), "nothing used it");
+            for n in 7..14 {
+                try_render(&mut state, &s, n).unwrap_or_else(|e| panic!("frame {n}: {e}"));
+            }
+        }
+
+        /// A live render copies a frame it analyses for its tiles, and a frame between analyses
+        /// for the backdrop. Either copy is refused.
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn frame_copy_recovers() {
+            let _lock = gpu_test_lock();
+            let mut renders = texture_faces::TextureRenders::new((W, H));
+            let s = RenderSettings {
+                swarm_background: SwarmBackground::Source,
+                analysis_step: AnalysisStep {
+                    every: 2,
+                    ..AnalysisStep::EVERY_FRAME
+                },
+                ..swarm_settings()
+            };
+            let frames = crossing();
+            for refused in [1, 2] {
+                let mut state = IncrementalRenderer::default();
+                renders.restart();
+                for (n, frame) in frames.iter().enumerate() {
+                    if n == refused {
+                        let analysed = state.analysed_frames.as_mut().expect("a texture render");
+                        analysed.drop_textures();
+                        analysed.refuse_next_copy();
+                    }
+                    let rendered = renders.try_render(&mut state, &s, Some(frame));
+                    assert_eq!(rendered.is_err(), n == refused, "frame {n}: {rendered:?}");
+                }
+            }
+        }
+
+        /// A clip that stops after a failed render still gives its atlas to another one.
+        #[test]
+        fn failed_render_ends() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = unshared_device();
+            let mut state = on_device(slot_context, &dev);
+            let frames = crossing();
+            render(&mut state, &frames, 6);
+            assert!(render_faulting(&mut state, &dev, &frames, 7).is_err());
+            let drawer = state.drawer.as_ref().unwrap();
+            assert!(!drawer.rendering(), "the render never ended");
+        }
     }
 
     /// Renders `crossing()` on the GPU while frame 7's readback times out. Returns frame 7's
@@ -5040,6 +6257,66 @@ mod tests {
         assert!(dev.lost().is_none(), "the device was lost");
     }
 
+    /// A held picture whose tiles wait for an atlas that grows between renders, as a browser's
+    /// does.
+    mod growing_atlas {
+        use super::*;
+
+        const WINDOW: [i32; 4] = [40, 30, 40, 30];
+
+        #[test]
+        fn held_pixels_stay_incomplete() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let mut state = on_device(slot_context, &dev);
+            let frames = [bright(&[WINDOW])];
+            let render = |state: &mut IncrementalRenderer| {
+                let mut source = OnlyNewestFrame {
+                    frames: &frames,
+                    reads: 0,
+                };
+                let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+                let view = &mut ViewMut::from_pixels(&mut out, W, H);
+                (state.render_frame(&bright_windows(), &mut source, 1, 0, view)).unwrap();
+            };
+            state.drawer.as_mut().unwrap().start_atlas_growth();
+            render(&mut state);
+            assert!(state.atlas.frames.is_empty(), "the full atlas took a tile");
+            assert!(state.report().incomplete, "the picture settled");
+            state.drawer.as_mut().unwrap().finish_atlas_growth();
+            render(&mut state);
+            assert!(state.atlas.frames.contains_key(&0), "the window is missing");
+            assert!(!state.report().incomplete, "the picture never settles");
+        }
+
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn held_texture_stays_incomplete() {
+            let _lock = gpu_test_lock();
+            let mut renders = texture_faces::TextureRenders::new((W, H));
+            let mut state = IncrementalRenderer::default();
+            let s = bright_windows();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            renders.render(&mut state, &s, Some(&bright(&[])));
+            state.drawer.as_mut().unwrap().start_atlas_growth();
+            renders.render(&mut state, &s, Some(&bright(&[WINDOW])));
+            let analysed = |state: &IncrementalRenderer| {
+                (state.kept.get(&1)).is_some_and(|kept| kept.record.tiles.is_some())
+            };
+            while !analysed(&state) {
+                assert!(Instant::now() < deadline, "frame 1 was never analysed");
+                renders.render(&mut state, &s, None);
+            }
+            assert!(state.report().incomplete, "the picture settled");
+            state.drawer.as_mut().unwrap().finish_atlas_growth();
+            while state.report().incomplete {
+                assert!(Instant::now() < deadline, "the picture never settles");
+                renders.render(&mut state, &s, None);
+            }
+            assert!(state.atlas.frames.contains_key(&1), "the window is missing");
+        }
+    }
+
     /// Frames whose tiles are all buried give up their atlas room first.
     mod hidden_frames {
         use super::*;
@@ -5102,6 +6379,160 @@ mod tests {
                 small.atlas.evicted_before, None,
                 "a visible frame lost its room"
             );
+        }
+
+        /// Frames 0 to 9 with a square of 60, then 10 to 13 with one of 12.
+        fn shrinking() -> Vec<Vec<Argb<u8>>> {
+            let square = |n: i32| if n < 10 { 60 } else { 12 };
+            let rect = |n: i32| [6 + n * 7, 4 + n % 2 * 20, square(n), square(n)];
+            (0..14).map(|n| bright(&[rect(n)])).collect()
+        }
+
+        /// A small atlas is full at the end of the clip. Earlier in it the pile fits.
+        #[test]
+        fn seek_back_after_eviction_draws_windows() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let (frames, s) = (crossing(), swarm_settings());
+            let mut small = small_atlas(slot_context, &dev, 2);
+            render_budgeted(&mut small, &s, &frames, 13, frames.len());
+            assert!(small.report().atlas_full, "the atlas isn't too small");
+            let n = 2;
+            let drawn = render_budgeted(&mut small, &s, &frames, n, frames.len()).pixels;
+            let expected = render_budgeted(&mut renderer(), &s, &frames, n, frames.len()).pixels;
+            assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+            assert!(!small.report().atlas_full);
+        }
+
+        /// Playback that dropped a frame ran out of room. The paused frame after it, and an
+        /// export, draw the windows it left out.
+        #[test]
+        fn exact_render_restores_evicted_windows() {
+            let _lock = gpu_test_lock();
+            let (slot_context, _) = test_device();
+            let frames = crossing();
+            let (s, n) = (swarm_settings(), frames.len() - 1);
+            let mut state = renderer_in(slot_context);
+            let expected = render_budgeted(&mut state, &s, &frames, n, frames.len()).pixels;
+            state.source_is_live = true;
+            state.atlas.evicted_before = Some(n as i64);
+            state.atlas.evicted = (state.atlas.frames)
+                .extract_if(..n as i64, |_, _| true)
+                .map(|(f, _)| f)
+                .collect();
+            let drawn = render_budgeted(&mut state, &s, &frames, n, frames.len()).pixels;
+            assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+        }
+
+        /// The large windows evicted in the cold render aren't among those it draws, but a step
+        /// back shows them.
+        #[test]
+        fn step_back_draws_evicted_windows() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let frames = shrinking();
+            let s = RenderSettings {
+                max_tiles: 3,
+                ..swarm_settings()
+            };
+            let mut small = small_atlas(slot_context, &dev, 4);
+            for n in [13, 11, 10, 9] {
+                let drawn = render_budgeted(&mut small, &s, &frames, n, frames.len()).pixels;
+                if small.report().atlas_full {
+                    continue;
+                }
+                let expected =
+                    render_budgeted(&mut renderer(), &s, &frames, n, frames.len()).pixels;
+                assert!(
+                    within_gpu_bound(&drawn, &expected),
+                    "frame {n} lost windows"
+                );
+            }
+        }
+
+        /// The GPU refused a growth before, and has the room by the time the windows need it.
+        #[test]
+        fn exact_render_forgets_refused_growth() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let (frames, s) = (crossing(), swarm_settings());
+            let mut kept = small_atlas(slot_context, &dev, 64);
+            render_budgeted(&mut kept, &s, &frames, 1, frames.len());
+            kept.drawer
+                .as_mut()
+                .expect("a drawer")
+                .refuse_atlas_growth();
+            let drawn = render_budgeted(&mut kept, &s, &frames, 13, frames.len()).pixels;
+            let expected = render_budgeted(&mut renderer(), &s, &frames, 13, frames.len()).pixels;
+            assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+            assert!(!kept.report().atlas_full);
+        }
+
+        /// The frames of a host that renders many at once.
+        struct BesideOthers<'a>(&'a [Vec<Argb<u8>>]);
+
+        impl FrameSource for BesideOthers<'_> {
+            fn with_frame(&mut self, index: usize, f: &mut dyn FnMut(Option<Image<'_>>)) {
+                let pixels = self.0.get(index);
+                f(pixels.map(|p| Image::U8(View::from_pixels(p, W, H))));
+            }
+
+            fn many_at_once(&self) -> bool {
+                true
+            }
+        }
+
+        /// A cold render frees the frames that newer ones push out of the pile. A step back shows
+        /// them again.
+        #[test]
+        fn cold_render_frees_buried_frames() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let (frames, s) = (crossing(), two_tiles());
+            let render = |state: &mut IncrementalRenderer, n: usize| {
+                let mut pixels = vec![Argb::default(); (W * H) as usize];
+                let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+                let mut source = BesideOthers(&frames[..=n]);
+                (state.render_frame(&s, &mut source, n + 1, n as i64, out)).unwrap();
+                pixels
+            };
+            let mut state = small_atlas(slot_context, &dev, 64);
+            render(&mut state, 13);
+            let held = state.atlas.frames.len();
+            assert!(held <= 2, "{held} frames hold tiles, 2 windows show");
+            assert!(state.atlas.freed.len() > 2);
+            for n in [12, 10] {
+                let fresh = render(&mut renderer(), n);
+                assert!(
+                    within_gpu_bound(&render(&mut state, n), &fresh),
+                    "frame {n}"
+                );
+            }
+        }
+
+        /// More renders at once than the card holds tiles for.
+        #[test]
+        fn concurrent_exact_renders_keep_windows() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let (frames, s) = (crossing(), swarm_settings());
+            let expected = render_budgeted(&mut renderer(), &s, &frames, 13, frames.len()).pixels;
+            let budget = dev.swarm.tile_budget();
+            budget.gate().set_limit(budget.held() + 12 * 64 * 64 * 4);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        let mut state = small_atlas(slot_context, &dev, 64);
+                        let mut drawn = vec![Argb::default(); (W * H) as usize];
+                        let out = &mut ViewMut::from_pixels(&mut drawn, W, H);
+                        let start = 13 - crate::previous_frames_needed(&s) as usize;
+                        let mut source = BesideOthers(&frames[start..]);
+                        (state.render_frame(&s, &mut source, 14 - start, 13, out)).unwrap();
+                        assert!(within_gpu_bound(&drawn, &expected));
+                        assert!(!state.report().atlas_full);
+                    });
+                }
+            });
         }
 
         /// A cold render cuts the whole trail before it draws. With a small atlas it matches a
@@ -5185,37 +6616,220 @@ mod tests {
             });
         }
 
-        /// Two instances on one device share its budget: hidden frames give room up, and the
-        /// visible windows of both stay.
+        /// Two live instances on one device share its budget: hidden frames give room up, and
+        /// the visible windows of both stay.
         #[test]
-        fn instances_share_budget() {
+        fn live_instances_share_budget() {
             let _lock = gpu_test_lock();
             let (slot_context, dev) = test_device();
-            let frames = crossing();
-            let s = two_tiles();
-            let mut first = small_atlas(slot_context, &dev, 64);
             let mut second = small_atlas(slot_context, &dev, 64);
+            let mut first = small_atlas(slot_context, &dev, 64);
             let budget = dev.swarm.tile_budget();
             let limit = budget.held() + 4 * 64 * 64 * 4;
             budget.set_limit(limit);
-            let mut roomy = renderer();
-            for f in 0..frames.len() {
-                let expected = render_budgeted(&mut roomy, &s, &frames, f, 2).pixels;
-                for state in [&mut first, &mut second] {
-                    let drawn = render_budgeted(state, &s, &frames, f, 2).pixels;
-                    assert!(
-                        within_gpu_bound(&drawn, &expected),
-                        "frame {f} lost windows"
-                    );
-                }
-                assert!(budget.held() <= limit, "{} of {limit} held", budget.held());
+            let mut freed_any = false;
+            for state in [&mut first, &mut second] {
+                render_live(state, |state, n, drawn, expected| {
+                    assert!(within_gpu_bound(drawn, expected), "frame {n} lost windows");
+                    assert!(budget.held() <= limit, "{} of {limit} held", budget.held());
+                    assert_eq!(state.atlas.evicted_before, None);
+                    freed_any |= !state.atlas.freed.is_empty();
+                });
             }
-            assert_eq!(first.atlas.evicted_before, None);
-            assert_eq!(second.atlas.evicted_before, None);
             assert!(
-                !first.atlas.freed.is_empty() || !second.atlas.freed.is_empty(),
+                freed_any,
                 "the budget never made a hidden frame give its room up"
             );
+        }
+
+        /// A clip nobody plays any more holds the whole budget. Another clip in an editor still
+        /// gets its windows, as an export of both needs.
+        #[test]
+        fn exact_render_ignores_idle_instance() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let frames = crossing();
+            let (s, n) = (swarm_settings(), frames.len() - 1);
+            let mut idle = small_atlas(slot_context, &dev, 64);
+            let expected = render_budgeted(&mut idle, &s, &frames, n, frames.len()).pixels;
+            let mut edited = small_atlas(slot_context, &dev, 64);
+            let budget = dev.swarm.tile_budget();
+            budget.set_limit(budget.held());
+            let drawn = render_budgeted(&mut edited, &s, &frames, n, frames.len()).pixels;
+            assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+            assert!(!edited.report().atlas_full);
+        }
+
+        /// An exact render that needs room empties an idle instance's atlas, whose next render
+        /// reads its frames again.
+        #[test]
+        fn emptied_idle_instance_redraws_trail() {
+            let _lock = gpu_test_lock();
+            let (slot_context, dev) = test_device();
+            let frames = crossing();
+            let (s, n) = (swarm_settings(), frames.len() - 1);
+            let mut idle = small_atlas(slot_context, &dev, 64);
+            let expected = render_budgeted(&mut idle, &s, &frames, n, frames.len()).pixels;
+            let drawer = idle.drawer.as_mut().expect("a drawer");
+            // Playback that dropped a frame was the clip's last render.
+            let _ = drawer.begin_render(true);
+            drawer.make_idle();
+            let mut edited = small_atlas(slot_context, &dev, 64);
+            let budget = dev.swarm.tile_budget();
+            let limit = budget.held();
+            budget.set_limit(limit);
+            for state in [&mut edited, &mut idle] {
+                let drawn = render_budgeted(state, &s, &frames, n, frames.len()).pixels;
+                assert!(within_gpu_bound(&drawn, &expected), "windows are missing");
+                state.drawer.as_mut().expect("a drawer").make_idle();
+                assert!(budget.held() <= limit, "{} of {limit} held", budget.held());
+            }
+        }
+
+        /// Two clips take turns under a budget for one. The first starts its trail over when it
+        /// comes back, as a new instance would.
+        #[test]
+        #[ignore = "needs a hardware GPU adapter"]
+        fn stopped_live_trail_restarts() {
+            let _lock = gpu_test_lock();
+            let mut renders = texture_faces::TextureRenders::new((W, H));
+            let (s, frames) = (swarm_settings(), crossing());
+            let mut stopped = IncrementalRenderer::default();
+            renders.render(&mut stopped, &s, Some(&frames[0]));
+            stopped.clear_history();
+            renders.restart();
+            // Small layers, so the trail makes the atlas grow.
+            (stopped.drawer.as_mut().expect("a drawer")).limit_tile_atlas(64, 64);
+            for frame in &frames {
+                renders.render(&mut stopped, &s, Some(frame));
+            }
+            let shown = |state: &IncrementalRenderer| state.atlas.frames.len();
+            assert!(shown(&stopped) > 1, "no trail");
+            let drawer = stopped.drawer.as_mut().expect("a drawer");
+            drawer.make_idle();
+            drawer.empty_stopped();
+            for (n, frame) in (1..=4).zip(&frames) {
+                renders.render(&mut stopped, &s, Some(frame));
+                assert!(shown(&stopped) <= n, "render {n} shows {}", shown(&stopped));
+            }
+            assert!(shown(&stopped) > 1, "no trail after the return");
+            assert!(!stopped.report().atlas_full);
+        }
+
+        /// An edit to the frame whose window covers frame 0's.
+        mod edited_cover {
+            use super::*;
+
+            /// Frame 0's window, which [`COVER`]'s hides.
+            const COVERED: [i32; 4] = [4, 30, 20, 40];
+            const COVER: [i32; 4] = [0, 22, 44, 54];
+            /// Windows beside [`COVERED`]'s, each the height of an atlas layer.
+            const BESIDE: [[i32; 4]; 2] = [[34, 20, 50, 58], [100, 20, 50, 58]];
+
+            /// Renders the last of `frames` on `state` and on a new instance with a roomy
+            /// atlas, and returns whether the pictures match.
+            fn matches_roomy(state: &mut IncrementalRenderer, frames: &[Vec<Argb<u8>>]) -> bool {
+                let (s, n) = (bright_windows(), frames.len() - 1);
+                let drawn = render_budgeted(state, &s, frames, n, n).pixels;
+                let expected = render_budgeted(&mut renderer(), &s, frames, n, n).pixels;
+                within_gpu_bound(&drawn, &expected)
+            }
+
+            /// The edited frame needs frame 0's room in the render that uncovers frame 0.
+            #[test]
+            fn larger_windows_match_or_report_full() {
+                let _lock = gpu_test_lock();
+                let (slot_context, dev) = test_device();
+                let mut state = small_atlas(slot_context, &dev, 2);
+                let mut frames = [bright(&[COVERED]), bright(&[COVER]), bright(&[])];
+                for n in 1..=frames.len() {
+                    assert!(matches_roomy(&mut state, &frames[..n]), "before the edit");
+                }
+                assert!(state.atlas.frames.contains_key(&0), "frame 0 has no room");
+                frames[1] = bright(&BESIDE);
+                let matches = matches_roomy(&mut state, &frames);
+                assert!(
+                    matches || state.report().atlas_full,
+                    "a window is missing, unreported"
+                );
+            }
+
+            /// Frame 0 gave its room up before the edit that uncovers it.
+            #[test]
+            fn removed_windows_show_freed_frame() {
+                let _lock = gpu_test_lock();
+                let (slot_context, dev) = test_device();
+                let mut state = small_atlas(slot_context, &dev, 2);
+                let mut frames = [bright(&[COVERED]), bright(&[COVER]), bright(&BESIDE[1..])];
+                for n in 1..=frames.len() {
+                    assert!(matches_roomy(&mut state, &frames[..n]), "before the edit");
+                }
+                assert!(state.atlas.freed.contains(&0), "frame 0 kept its room");
+                frames[1] = bright(&[]);
+                assert!(matches_roomy(&mut state, &frames), "frame 0 is missing");
+            }
+
+            /// Frame 3 is drawn twice, because the edit before it uncovers frame 0.
+            #[test]
+            fn second_draw_keeps_slow_run() {
+                let _lock = gpu_test_lock();
+                let (slot_context, dev) = test_device();
+                let mut state = small_atlas(slot_context, &dev, 2);
+                let mut frames = [
+                    bright(&[COVERED]),
+                    bright(&[COVER]),
+                    bright(&BESIDE[1..]),
+                    bright(&BESIDE[1..]),
+                ];
+                let render = |state: &mut IncrementalRenderer, frames: &[Vec<Argb<u8>>]| {
+                    let (s, count) = (bright_windows(), frames.len());
+                    let mut source = Steps {
+                        frames,
+                        fixed: false,
+                        budget: Some(count),
+                        exported: true,
+                    };
+                    let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+                    let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+                    let rendered =
+                        state.render_frame(&s, &mut source, count, count as i64 - 1, out);
+                    rendered.unwrap();
+                };
+                for n in 1..frames.len() {
+                    render(&mut state, &frames[..n]);
+                }
+                assert!(state.atlas.freed.contains(&0), "frame 0 kept its room");
+                frames[1] = bright(&[]);
+                render(&mut state, &frames);
+                assert!(state.atlas.frames.contains_key(&0), "frame 0 is missing");
+                assert_eq!(state.slow_run.renders, 4);
+            }
+
+            /// Frame 0 gave its room up, and the marks still match a roomy atlas's, before the
+            /// edit that uncovers it and after.
+            #[test]
+            fn swarm_overlay_matches_roomy() {
+                let _lock = gpu_test_lock();
+                let (slot_context, dev) = test_device();
+                let mut state = small_atlas(slot_context, &dev, 2);
+                let s = RenderSettings {
+                    swarm_overlay: true,
+                    ..bright_windows()
+                };
+                let mut matches_roomy = |frames: &[Vec<Argb<u8>>]| {
+                    let n = frames.len() - 1;
+                    let drawn = render_budgeted(&mut state, &s, frames, n, n).pixels;
+                    let roomy = render_budgeted(&mut renderer(), &s, frames, n, n).pixels;
+                    let freed = state.atlas.freed.contains(&0);
+                    (within_gpu_bound(&drawn, &roomy), freed)
+                };
+                let mut frames = [bright(&[COVERED]), bright(&[COVER]), bright(&BESIDE[1..])];
+                assert!(matches_roomy(&frames[..1]).0);
+                assert!(matches_roomy(&frames[..2]).0);
+                assert_eq!(matches_roomy(&frames), (true, true), "frame 0 freed");
+                frames[1] = bright(&[]);
+                assert!(matches_roomy(&frames).0, "frame 0 shown again");
+            }
         }
     }
 
@@ -5279,6 +6893,42 @@ mod tests {
                     .is_some_and(|kept| kept.record.analysis.is_some()),
                 "the seek's own frame is analysed"
             );
+        }
+
+        /// Windows found against part of a background would show in the first pictures of an
+        /// export and be gone from the next.
+        #[test]
+        fn export_hides_windows_of_partial_backgrounds() {
+            let s = RenderSettings {
+                background_frames: 16,
+                trail_frames: 12,
+                ..swarm_settings()
+            };
+            let alone = RenderSettings {
+                trail_frames: 1,
+                ..s
+            };
+            let frames: Vec<_> = (0..80).map(|f| crossing()[f % 14].clone()).collect();
+            let exported = |s: &RenderSettings, budget| {
+                let needed = crate::previous_frames_needed(s) as usize;
+                let clip = &frames[60 - needed..=60];
+                let mut source = Steps {
+                    frames: clip,
+                    fixed: false,
+                    budget: Some(budget),
+                    exported: true,
+                };
+                let mut pixels = vec![Argb::<u8>::default(); (W * H) as usize];
+                let out = &mut ViewMut::from_pixels(&mut pixels, W, H);
+                renderer()
+                    .render_frame(s, &mut source, clip.len(), 60, out)
+                    .unwrap();
+                pixels
+            };
+            let own_windows = exported(&alone, usize::MAX);
+            assert!(own_windows != exported(&s, usize::MAX), "an empty trail");
+            // Enough for the background of frame 60 and of no frame before it.
+            assert!(exported(&s, 16) == own_windows, "windows of earlier frames");
         }
 
         /// A background over twice the budget, as Background 64 at 4K: the seek keeps
@@ -6034,6 +7684,50 @@ mod tests {
         );
     }
 
+    /// Its own grid may come back late, and the marks don't go away meanwhile.
+    #[test]
+    fn newest_analysis_outlasts_setting_change() {
+        let before = RenderSettings {
+            mode: OutputMode::Overlay,
+            ..RenderSettings::default()
+        };
+        let mut after = before;
+        after.motion.sensitivity += 5.0;
+        let mut kept = BTreeMap::new();
+        let entry: &mut KeptFrame = kept.entry(10).or_default();
+        entry.record.analysis = Some(Analysis {
+            key: analysis_key(&before, 10, 0),
+            segments: Segmentation::default(),
+        });
+        let plan = RenderPlan::new(&after, &Frames(&[]), 12, 11, (W, H));
+        assert_eq!(newest_analysis(&kept, &plan).0, 10);
+    }
+
+    /// A held frame was analysed under another setting, which then went back.
+    #[test]
+    fn newest_analysis_prefers_current_settings() {
+        let current = RenderSettings {
+            mode: OutputMode::Overlay,
+            analysis_step: AnalysisStep {
+                every: 2,
+                ..AnalysisStep::EVERY_FRAME
+            },
+            ..RenderSettings::default()
+        };
+        let mut other = current;
+        other.motion.sensitivity += 5.0;
+        let mut kept = BTreeMap::new();
+        for (frame, s) in [(10, &current), (11, &other)] {
+            let entry: &mut KeptFrame = kept.entry(frame).or_default();
+            entry.record.analysis = Some(Analysis {
+                key: analysis_key(s, frame, 0),
+                segments: Segmentation::default(),
+            });
+        }
+        let plan = RenderPlan::new(&current, &Frames(&[]), 12, 11, (W, H));
+        assert_eq!(newest_analysis(&kept, &plan).0, 10);
+    }
+
     /// With an analysis every 2 frames, one 2 steps old is still shown.
     #[test]
     fn newest_analysis_counts_steps() {
@@ -6067,6 +7761,57 @@ mod tests {
             "the render of 15"
         );
         assert_eq!(newest_analysis(&kept, &plan(16)).0, 16, "the render of 16");
+    }
+
+    /// A frame that lost its atlas room is noted as shown, so it is cut again, and not drawn.
+    #[test]
+    fn drawn_windows_need_atlas_room() {
+        let title = "LO.FI.SCI.FI motion#3.1".to_owned();
+        let tile = Tile::new(&motion::Blob::default(), Some((W, H)), title, W, H, false);
+        let mut pile = Pile::new(W, H, 20);
+        pile.push(PileEntry {
+            tile: &tile,
+            frame: 3,
+            index: 0,
+        });
+        let mut atlas = AtlasPlacements::default();
+        assert!(atlas.drawn_windows(3, &pile).is_empty());
+        let shown = atlas.shown.expect("the render is noted");
+        assert!(shown.visible.contains(&3));
+    }
+
+    /// After a device loss a live source can't hand over the trail's frames again, so only the
+    /// newest frame has windows to draw. Its marks still show.
+    #[test]
+    fn swarm_overlay_survives_new_drawer() {
+        let _lock = gpu_test_lock();
+        let (slot_context, dev) = test_device();
+        let mut state = on_device(slot_context, &dev);
+        let frames = crossing();
+        let s = RenderSettings {
+            swarm_overlay: true,
+            ..swarm_settings()
+        };
+        for n in 0..9 {
+            if n == 8 {
+                state.device_lost();
+                state.use_drawer(gpu::Drawer::new(dev.clone()).expect("a drawer"));
+            }
+            let clip = &frames[..=n];
+            let mut source = OnlyNewestFrame {
+                frames: clip,
+                reads: 0,
+            };
+            let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+            let view = &mut ViewMut::from_pixels(&mut out, W, H);
+            state
+                .render_frame(&s, &mut source, clip.len(), n as i64, view)
+                .expect("a render");
+            let box_color = crate::pixel::make_pixel::<u8>(s.box_color, 1.0);
+            let marked = out.contains(&box_color);
+            assert!(marked || n == 0, "frame {n} has no marks");
+        }
+        assert_eq!(state.atlas.frames.len(), 1, "older frames have no room");
     }
 
     mod kept_products {
@@ -6204,7 +7949,7 @@ mod tests {
         ) -> Vec<Argb<u8>> {
             let s = at_120();
             let frames = crossing();
-            let grid = |f: usize| downsample(&View::from_pixels(&frames[f], W, H), s.grid_width);
+            let grid = |f: usize| s.luma_grid(&View::from_pixels(&frames[f], W, H));
             let background: Vec<LumaGrid> = background.iter().map(|&f| grid(f)).collect();
             let blobs = motion::detect_motion(&background, &grid(frame), &s.motion).blobs;
             assert!(!blobs.is_empty(), "nothing moved");

@@ -30,6 +30,8 @@ const MIRRORED: u32 = 2u;
 const LIVE_WINDOWS: u32 = 4u;
 // The composite holds Overlay or a matte, as the host stores it.
 const MARKS: u32 = 8u;
+// Windows show colour weighted by alpha. output_pass.wgsl has flag 16.
+const HIDDEN_COLOR: u32 = 32u;
 
 @group(0) @binding(0) var<uniform> g: Globals;
 // Tile and frame texels hold ARGB bytes: `.gba` is the colour, `.r` alpha.
@@ -152,12 +154,17 @@ fn window_color(v: Varyings, p: vec2<i32>) -> vec3<f32> {
     if local.y < g.title_height {
         return bar_at(v.bar, local);
     }
-    var color = vec3(0.0);
+    // Red, green, blue and alpha.
+    var pixel = vec4(0.0);
     let at = p - v.clipped.xy;
     if has(LIVE_WINDOWS) {
-        color = frame_at(p).rgb;
+        pixel = frame_at(p);
     } else if v.tile.w != 0 && all(at >= vec2(0)) && all(at < v.clipped.zw) {
-        color = textureLoad(tiles, v.tile.xy + at, v.tile.z, 0).gba;
+        pixel = textureLoad(tiles, v.tile.xy + at, v.tile.z, 0).gbar;
+    }
+    var color = pixel.rgb;
+    if has(HIDDEN_COLOR) {
+        color *= clamp(pixel.a, 0.0, 1.0);
     }
     if local.y == g.title_height {
         color *= g.edge_shade;
@@ -193,22 +200,29 @@ fn shadow(window: vec4<i32>, centre: vec2<f32>) -> f32 {
     return max(0.0, g.opacity * (profile.x * profile.y - loss));
 }
 
+// How much of canvas pixel `p` the window with its rounded corners covers.
+fn window_coverage(window: vec4<i32>, p: vec2<i32>) -> f32 {
+    let local = p - window.xy;
+    if any(local < vec2(0)) || any(local >= window.zw) {
+        return 0.0;
+    }
+    let size = vec2<f32>(window.zw);
+    let c = vec2<f32>(local) + 0.5;
+    let outside = c - min(max(c, vec2(g.radius)), size - g.radius);
+    if any(outside != vec2(0.0)) {
+        return clamp(g.radius + 0.5 - length(outside), 0.0, 1.0);
+    }
+    return g.inner_coverage;
+}
+
 // A window's shadow and masked picture as one premultiplied source.
 @fragment
 fn fs_window(v: Varyings) -> @location(0) vec4<f32> {
     let p = vec2<i32>(v.position.xy);
     let shadowed = shadow(v.window, vec2<f32>(p) + 0.5);
-    let local = p - v.window.xy;
-    var coverage = 0.0;
+    let coverage = window_coverage(v.window, p);
     var color = vec3(0.0);
-    if all(local >= vec2(0)) && all(local < v.window.zw) {
-        let size = vec2<f32>(v.window.zw);
-        let c = vec2<f32>(local) + 0.5;
-        let outside = c - min(max(c, vec2(g.radius)), size - g.radius);
-        coverage = g.inner_coverage;
-        if any(outside != vec2(0.0)) {
-            coverage = clamp(g.radius + 0.5 - length(outside), 0.0, 1.0);
-        }
+    if coverage > 0.0 {
         color = window_color(v, p);
     }
     return vec4(color * coverage, 1.0 - (1.0 - shadowed) * (1.0 - coverage));

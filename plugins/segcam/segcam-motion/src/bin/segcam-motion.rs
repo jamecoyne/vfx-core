@@ -11,8 +11,8 @@
 //! Options and defaults match segcam's own `segcam-motion`, so the two can be compared.
 
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::process::ExitCode;
 
 use segcam_motion::pixel::Depth;
 use segcam_motion::{
@@ -37,9 +37,13 @@ const USAGE: &str = "usage: segcam-motion WIDTH HEIGHT [options] < argb-frames >
   --level 0..255  --auto-level  --invert   (170; threshold)
   --swarm-background transparent|source|black (transparent)
   --live-windows                       (swarm windows show the current frame)
+  --swarm-overlay                      (overlay's boxes and labels over the swarm)
   --mirror  --no-boxes  --no-labels
   --float                              (render in float, still raw 8-bit I/O)
-  --straight-alpha                     (input and output use straight alpha)";
+  --straight-alpha                     (input and output use straight alpha)
+  --hidden-color                       (with it, weigh colour under transparent pixels)
+or: segcam-motion --cases, for test harnesses: runs a case for each line of stdin, tab
+separated: INPUT OUTPUT WIDTH HEIGHT [options]. Prints `case done CODE` after each.";
 
 /// The last few frames, oldest first: ffmpeg's argb is `Argb<u8>` byte for byte.
 struct Ring<C> {
@@ -122,8 +126,10 @@ fn parse(args: &[String]) -> Option<(i32, i32, RenderSettings)> {
             "--fps" => s.analysis_step = AnalysisStep::for_frame_rate(Some(value()?.parse().ok()?)),
             "--max-tiles" => s.max_tiles = value()?.parse().ok()?,
             "--straight-alpha" => s.straight_alpha = true,
+            "--hidden-color" => s.hidden_color = true,
             "--mirror" => s.mirror = true,
             "--live-windows" => s.live_windows = true,
+            "--swarm-overlay" => s.swarm_overlay = true,
             "--no-boxes" => s.boxes = false,
             "--no-labels" => s.labels = false,
             _ => return None,
@@ -132,35 +138,74 @@ fn parse(args: &[String]) -> Option<(i32, i32, RenderSettings)> {
     Some((width, height, s))
 }
 
-fn main() -> ExitCode {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+fn main() {
+    vfx_core::background::exit(command())
+}
+
+/// Runs the command line and returns its exit code.
+fn command() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--cases"] {
+        return cases();
+    }
+    render(args, io::stdin().lock(), io::stdout().lock())
+}
+
+/// Runs the cases stdin names in this one process, so they share its GPU device.
+fn cases() -> i32 {
+    for line in io::stdin().lines() {
+        let Ok(line) = line else { return 1 };
+        let fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
+        let [input, output, args @ ..] = &fields[..] else {
+            eprintln!("{USAGE}");
+            return 2;
+        };
+        let code = match (File::open(input), File::create(output)) {
+            (Ok(input), Ok(output)) => render(args.to_vec(), input, output),
+            (Err(e), _) => {
+                eprintln!("segcam-motion: {input}: {e}");
+                1
+            }
+            (_, Err(e)) => {
+                eprintln!("segcam-motion: {output}: {e}");
+                1
+            }
+        };
+        println!("case done {code}");
+    }
+    0
+}
+
+/// Renders `input` into `output` with the options in `args`, and returns the exit code.
+fn render(mut args: Vec<String>, input: impl Read, output: impl Write) -> i32 {
     let float = args.iter().any(|a| a == "--float");
     args.retain(|a| a != "--float");
     let Some((width, height, settings)) = parse(&args) else {
         eprintln!("{USAGE}");
-        return ExitCode::from(2);
+        return 2;
     };
 
     // Every render fails until segcam's device is open, so the CLI waits for it before the
     // first frame.
     if let Err(why) = segcam_motion::gpu::status() {
         eprintln!("segcam-motion: no GPU: {why}");
-        return ExitCode::FAILURE;
+        return 1;
     }
     let state = IncrementalRenderer::default();
     if float {
-        run::<f32>(width, height, settings, state)
+        run::<f32>((width, height), settings, state, input, output)
     } else {
-        run::<u8>(width, height, settings, state)
+        run::<u8>((width, height), settings, state, input, output)
     }
 }
 
 fn run<C: Depth>(
-    width: i32,
-    height: i32,
+    (width, height): (i32, i32),
     settings: RenderSettings,
     mut state: IncrementalRenderer,
-) -> ExitCode {
+    mut input: impl Read,
+    mut output: impl Write,
+) -> i32 {
     let pixels = width as usize * height as usize;
     let keep = segcam_motion::previous_frames_needed(&settings) as usize + 1;
     let mut ring = Ring {
@@ -170,13 +215,12 @@ fn run<C: Depth>(
         fixed: true,
     };
     let mut out = vec![Argb::<C>::default(); pixels];
-    let (mut stdin, mut stdout) = (io::stdin().lock(), io::stdout().lock());
     let mut bytes = vec![0u8; pixels * 4];
     let mut frame = 0i64;
     let (mut on_gpu, mut adapter) = (0u64, String::new());
     let levels: [C; 256] = std::array::from_fn(|b| C::from_unit(b as f32 / 255.0));
 
-    while stdin.read_exact(&mut bytes).is_ok() {
+    while input.read_exact(&mut bytes).is_ok() {
         let argb = bytes
             .as_chunks::<4>()
             .0
@@ -198,7 +242,7 @@ fn run<C: Depth>(
         let rendered = state.render_frame(&settings, &mut ring, count, frame, &mut view);
         if let Err(e) = rendered {
             eprintln!("segcam-motion: frame {frame}: {e}");
-            return ExitCode::FAILURE;
+            return 1;
         }
 
         if state.last_draw_on_gpu() {
@@ -213,8 +257,8 @@ fn run<C: Depth>(
             *dst = [p.alpha, p.red, p.green, p.blue]
                 .map(|c| (c.to_unit().clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
-        if stdout.write_all(&bytes).is_err() {
-            return ExitCode::FAILURE;
+        if output.write_all(&bytes).is_err() {
+            return 1;
         }
         frame += 1;
     }
@@ -225,5 +269,5 @@ fn run<C: Depth>(
         String::new()
     };
     eprintln!("segcam-motion: {frame} frames, kept, {on_gpu} on the GPU{adapter}");
-    ExitCode::SUCCESS
+    0
 }

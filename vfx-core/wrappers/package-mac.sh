@@ -10,6 +10,8 @@
 # Resolume reads plugins from the signed in user's Documents. The installer puts segcam's
 # bundle in /Library/Application Support/segcam/Resolume and copies it from there into
 # Documents as that user.
+# Each zip carries THIRD-PARTY-NOTICES.txt (notices/notices.sh), with the repository's own
+# licences. The installer puts it in /Library/Application Support/segcam.
 # `cargo vfx package` makes each effect's component installers, signed and notarized when
 # SIGN_IDENTITY, INSTALLER_IDENTITY and NOTARY_PROFILE are set; this signs and notarizes
 # the product the same way. Apple asks only for the outermost container to be notarized, so
@@ -33,6 +35,8 @@ identity() {
   eval "$lines"
 }
 
+"$here/notices/notices.sh" check
+
 effects_list="$(cargo vfx list)"
 crates=("$lead")
 for crate in $(awk '{print $1}' <<<"$effects_list"); do
@@ -49,6 +53,9 @@ cargo vfx package
 
 work="$out/.product"
 mkdir -p "$work"
+notices="$work/root-notices/THIRD-PARTY-NOTICES.txt"
+mkdir -p "$work/root-notices"
+"$here/notices/notices.sh" macos >"$notices"
 sign=()
 [ -n "${INSTALLER_IDENTITY:-}" ] && sign=(--sign "$INSTALLER_IDENTITY")
 
@@ -97,10 +104,19 @@ pkgbuild --nopayload --scripts "$work/scripts-resolume" --identifier "$PLUGIN_ID
 resolume_store="/Library/Application Support/$PLUGIN_FILE/Resolume"
 mkdir -p "$work/root-resolume"
 ditto "$out/$PLUGIN_FILE.bundle" "$work/root-resolume/$PLUGIN_FILE.bundle"
-pkgbuild --root "$work/root-resolume" --install-location "$resolume_store" \
+# Over a bundle with a higher version too, as `cargo vfx package` does.
+pkgbuild --analyze --root "$work/root-resolume" "$work/resolume.plist"
+plutil -replace 0.BundleIsRelocatable -bool NO "$work/resolume.plist"
+plutil -replace 0.BundleIsVersionChecked -bool NO "$work/resolume.plist"
+pkgbuild --root "$work/root-resolume" --component-plist "$work/resolume.plist" \
+  --install-location "$resolume_store" \
   --identifier "$PLUGIN_ID.resolume" --version "$version" ${sign[@]+"${sign[@]}"} \
   "$work/resolume.pkg"
+pkgbuild --root "$work/root-notices" --install-location "/Library/Application Support/$PLUGIN_FILE" \
+  --identifier "$PLUGIN_ID.notices" --version "$version" ${sign[@]+"${sign[@]}"} \
+  "$work/notices.pkg"
 # resolume_app ID APP: the package that copies the bundle into APP's Extra Effects.
+# The old bundle goes only once the new copy is there, and a failure is Installer's to report.
 resolume_app() {
   mkdir -p "$work/scripts-$1"
   cat >"$work/scripts-$1/postinstall" <<SH
@@ -111,9 +127,18 @@ home="\$(dscl . -read "/Users/\$user" NFSHomeDirectory 2>/dev/null |
   sed -e 's/^NFSHomeDirectory://' -e 's/^ *//' | tr -d '\n')"
 [ -n "\$home" ] || exit 0
 dir="\$home/Documents/$2/Extra Effects"
-sudo -u "\$user" mkdir -p "\$dir" || exit 0
+from="$resolume_store/$PLUGIN_FILE.bundle"
+new="\$dir/.$PLUGIN_FILE.new"
+[ -d "\$from" ] || { echo "\$from is missing, nothing was changed for $2"; exit 1; }
+sudo -u "\$user" mkdir -p "\$dir" || exit 1
+rm -rf "\$new"
+if ! sudo -u "\$user" ditto "\$from" "\$new"; then
+  rm -rf "\$new"
+  echo "copying to \$dir failed, nothing was changed for $2"
+  exit 1
+fi
 rm -rf "\$dir/SegcamMotionRust.bundle" "\$dir/$PLUGIN_FILE.bundle"
-sudo -u "\$user" ditto "$resolume_store/$PLUGIN_FILE.bundle" "\$dir/$PLUGIN_FILE.bundle"
+mv "\$new" "\$dir/$PLUGIN_FILE.bundle" || exit 1
 exit 0
 SH
   chmod 755 "$work/scripts-$1/postinstall"
@@ -143,18 +168,21 @@ for crate in "${crates[@]}"; do
 "
   done
   if [ "$crate" = "$lead" ]; then
-    choices+="  <pkg-ref id=\"$PLUGIN_ID.cleanup.ofx\" version=\"$version\">cleanup-ofx.pkg</pkg-ref>
+    choices+="  <pkg-ref id=\"$PLUGIN_ID.notices\" version=\"$version\">notices.pkg</pkg-ref>
+  <pkg-ref id=\"$PLUGIN_ID.cleanup.ofx\" version=\"$version\">cleanup-ofx.pkg</pkg-ref>
   <pkg-ref id=\"$PLUGIN_ID.cleanup.adobe\" version=\"$version\">cleanup-adobe.pkg</pkg-ref>
   <pkg-ref id=\"$PLUGIN_ID.cleanup.resolume\" version=\"$version\">cleanup-resolume.pkg</pkg-ref>
   <choice id=\"ofx\" title=\"Resolve, Nuke and Natron (OpenFX)\" description=\"Adds $PLUGIN_NAME to DaVinci Resolve, Nuke and Natron.\" start_selected=\"$ofx_found\">
     <pkg-ref id=\"$PLUGIN_ID.cleanup.ofx\"/>
     <pkg-ref id=\"$PLUGIN_ID.cleanup.resolume\"/>
     <pkg-ref id=\"$PLUGIN_ID.ofx\"/>
+    <pkg-ref id=\"$PLUGIN_ID.notices\"/>
   </choice>
   <choice id=\"adobe\" title=\"After Effects and Premiere Pro\" description=\"Adds $PLUGIN_NAME to After Effects and Premiere Pro.\" start_selected=\"$adobe_found\">
     <pkg-ref id=\"$PLUGIN_ID.cleanup.adobe\"/>
     <pkg-ref id=\"$PLUGIN_ID.cleanup.resolume\"/>
     <pkg-ref id=\"$PLUGIN_ID.adobe\"/>
+    <pkg-ref id=\"$PLUGIN_ID.notices\"/>
   </choice>
   <pkg-ref id=\"$PLUGIN_ID.resolume\" version=\"$version\">resolume.pkg</pkg-ref>
   <pkg-ref id=\"$PLUGIN_ID.arena\" version=\"$version\">arena.pkg</pkg-ref>
@@ -162,10 +190,12 @@ for crate in "${crates[@]}"; do
   <choice id=\"arena\" title=\"Resolume Arena\" description=\"Adds $PLUGIN_NAME to Resolume Arena, in your Documents.\" start_selected=\"$arena_found\">
     <pkg-ref id=\"$PLUGIN_ID.resolume\"/>
     <pkg-ref id=\"$PLUGIN_ID.arena\"/>
+    <pkg-ref id=\"$PLUGIN_ID.notices\"/>
   </choice>
   <choice id=\"avenue\" title=\"Resolume Avenue\" description=\"Adds $PLUGIN_NAME to Resolume Avenue, in your Documents.\" start_selected=\"$avenue_found\">
     <pkg-ref id=\"$PLUGIN_ID.resolume\"/>
     <pkg-ref id=\"$PLUGIN_ID.avenue\"/>
+    <pkg-ref id=\"$PLUGIN_ID.notices\"/>
   </choice>
 "
     outline+="    <line choice=\"ofx\"/>
@@ -190,6 +220,7 @@ for crate in "${crates[@]}"; do
   fi
 done
 identity "$lead"
+macos_minimum="$(plutil -extract LSMinimumSystemVersion raw "$out/$PLUGIN_FILE.bundle/Contents/Info.plist")"
 mkdir -p "$work/resources"
 printf '%s\n' "$PLUGIN_NAME for DaVinci Resolve, Resolume and After Effects. Installed apps are already selected." \
   >"$work/resources/welcome.txt"
@@ -198,6 +229,7 @@ cat >"$work/distribution.xml" <<XML
 <installer-gui-script minSpecVersion="2">
   <title>$PLUGIN_NAME</title>
   <welcome file="welcome.txt" mime-type="text/plain"/>
+  <allowed-os-versions><os-version min="$macos_minimum"/></allowed-os-versions>
   <options customize="always" require-scripts="false" hostArchitectures="arm64,x86_64"/>
   <domains enable_localSystem="true"/>
   <choices-outline>
@@ -216,10 +248,10 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
   xcrun notarytool submit "$product" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$product"
 fi
-rm -rf "$work"
 echo "$product"
 
-# zip_host HOST README BUNDLE: a zip of the bundle and README.txt, at the zip's top level.
+# zip_host HOST README BUNDLE: a zip of the bundle, README.txt and the notices, at the zip's
+# top level.
 zip_host() {
   local host="$1" readme="$2" bundle="$3"
   local stage="$out/.stage-$host" zip="$out/$PLUGIN_FILE-$version-macOS-$host.zip"
@@ -227,6 +259,7 @@ zip_host() {
   mkdir -p "$stage"
   ditto "$bundle" "$stage/$(basename "$bundle")"
   printf '%s\n' "$readme" >"$stage/README.txt"
+  cp "$notices" "$stage/"
   (cd "$stage" && ditto -c -k --norsrc . "$zip")
   rm -rf "$stage"
   echo "$zip"
@@ -257,3 +290,4 @@ SegcamMotionRust.bundle from that folder if it's there: it is v0.1.0, and
 Resolume keeps loading it instead of this one.
 Then restart Resolume. The effect is in the Effects browser as $PLUGIN_SHORT_NAME." \
   "$out/$PLUGIN_FILE.bundle"
+rm -rf "$work"

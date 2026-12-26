@@ -13,6 +13,8 @@ static Img history[32], output;
 static OfxPropertySetHandle history_props[32], output_props;
 static int reads;
 static OfxHost host;
+static int stream(char **argv);
+static int stream_cases(void);
 /* Resolve turns temporal clip access off, and is the host earlier frames are trusted in. */
 static int as_resolve;
 /* The plugin keeps what it computed between renders, so it may read frames in any order and
@@ -31,13 +33,15 @@ static void motion_only(OfxImageEffectHandle e) {
     set_param(e, "eyes", 0, 0);
     set_param(e, "mouth", 0, 0);
 }
+/* The source clip's alpha, by the number the cases give: straight, premultiplied, opaque. */
+static const char *const PREMULTIPLICATION[]={kOfxImageUnPreMultiplied,kOfxImagePreMultiplied,kOfxImageOpaque};
 static OfxImageEffectHandle instance(int mode, int premult) {
     OfxImageEffectHandle e = make_instance_with(kOfxImageEffectContextFilter, motion_only);
     set_param(e, "output", mode, 0);
     ClipRec *src = clip_find(e, "Source");
     setDouble(src->props, kOfxImageEffectPropFrameRange, 0, 0);
     setDouble(src->props, kOfxImageEffectPropFrameRange, 1, 31);
-    setString(src->props, kOfxImageEffectPropPreMultiplication, 0, premult ? kOfxImagePreMultiplied : kOfxImageUnPreMultiplied);
+    setString(src->props, kOfxImageEffectPropPreMultiplication, 0, PREMULTIPLICATION[premult]);
     if (!as_resolve) {
         CHECK(find(e->props, kOfxImageEffectPropTemporalClipAccess, 0)->i[0] == 1, "effect temporal disabled");
         CHECK(find(src->props, kOfxImageEffectPropTemporalClipAccess, 0)->i[0] == 1, "clip temporal disabled");
@@ -59,11 +63,25 @@ static void edit_frames(int from, int to) {
         for(size_t i=0;i<(size_t)320*180*4;i++) if(i%4!=3) data[i]^=0xff;
     }
 }
+/* An open instance keeps its GPU memory, and these cases make thousands. */
+static void close_instance(OfxImageEffectHandle e) {
+    CHECK(action(kOfxActionDestroyInstance,e,NULL,NULL)==kOfxStatOK,"destroy failed");
+}
 /* Call after a kept instance's renders: a cold render would stretch the gap a stream needs. */
 static int same_as_fresh(int mode, int t, const unsigned char *pixels) {
     OfxImageEffectHandle fresh=instance(mode,0);
     render_frame(fresh,t);
+    close_instance(fresh);
     return !memcmp(pixels,output.data,(size_t)320*180*4);
+}
+/* Waits `ms` milliseconds: before a failed render's retry, or as long as an edit takes at least. */
+static void wait_ms(int ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    struct timespec wait={ms/1000,(long)(ms%1000)*1000000L};
+    nanosleep(&wait,NULL);
+#endif
 }
 static void begin_sequence(OfxImageEffectHandle e, int first, int last) {
     OfxPropertySetHandle sequence=props_new();
@@ -71,25 +89,20 @@ static void begin_sequence(OfxImageEffectHandle e, int first, int last) {
     setDouble(sequence,kOfxImageEffectPropFrameRange,1,last);
     CHECK(action(kOfxImageEffectActionBeginSequenceRender,e,sequence,NULL)==kOfxStatOK,"begin sequence failed");
 }
-/* A step back or a repeat checks earlier frames, and so does the render after it; other steps
-   stream, reading the frames stepped over, since none are kept ahead, and the few a check dropped.
-   Each frame's last render equals fresh. */
+/* Longer than the gap in which a render trusts the check before it (MAX_RESUME_GAP). */
+#define EDIT_MS 150
+/* Export orders seen in Resolve, after an edit. Each frame's last render equals fresh. */
 static void replay_order(int mode, const char *name, const int *order, int n, int from, int to) {
     OfxImageEffectHandle e=instance(mode,0);
     for(int t=6;t<=23;t++) render_frame(e,t);
     for(int t=10;t<=13;t++) render_frame(e,t);
     edit_frames(from,to);
+    wait_ms(EDIT_MS);
     static unsigned char rendered[16][320*180*4];
-    int previous=13, broke_stream=0;
     for(int i=0;i<n;i++) {
         int t=order[i];
         begin_sequence(e,t,t);
         render_frame(e,t);
-        int read=reads;
-        if(t>previous && !broke_stream) CHECK(read<=3 || read<=t-previous+1,"%s, mode %d, edit %d to %d: a stream read %d frames at %d",name,mode,from,to,read,t);
-        else CHECK(read>2,"%s, mode %d, edit %d to %d: a check read %d frames at %d",name,mode,from,to,read,t);
-        broke_stream=t<=previous;
-        previous=t;
         memcpy(rendered[i],output.data,sizeof rendered[i]);
     }
     for(int i=0;i<n;i++) {
@@ -98,19 +111,24 @@ static void replay_order(int mode, const char *name, const int *order, int n, in
         if(!again) CHECK(same_as_fresh(mode,t,rendered[i]),"%s, mode %d, edit %d to %d: frame %d differs from a fresh render",name,mode,from,to,t);
     }
     edit_frames(from,to);
+    close_instance(e);
 }
 /* 1 MB is four of these 320x180 8 bit frames. NULL takes the budget away again. */
 #define BUDGET_FRAMES 4
-static void set_budget(const char *mb) {
+static void set_variable(const char *name, const char *mb) {
 #ifdef _WIN32
-    _putenv_s("VFX_OFX_FETCH_BUDGET_MB", mb ? mb : "");
+    _putenv_s(name, mb ? mb : "");
 #else
-    if (mb) setenv("VFX_OFX_FETCH_BUDGET_MB", mb, 1); else unsetenv("VFX_OFX_FETCH_BUDGET_MB");
+    if (mb) setenv(name, mb, 1); else unsetenv(name);
 #endif
 }
-/* Under a fetch budget a stream stays exact. After a stop and an edit each render reads at most
-   the budget, and the held frame matches a fresh render within frames / budget + 1 renders. The
-   fresh renders go without a budget, which a cold render would spread over several renders. */
+/* Playback's budget. */
+static void set_budget(const char *mb) { set_variable("VFX_OFX_FETCH_BUDGET_MB", mb); }
+/* The memory limit of a render that may be exported. */
+static void set_start_budget(const char *mb) { set_variable("VFX_OFX_START_BUDGET_MB", mb); }
+/* Under a fetch budget a stream stays exact. The budget is for playback only: a held frame after an
+   edit and a jump, as an export from an In point, read all they need and equal a fresh render at
+   once. The fresh renders go without a budget. */
 static void within_budget(int mode) {
     static unsigned char streamed[24][320*180*4];
     OfxImageEffectHandle e=instance(mode,0);
@@ -124,33 +142,78 @@ static void within_budget(int mode) {
     for(int t=0;t<24;t++) CHECK(same_as_fresh(mode,t,streamed[t]),"mode %d: frame %d of a stream under a budget differs from a fresh render",mode,t);
 
     edit_frames(0,21);
-    int renders=(23+BUDGET_FRAMES-1)/BUDGET_FRAMES+1, caught_up=0;
-    for(int i=0;i<renders && !caught_up;i++) {
-        set_budget("1");
-        render_frame(e,23);
-        CHECK(reads<=BUDGET_FRAMES+1,"mode %d: a check under a budget read %d frames",mode,reads);
-        memcpy(streamed[0],output.data,sizeof streamed[0]);
-        set_budget(NULL);
-        caught_up=same_as_fresh(mode,23,streamed[0]);
-    }
-    CHECK(caught_up,"mode %d: frame 23 differs from a fresh render after %d renders under a budget",mode,renders);
-    /* Changing the frames back is another edit. A jump to 12 and a stream from there, as an
-       export from an In point: the stream checks what the jump left unread. */
+    wait_ms(EDIT_MS);
+    set_budget("1");
+    render_frame(e,23);
+    memcpy(streamed[0],output.data,sizeof streamed[0]);
+    set_budget(NULL);
+    CHECK(same_as_fresh(mode,23,streamed[0]),"mode %d: a held frame after an edit differs from a fresh render",mode);
+    /* Changing the frames back is another edit. A jump to 12 and a stream from there. */
     edit_frames(0,21);
+    wait_ms(EDIT_MS);
     set_budget("1");
     for(int t=12;t<24;t++) {
         render_frame(e,t);
-        /* A stream fetches the current frame twice around its checks: to see the source didn't
-           start over, and to draw it. */
-        CHECK(reads<=BUDGET_FRAMES+2,"mode %d: a stream after a jump read %d frames at %d",mode,reads,t);
+        /* A stream fetches the current frame twice: to see the source didn't start over, and to
+           draw it. */
+        if(t>12) CHECK(reads<=3,"mode %d: a stream after a jump read %d frames at %d",mode,reads,t);
         memcpy(streamed[t],output.data,sizeof streamed[t]);
     }
     set_budget(NULL);
-    /* After an edit the stream reads what the edit left unchecked as well as the frames it has
-       nothing kept for, and the frame before each render joins those. Here it matches within the
-       held bound. The defaults read back to frame 0, so the history doesn't slide here;
-       vfx_host::contract::check streams cold over more frames than a render reads. */
-    for(int t=12+renders-1;t<24;t++) CHECK(same_as_fresh(mode,t,streamed[t]),"mode %d: frame %d, render %d of a stream after a jump, differs from a fresh render",mode,t,t-11);
+    for(int t=12;t<24;t++) CHECK(same_as_fresh(mode,t,streamed[t]),"mode %d: frame %d of a stream after a jump differs from a fresh render",mode,t);
+    close_instance(e);
+}
+/* Plays to 23, pauses there, edits, then renders `order` as Resolve's export does. Each frame's last
+   render, the one an export writes, equals fresh, also under a fetch budget. The first render checks
+   earlier frames, and so does a repeat. Any other render straight after one trusts it, and reads
+   only frames with nothing kept. */
+static void export_is_fresh(int mode, const char *name, const int *order, int n, int from, int to, const char *mb) {
+    OfxImageEffectHandle e=instance(mode,0);
+    for(int t=0;t<=23;t++) render_frame(e,t);
+    render_frame(e,23);
+    edit_frames(from,to);
+    wait_ms(EDIT_MS);
+    static unsigned char rendered[16][320*180*4];
+    set_budget(mb);
+    for(int i=0;i<n;i++) {
+        begin_sequence(e,order[i],order[i]);
+        render_frame(e,order[i]);
+        if(i>0 && order[i]==order[i-1]+1) CHECK(reads<=3,"%s, mode %d, edit %d to %d: a render after a check read %d frames at %d",name,mode,from,to,reads,order[i]);
+        memcpy(rendered[i],output.data,sizeof rendered[i]);
+    }
+    set_budget(NULL);
+    for(int i=0;i<n;i++) {
+        int t=order[i], again=0;
+        for(int j=i+1;j<n;j++) again|=order[j]==t;
+        if(!again) CHECK(same_as_fresh(mode,t,rendered[i]),"%s, mode %d, edit %d to %d, budget %s: frame %d differs from a fresh render",name,mode,from,to,mb?mb:"none",t);
+    }
+    edit_frames(from,to);
+    close_instance(e);
+}
+/* Past the memory limit an export's first frames have a shorter trail, never an old one: an
+   instance that kept frames from before an edit draws what one that kept nothing does. */
+static void export_past_limit(int mode, const char *name, const int *order, int n, int from, int to) {
+    static unsigned char rendered[2][16][320*180*4];
+    for(int kept=0;kept<2;kept++) {
+        OfxImageEffectHandle e=instance(mode,0);
+        if(kept) {
+            for(int t=0;t<=23;t++) render_frame(e,t);
+            render_frame(e,23);
+        }
+        edit_frames(from,to);
+        wait_ms(EDIT_MS);
+        set_start_budget("1");
+        for(int i=0;i<n;i++) {
+            begin_sequence(e,order[i],order[i]);
+            render_frame(e,order[i]);
+            CHECK(reads<=BUDGET_FRAMES+2,"%s, mode %d, edit %d to %d: past the limit a render read %d frames at %d",name,mode,from,to,reads,order[i]);
+            memcpy(rendered[kept][i],output.data,sizeof rendered[kept][i]);
+        }
+        set_start_budget(NULL);
+        edit_frames(from,to);
+        close_instance(e);
+    }
+    for(int i=0;i<n;i++) CHECK(!memcmp(rendered[0][i],rendered[1][i],sizeof rendered[0][i]),"%s, mode %d, edit %d to %d: past the limit frame %d shows what was kept",name,mode,from,to,order[i]);
 }
 static int export_after_edit(void) {
     as_resolve=1;
@@ -172,6 +235,11 @@ static int export_after_edit(void) {
     static const int swapped_start[]={23,15,14,16,17,18,19,20,21,22,23,14,14,14};
     static const int forward_start[]={23,14,15,16,17,18,19,20,21,22,23,14,14,14};
     static const int late_step_back[]={14,14,14,16,15,17,18,19,20,21,22,23};
+    /* In points around the paused frame, 23. An export and a play from a pause look the same. */
+    static const int in_at_pause[]={23,23,24,25,26,27,28};
+    static const int in_after_pause[]={23,24,25,26,27,28};
+    static const int in_after_pause_alone[]={24,25,26,27,28};
+    static const int from_start[]={23,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14};
 #define REPLAY(order,from,to) replay_order(mode,#order,order,sizeof order/sizeof *order,from,to)
     for(int m=0;m<2;m++) {
         int mode=m?3:0;
@@ -185,6 +253,7 @@ static int export_after_edit(void) {
         memcpy(streamed[1],output.data,sizeof streamed[1]);
         CHECK(!same_as_fresh(mode,22,streamed[0]),"mode %d: a stream checked earlier frames",mode);
         edit_frames(0,21);
+        close_instance(e);
 
         e=instance(mode,0);
         render_frame(e,20); render_frame(e,21);
@@ -196,6 +265,7 @@ static int export_after_edit(void) {
             CHECK(!memcmp(output.data,streamed[t-22],sizeof streamed[0]),"mode %d: a begin for frame %d alone changed the stream",mode,t);
         }
         edit_frames(0,21);
+        close_instance(e);
 
         e=instance(mode,0);
         render_frame(e,20); render_frame(e,21);
@@ -205,7 +275,7 @@ static int export_after_edit(void) {
         CHECK(reads>1,"mode %d: the first frame of a sequence read %d frames",mode,reads);
         memcpy(sequence[0],output.data,sizeof sequence[0]);
         render_frame(e,23);
-        CHECK(reads>1,"mode %d: the sequence's next frame read %d frames",mode,reads);
+        CHECK(reads<=2,"mode %d: the sequence's next frame read %d frames",mode,reads);
         memcpy(sequence[1],output.data,sizeof sequence[1]);
         render_frame(e,24);
         CHECK(reads==1,"mode %d: the frame after read %d frames",mode,reads);
@@ -214,6 +284,7 @@ static int export_after_edit(void) {
         CHECK(same_as_fresh(mode,23,sequence[1]),"mode %d: the sequence's next frame differs",mode);
         CHECK(same_as_fresh(mode,24,sequence[2]),"mode %d: the frame after differs",mode);
         edit_frames(0,21);
+        close_instance(e);
 
         REPLAY(swapped_start,0,13);
         REPLAY(swapped_start,15,15);
@@ -222,6 +293,19 @@ static int export_after_edit(void) {
         REPLAY(late_step_back,0,13);
         REPLAY(late_step_back,15,15);
         within_budget(mode);
+#define EXPORT(order) for(int i=0;i<4;i++) for(int b=0;b<2;b++) export_is_fresh(mode,#order,order,sizeof order/sizeof *order,edits[i][0],edits[i][1],b?"1":NULL)
+        static const int edits[][2]={{0,31},{0,13},{15,15},{0,21}};
+        EXPORT(swapped_start);
+        EXPORT(forward_start);
+        EXPORT(in_at_pause);
+        EXPORT(in_after_pause);
+        EXPORT(in_after_pause_alone);
+        EXPORT(from_start);
+#define PAST_LIMIT(order) for(int i=0;i<4;i++) export_past_limit(mode,#order,order,sizeof order/sizeof *order,edits[i][0],edits[i][1])
+        PAST_LIMIT(forward_start);
+        PAST_LIMIT(in_at_pause);
+        PAST_LIMIT(in_after_pause);
+        PAST_LIMIT(in_after_pause_alone);
     }
     printf("export after edit: %d failures\n",failures);
     return failures?1:0;
@@ -247,39 +331,52 @@ static const void *fetch_suite(OfxPropertySetHandle host_props, const char *name
     if (!strcmp(name, kOfxMessageSuite) && version == 1) return &message_suite;
     return fetchSuite(host_props, name, version);
 }
-/* Waits `ms` milliseconds between a failed render and its retry. */
-static void wait_ms(int ms) {
 #ifdef _WIN32
-    Sleep(ms);
-#else
-    struct timespec wait={ms/1000,(long)(ms%1000)*1000000L};
-    nanosleep(&wait,NULL);
+#include "quit.h"
 #endif
-}
 /* argv: plugin input output mode depth top premult order, where order is 0 forwards, 1 backwards,
    2 shuffled, 3 every frame cold on a fresh instance, 4 forwards rendering a failed frame again
    for up to 10 s, as an editor does, and 6 forwards as Resolve's playback that has dropped a
    frame. With VFX_OFX_REMOVE_DEVICE_AFTER set, orders 4 and 6 check that no render failed and no
    error was shown, since the plugin waits for the next device.
    Frames are written in frame order.
-   Or argv: plugin export, for export_after_edit. */
+   Or argv: plugin export, for export_after_edit. Or the arguments of quit.h. */
 int main(int argc, char **argv) {
-    if (argc != 9 && argc != 3) return 2;
+    if (argc != 9 && argc != 7 && argc != 3) return 2;
     void *lib = open_plugin(argv[1]);
     if (!lib) { open_failed(); return 2; }
     OfxPlugin *(*getp)(int) = plugin_symbol(lib,"OfxGetPlugin");
     plugin = getp(0);
     CHECK(!strcmp(plugin->pluginIdentifier,"com.lofiscifi.segcam"),"wrong identity");
+    if (argc == 3 && !strcmp(argv[2],"cases")) return stream_cases();
     host.host=props_new(); host.fetchSuite=fetch_suite; plugin->setHost(&host);
     CHECK(action(kOfxActionLoad,NULL,NULL,NULL)==kOfxStatOK,"load failed");
     if (argc == 3) return export_after_edit();
+#ifdef _WIN32
+    if (argc == 7) return quit(argv);
+#endif
+    if (argc != 9) return 2;
+    int status=stream(argv);
+    action(kOfxActionUnload,NULL,NULL,NULL);
+    return status;
+}
+/* Destroys an instance and frees what the host holds for it. */
+static void instance_free(OfxImageEffectHandle e) {
+    CHECK(action(kOfxActionDestroyInstance,e,NULL,NULL)==kOfxStatOK,"destroy failed");
+    for(int i=0;i<e->params.count;i++) free(e->params.params[i].props);
+    for(int i=0;i<e->clip_count;i++) free(e->clips[i].props);
+    free(e->params.props); free(e->props); free(e);
+}
+/* One sequence, with main's arguments. Returns 1 if a check of its own failed. */
+static int stream(char **argv) {
+    int failed_before=failures;
     int mode=atoi(argv[4]), top=atoi(argv[6]), premult=atoi(argv[7]), order=atoi(argv[8]);
     const char *depth=atoi(argv[5])==8?kOfxBitDepthByte:atoi(argv[5])==16?kOfxBitDepthShort:kOfxBitDepthFloat;
     FILE *in=fopen(argv[2],"rb"), *out=fopen(argv[3],"wb");
     if (!in || !out) return 2;
     for(int t=0;t<32;t++) {
         history[t]=img_new(0,0,320,180,depth); history[t].top_down=top;
-        history[t].premultiplied=premult;
+        history[t].premultiplied=premult==1;
         for(int y=179;y>=0;y--) for(int x=0;x<320;x++) {
             unsigned char argb[4]; if(fread(argb,1,4,in)!=4) return 2;
             float *p=at(&history[t],x,y);
@@ -290,7 +387,7 @@ int main(int argc, char **argv) {
         history_props[t]=image_props(&history[t]);
     }
     fclose(in);
-    output=img_new(0,0,320,180,depth); output.top_down=top; output.premultiplied=premult; output_props=image_props(&output);
+    output=img_new(0,0,320,180,depth); output.top_down=top; output.premultiplied=premult==1; output_props=image_props(&output);
     temporal_image=temporal;
     int frames[32], count=32;
     for(int t=0;t<32;t++) frames[t]=order==1?31-t:t;
@@ -324,7 +421,7 @@ int main(int argc, char **argv) {
             int window[4]={0,0,320,180}; setIntN(args,kOfxImageEffectPropRenderWindow,4,window);
             CHECK(action(kOfxImageEffectActionRender,idle,args,NULL)==kOfxStatOK,"the idle instance's render failed");
         }
-        if(order==3) e=instance(mode,premult);
+        if(order==3 && i) { instance_free(e); e=instance(mode,premult); }
         OfxPropertySetHandle args=props_new(), needed=props_new();
         setDouble(args,kOfxPropTime,0,t);
         int window[4]={0,0,320,180}; setIntN(args,kOfxImageEffectPropRenderWindow,4,window);
@@ -344,13 +441,18 @@ int main(int argc, char **argv) {
         /* The plugin renders the frame that meets a removal twice, reading its frames again. */
         int most=((t<back?t:back)+1)*(removal_at==t?2:1);
         CHECK(images_out==0,"image leak"); CHECK(reads<=most,"read %d frames at %d",reads,t);
-        output.premultiplied=0; load(&output); output.premultiplied=premult;
+        output.premultiplied=0; load(&output); output.premultiplied=premult==1;
         unsigned char *frame=rendered[t];
         for(int y=179;y>=0;y--) for(int x=0;x<320;x++) {
             float *p=at(&output,x,y); int order4[4]={3,0,1,2};
             for(int c=0;c<4;c++) *frame++=(unsigned char)(fminf(1,fmaxf(0,p[order4[c]]))*255+0.5f);
         }
+        free(args); free(needed);
     }
+    instance_free(e);
+    if(idle) instance_free(idle);
+    for(int t=0;t<32;t++) { free(history[t].pixels); free(history[t].data); free(history_props[t]); }
+    free(output.pixels); free(output.data); free(output_props);
     if(order==4 && getenv("VFX_OFX_REMOVE_DEVICE_AFTER")) {
         CHECK(retries==0,"%d renders failed after the device was removed",retries);
         CHECK(errors_shown==0,"the removal showed an error: %s",last_error);
@@ -361,7 +463,24 @@ int main(int argc, char **argv) {
         if(!failures) printf("playback removal: no render failed, no error shown\n");
     }
     fwrite(rendered,1,sizeof rendered,out);
-    fclose(out); action(kOfxActionUnload,NULL,NULL,NULL);
-    printf("mode %d depth %s top %d premult %d order %d: %d failures\n",mode,depth,top,premult,order,failures);
+    fclose(out);
+    printf("mode %d depth %s top %d premult %d order %d: %d failures\n",mode,depth,top,premult,order,failures-failed_before);
+    return failures>failed_before;
+}
+/* Runs the sequences stdin names, a line each with main's arguments from the input on, separated
+   by tabs, all in this process and so on one device. Prints `case done CODE` after each. */
+static int stream_cases(void) {
+    host.host=props_new(); host.fetchSuite=fetch_suite; plugin->setHost(&host);
+    CHECK(action(kOfxActionLoad,NULL,NULL,NULL)==kOfxStatOK,"load failed");
+    char line[4096];
+    while(fgets(line,sizeof line,stdin)) {
+        line[strcspn(line,"\r\n")]=0;
+        char *argv[9]={"host","plugin"};
+        int argc=2;
+        for(char *field=strtok(line,"\t");field && argc<9;field=strtok(NULL,"\t")) argv[argc++]=field;
+        printf("case done %d\n",argc==9?stream(argv):2);
+        fflush(stdout);
+    }
+    CHECK(action(kOfxActionUnload,NULL,NULL,NULL)==kOfxStatOK,"unload failed");
     return failures?1:0;
 }

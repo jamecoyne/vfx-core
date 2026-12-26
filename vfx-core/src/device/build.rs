@@ -1,16 +1,20 @@
 //! What an effect builds once for each device of a [`DeviceSlot`].
 //!
-//! Two cases are left unhandled on purpose. A build that fails on a working device isn't retried
-//! on that device. A GPU that hangs without the system resetting it keeps making renders time
+//! Two cases are left unhandled on purpose. A build that returns an error or panics on a working
+//! device isn't retried on that device. A GPU that hangs without the system resetting it keeps making renders time
 //! out. In both cases the user has to restart the app. A reset or a new device builds again.
 
 use std::error::Error;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 use super::{Device, DeviceSlot, LossSubscription, NoDevice, panic_message};
-use crate::wgpu;
+use crate::{background, wgpu};
+
+/// How long after a build that failed over an error the device reported the next one may start.
+const RETRY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
 
 type Build<T> = dyn Fn(&Arc<Device>) -> Result<T, NoDevice> + Send + Sync;
 
@@ -20,8 +24,11 @@ type Build<T> = dyn Fn(&Arc<Device>) -> Result<T, NoDevice> + Send + Sync;
 ///
 /// Each build runs on its own thread. [`Self::try_wait`] returns [`NoDevice::Opening`] while the
 /// slot is opening a device or the build is running. While the slot has no device, it returns
-/// the slot's reason. A call that finds the slot without a device drops the value. A failed
-/// build isn't retried on its device.
+/// the slot's reason. A call that finds the slot without a device drops the value.
+///
+/// A build that returned an error or panicked isn't retried on its device. One that failed because
+/// the device reported an error is, after a pause: the error may come from another user of the
+/// device, or from a card that was full.
 ///
 /// When the slot loses a device it opened, the build drops its value on that device from the
 /// slot's loss thread, without waiting for a render. Each user does the same for what it keeps
@@ -82,6 +89,8 @@ enum State<T> {
     Failed {
         device: Arc<Device>,
         why: NoDevice,
+        /// When a build may start again, if it may.
+        next_try: Option<Instant>,
     },
 }
 
@@ -89,6 +98,11 @@ enum State<T> {
 #[derive(Debug, thiserror::Error)]
 #[error("the device reported an error it didn't keep")]
 struct UnkeptError;
+
+/// Whether `why` is an error the device reported.
+fn reported_by_device(why: &NoDevice) -> bool {
+    matches!(why, NoDevice::Unusable(e) if e.is::<wgpu::Error>() || e.is::<UnkeptError>())
+}
 
 impl<T: Send + Sync + 'static> DeviceBuild<T> {
     /// Builds with `build` on each device of `slot`. `build` gets the device so it can keep it, if
@@ -211,16 +225,20 @@ impl<T: Send + Sync + 'static> DeviceBuild<T> {
             State::Building { id: building, .. } if *building == id => {
                 return Err(NoDevice::Opening);
             }
-            State::Failed { device, why } if device.id() == id => return Err(why.clone()),
+            State::Failed {
+                device,
+                why,
+                next_try,
+            } if device.id() == id && next_try.is_none_or(|at| Instant::now() < at) => {
+                return Err(why.clone());
+            }
             _ => {}
         }
         let building = State::Building { id, host_shared };
         let gone = std::mem::replace(&mut *state, building);
         drop(state);
         drop(gone);
-        let spawned = std::thread::Builder::new()
-            .name("vfx device build".into())
-            .spawn(move || self.build_on(device));
+        let spawned = background::spawn("vfx device build", move || self.build_on(device));
         if let Err(e) = spawned {
             // The next call tries again.
             self.replace(State::Empty);
@@ -251,7 +269,11 @@ impl<T: Send + Sync + 'static> DeviceBuild<T> {
                 value: Arc::new(value),
                 device,
             },
-            Err(why) => State::Failed { device, why },
+            Err(why) => State::Failed {
+                next_try: reported_by_device(&why).then(|| Instant::now() + RETRY_AFTER),
+                device,
+                why,
+            },
         };
         drop(state);
         self.build_done.notify_all();
@@ -357,7 +379,6 @@ impl<T: Send + Sync + 'static, S: Send + 'static> Drop for BuildUser<T, S> {
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
-    use std::time::{Duration, Instant};
 
     use super::super::tests::{HostShare, gpu_test_lock, lose, test_gpu};
     use super::*;
@@ -452,7 +473,30 @@ mod tests {
             let _lock = gpu_test_lock();
             let build = failing_build();
             assert!(build.wait().is_err());
+            std::thread::sleep(2 * RETRY_AFTER);
             assert!(matches!(build.try_wait(), Err(NoDevice::Unusable(_))));
+        }
+
+        /// The first build ends while the device reports an error of another user.
+        #[test]
+        fn device_error_is_retried() {
+            let _lock = gpu_test_lock();
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let build: &'static DeviceBuild<Held> =
+                Box::leak(Box::new(DeviceBuild::new(test_slot(), move |device| {
+                    if first.swap(false, Ordering::Relaxed) {
+                        let _invalid = device.gpu().device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("another user's misuse"),
+                            size: 16,
+                            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
+                            mapped_at_creation: false,
+                        });
+                    }
+                    Ok::<_, Infallible>(Held(device.clone()))
+                })));
+            assert!(matches!(build.wait(), Err(NoDevice::Unusable(_))));
+            std::thread::sleep(2 * RETRY_AFTER);
+            assert!(build.wait().is_ok(), "the build stays failed");
         }
 
         #[test]

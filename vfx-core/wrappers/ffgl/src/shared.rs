@@ -1,25 +1,28 @@
-//! Windows GPU frames: two Vulkan RGBA32F images exported to the host's OpenGL context.
-//! Semaphores and EXTERNAL queue family barriers hand ownership of both images between the APIs,
-//! one direction at a time. No frame pixels are mapped or read on the CPU.
+//! Windows GPU frames: two Vulkan images exported to the host's OpenGL context, an input and an
+//! RGBA32F output. Semaphores and EXTERNAL queue family barriers hand ownership of both images
+//! between the APIs, one direction at a time. No frame pixels are mapped or read on the CPU.
 //!
 //! A GPU effect renders between the two images. A CPU effect that draws on the GPU draws on the
-//! same device, shared with it ([`share_device_with_cpu_effects`]), and its output is copied into
-//! the output image ([`Interop::present`]).
+//! same device, shared with it ([`share_device_with_cpu_effects`]). Its input image is 8 bit and
+//! is copied into a frame it samples ([`Interop::take_input`]), and its output is copied into the
+//! output image ([`Interop::present`]).
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ash::vk::Handle;
 use ash::{khr, vk};
 use vfx_core::wgpu::{self, hal};
-use vfx_core::{Context, ParamValues};
+use vfx_core::{Context, ParamValues, background};
 use vfx_core::{DeviceFaults, Frame, Gpu, PollFailure, ReopenBackoff};
 use vfx_host::pipeline::{self, FRAME_FORMAT, Lease, Spec};
 
+use crate::imported_memory::{ImageMemory, MemoryPool, Request};
+use crate::input_compare::InputCompare;
 use crate::{LOG, float_transfer, gl};
 
 /// How long a frame waits for the GPU before the instance goes through RAM, so a GPU that hangs
@@ -31,6 +34,8 @@ const SETUP_GPU_WAIT: Duration = Duration::from_secs(5);
 /// How long after a failure that may clear (a device short of memory, a hang) setup is tried again.
 /// An FFGL instance can live a whole show, and a try costs a stall on the host's render thread.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The shortest time between two drops of the frames a CPU effect reads and draws into.
+const FRAME_DROP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Why the interop can't be used.
 #[derive(Debug)]
@@ -66,7 +71,7 @@ pub enum SetupError {
 
 impl SetupError {
     /// For `map_err`: the failed Vulkan call named `operation`.
-    fn vulkan(operation: &'static str) -> impl FnOnce(vk::Result) -> Self {
+    pub(crate) fn vulkan(operation: &'static str) -> impl FnOnce(vk::Result) -> Self {
         move |source| Self::Vulkan { operation, source }
     }
 }
@@ -99,20 +104,38 @@ static OPEN_DEVICES: Mutex<Vec<Arc<SharedDevice>>> = Mutex::new(Vec::new());
 /// Held for a whole open, which can take seconds while a driver comes back from a reset, so that
 /// instances waiting for the same device get one between them.
 static OPENING: Mutex<()> = Mutex::new(());
-const GL_HANDLE_TYPE_OPAQUE_WIN32_EXT: u32 = 0x9587;
 /// `GL_LAYOUT_TRANSFER_SRC_EXT` for the input image, `GL_LAYOUT_TRANSFER_DST_EXT` for the output.
 const GL_TRANSFER_LAYOUTS: [u32; 2] = [0x9592, 0x9593];
 
 struct SharedDevice {
+    /// First, so its memory is freed before the device goes.
+    memory: MemoryPool,
     gpu: Gpu,
     luid: [u8; 8],
     raw: ash::Device,
     instance: ash::Instance,
     physical_device: vk::PhysicalDevice,
     queue_family: u32,
+    /// See [`supports_texture_input`].
+    texture_input: bool,
+    /// See [`keeps_imported_memory`].
+    reuses_memory: bool,
     /// Held from adding a semaphore to the queue until the submission that carries it, because
     /// instances share this queue and its semaphore lists.
     queue_lock: Mutex<()>,
+}
+
+/// Whether a CPU effect may take its frames as textures on a GPU of this PCI vendor. Only NVIDIA's
+/// may. On any other the effect's input goes through RAM, and its output can still stay on the
+/// GPU.
+fn supports_texture_input(vendor: u32) -> bool {
+    vendor == hal::auxil::db::nvidia::VENDOR
+}
+
+/// Whether the OpenGL driver of this PCI vendor keeps imported memory after its memory object is
+/// deleted, so shared images reuse it.
+fn keeps_imported_memory(vendor: u32) -> bool {
+    vendor == hal::auxil::db::nvidia::VENDOR
 }
 
 /// Where the device of a GL device LUID stands.
@@ -194,15 +217,10 @@ impl SharedDevice {
                 "Vulkan adapter lacks VULKAN_EXTERNAL_MEMORY_WIN32",
             ));
         }
-        // CPU effects read a canvas back in one buffer, as large as allowed.
-        let supported = adapter.limits();
         let desc = wgpu::DeviceDescriptor {
             label: Some("ffgl shared Vulkan device"),
             required_features: features,
-            required_limits: wgpu::Limits {
-                max_buffer_size: supported.max_buffer_size,
-                ..wgpu::Limits::default()
-            },
+            required_limits: vfx_core::device::frame_limits(&adapter.limits()),
             memory_hints: Gpu::memory_hints(),
             ..Default::default()
         };
@@ -244,12 +262,15 @@ impl SharedDevice {
             )
         };
         Ok(Arc::new(Self {
+            memory: MemoryPool::default(),
             gpu,
             luid,
             raw,
             instance,
             physical_device,
             queue_family,
+            texture_input: supports_texture_input(adapter.get_info().vendor),
+            reuses_memory: keeps_imported_memory(adapter.get_info().vendor),
             queue_lock: Mutex::new(()),
         }))
     }
@@ -300,17 +321,14 @@ impl SharedDevice {
 /// when it drops and panics on anything but a loss from that wait. If it panics, what's left of the
 /// device leaks.
 fn retire(device: Arc<SharedDevice>) {
-    let spawned = std::thread::Builder::new()
-        .name("FFGL GPU retire".into())
-        .spawn(move || {
-            while Arc::strong_count(&device) > 1 {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if catch_unwind(AssertUnwindSafe(move || drop(device))).is_err() {
-                LOG.note("warning: dropping a lost device panicked; it stays allocated");
-            }
-        });
-    drop(spawned);
+    let _ = background::spawn("FFGL GPU retire", move || {
+        while Arc::strong_count(&device) > 1 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if catch_unwind(AssertUnwindSafe(move || drop(device))).is_err() {
+            LOG.note("warning: dropping a lost device panicked; it stays allocated");
+        }
+    });
 }
 
 /// Opens the device that shares frames with the current context and shares it with CPU
@@ -332,19 +350,57 @@ pub unsafe fn share_device_with_cpu_effects() -> Result<(), SetupError> {
     Ok(())
 }
 
+/// The pixel format of a shared image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImageFormat {
+    /// What a GPU effect's pipeline reads and writes, and every output image.
+    Rgba32Float,
+    /// A CPU effect's input: its frames are 8 bit.
+    Rgba8,
+}
+
+impl ImageFormat {
+    fn vulkan(self) -> vk::Format {
+        match self {
+            Self::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
+            Self::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+        }
+    }
+
+    fn gl(self) -> u32 {
+        match self {
+            Self::Rgba32Float => gl::RGBA32F as u32,
+            Self::Rgba8 => gl::RGBA8 as u32,
+        }
+    }
+
+    fn texture_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Rgba32Float => FRAME_FORMAT,
+            Self::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+        }
+    }
+}
+
 struct SharedImage {
     texture: wgpu::Texture,
     image: vk::Image,
+    format: ImageFormat,
     gl_texture: u32,
-    gl_memory: u32,
-    // A driver's GL import may keep using the NT handle, so it stays open until GL deletion.
-    handle: OwnedHandle,
-    bytes: u64,
+    /// Dropped after the texture bound to it.
+    memory: ImageMemory,
 }
 
 impl SharedImage {
     /// The Vulkan image and its memory, on any thread. [`Self::import_to_gl`] finishes it.
-    fn new(device: &SharedDevice, size: (u32, u32), input: bool) -> Result<Self, SetupError> {
+    /// `context` is the current OpenGL context, whose freed memory it may reuse.
+    fn new(
+        device: &SharedDevice,
+        size: (u32, u32),
+        format: ImageFormat,
+        input: bool,
+        context: Option<usize>,
+    ) -> Result<Self, SetupError> {
         let d = &device.raw;
         let usage = vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
@@ -356,7 +412,7 @@ impl SharedImage {
             .push_next(&mut external)
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .format(format.vulkan())
             .extent(vk::Extent3D {
                 width: size.0,
                 height: size.1,
@@ -368,7 +424,7 @@ impl SharedImage {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: all handles belong to the matching device; allocations are dedicated.
+        // SAFETY: all handles belong to the matching device.
         // Every error before ownership moves to wgpu releases the image and memory.
         unsafe {
             let mut external_format = vk::PhysicalDeviceExternalImageFormatInfo::default()
@@ -390,14 +446,12 @@ impl SharedImage {
                     &query,
                     &mut properties,
                 )
-                .map_err(SetupError::vulkan("external RGBA32F image"))?;
-            if !external_properties
-                .external_memory_properties
-                .external_memory_features
-                .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
-            {
+                .map_err(SetupError::vulkan("external image format"))?;
+            let external_features =
+                (external_properties.external_memory_properties).external_memory_features;
+            if !external_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
                 return Err(SetupError::Unavailable(
-                    "RGBA32F OPAQUE_WIN32 memory isn't exportable",
+                    "OPAQUE_WIN32 image memory isn't exportable",
                 ));
             }
             let image = d
@@ -407,51 +461,25 @@ impl SharedImage {
             let types = device
                 .instance
                 .get_physical_device_memory_properties(device.physical_device);
-            let Some(memory_type) = types
-                .memory_types_as_slice()
-                .iter()
-                .enumerate()
-                .find(|(i, ty)| {
-                    requirements.memory_type_bits & (1 << i) != 0
-                        && ty
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
-                .map(|(i, _)| i as u32)
-            else {
-                d.destroy_image(image, None);
-                return Err(SetupError::Unavailable(
-                    "no device-local memory for shared image",
-                ));
+            let request = Request {
+                image,
+                requirements,
+                dedicated: !device.reuses_memory
+                    || external_features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY),
+                context,
             };
-            let mut export = vk::ExportMemoryAllocateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            let allocation = vk::MemoryAllocateInfo::default()
-                .push_next(&mut export)
-                .push_next(&mut dedicated)
-                .allocation_size(requirements.size)
-                .memory_type_index(memory_type);
-            let memory = match d.allocate_memory(&allocation, None) {
-                Ok(memory) => memory,
-                Err(e) => {
-                    d.destroy_image(image, None);
-                    return Err(SetupError::Vulkan {
-                        operation: "vkAllocateMemory",
-                        source: e,
-                    });
-                }
-            };
-            if let Err(e) = d.bind_image_memory(image, memory, 0) {
+            let memory = (device.memory)
+                .allocate(&request, &types, &device.instance, d, device.gpu.faults())
+                .inspect_err(|_| d.destroy_image(image, None))?;
+            if let Err(e) = d.bind_image_memory(image, memory.raw(), 0) {
                 d.destroy_image(image, None);
-                d.free_memory(memory, None);
                 return Err(SetupError::Vulkan {
                     operation: "vkBindImageMemory",
                     source: e,
                 });
             }
             let uses = if input {
-                wgpu::TextureUses::COPY_SRC
+                wgpu::TextureUses::COPY_SRC | wgpu::TextureUses::RESOURCE
             } else {
                 wgpu::TextureUses::COPY_DST
             };
@@ -465,9 +493,9 @@ impl SharedImage {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: FRAME_FORMAT,
+                format: format.texture_format(),
                 usage: if input {
-                    wgpu::TextureUsages::COPY_SRC
+                    wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING
                 } else {
                     wgpu::TextureUsages::COPY_DST
                 },
@@ -482,36 +510,31 @@ impl SharedImage {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: desc.dimension,
-                    format: FRAME_FORMAT,
+                    format: format.texture_format(),
                     usage: uses,
                     memory_flags: hal::MemoryFlags::empty(),
                     view_formats: vec![],
                 },
                 None,
-                hal::vulkan::TextureMemory::Dedicated(memory),
+                hal::vulkan::TextureMemory::External,
             );
-            // Ownership of the image and memory moves to wgpu. Their copy layout is set by the first
-            // ownership transfer, before GL or wgpu touches a pixel.
+            // Ownership of the image moves to wgpu. Its copy layout is set by the first
+            // ownership transfer, before GL or wgpu touches a pixel, so wgpu starts from it.
+            let copy_state = if input {
+                wgpu::TextureUses::COPY_SRC
+            } else {
+                wgpu::TextureUses::COPY_DST
+            };
             let texture = device
                 .gpu
                 .device
-                .create_texture_from_hal::<hal::api::Vulkan>(texture, &desc, uses);
-            let export = khr::external_memory_win32::Device::new(&device.instance, d);
-            let handle = export
-                .get_memory_win32_handle(
-                    &vk::MemoryGetWin32HandleInfoKHR::default()
-                        .memory(memory)
-                        .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32),
-                )
-                .map_err(SetupError::vulkan("vkGetMemoryWin32HandleKHR"))?;
-            let handle = OwnedHandle::from_raw_handle(handle as *mut _);
+                .create_texture_from_hal::<hal::api::Vulkan>(texture, &desc, copy_state);
             Ok(Self {
                 texture,
                 image,
+                format,
                 gl_texture: 0,
-                gl_memory: 0,
-                handle,
-                bytes: requirements.size,
+                memory,
             })
         }
     }
@@ -523,30 +546,22 @@ impl SharedImage {
     unsafe fn import_to_gl(&mut self, size: (u32, u32)) -> Result<(), gl::Error> {
         // SAFETY: the caller has the context current, and the handle stays open until deletion.
         unsafe {
-            gl::glCreateMemoryObjectsEXT(1, &mut self.gl_memory);
-            gl::glMemoryObjectParameterivEXT(self.gl_memory, 0x9581, &1); // DEDICATED_MEMORY_OBJECT_EXT
-            gl::glImportMemoryWin32HandleEXT(
-                self.gl_memory,
-                self.bytes,
-                GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
-                self.handle.as_raw_handle(),
-            );
-            let imported = gl::check_error("import Vulkan memory").and_then(|_| {
+            let imported = self.memory.import_to_gl().and_then(|gl_memory| {
                 self.gl_texture = gl::gen_texture();
                 gl::bind_2d(self.gl_texture);
                 gl::glTexStorageMem2DEXT(
                     gl::TEXTURE_2D,
                     1,
-                    gl::RGBA32F as u32,
+                    self.format.gl(),
                     size.0 as i32,
                     size.1 as i32,
-                    self.gl_memory,
+                    gl_memory,
                     0,
                 );
                 gl::nearest_2d(self.gl_texture);
                 gl::bind_2d(0);
                 gl::finish_shared();
-                gl::check_error("bind shared RGBA32F texture")
+                gl::check_error("bind shared texture")
             });
             if imported.is_err() {
                 self.delete();
@@ -562,7 +577,7 @@ impl SharedImage {
         // SAFETY: the owning context is current; GPU accesses have finished.
         unsafe {
             gl::delete_texture(self.gl_texture);
-            gl::glDeleteMemoryObjectsEXT(1, &self.gl_memory);
+            self.memory.delete_from_gl();
         }
     }
 }
@@ -636,7 +651,7 @@ impl SharedSemaphore {
             gl::glGenSemaphoresEXT(1, &mut self.gl);
             gl::glImportSemaphoreWin32HandleEXT(
                 self.gl,
-                GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
+                gl::HANDLE_TYPE_OPAQUE_WIN32_EXT,
                 handle.as_raw_handle(),
             );
             let imported = gl::check_error("import Vulkan semaphore");
@@ -687,7 +702,12 @@ struct VulkanParts {
 }
 
 impl VulkanParts {
-    fn new(device: Arc<SharedDevice>, size: (u32, u32)) -> Result<Self, InteropError> {
+    fn new(
+        device: Arc<SharedDevice>,
+        size: (u32, u32),
+        input_format: ImageFormat,
+        context: Option<usize>,
+    ) -> Result<Self, InteropError> {
         let limit = device.gpu.device.limits().max_texture_dimension_2d;
         if size.0 > limit || size.1 > limit {
             return Err(InteropError::Failed(format!(
@@ -696,8 +716,8 @@ impl VulkanParts {
         }
         Ok(Self {
             size,
-            input: SharedImage::new(&device, size, true)?,
-            output: SharedImage::new(&device, size, false)?,
+            input: SharedImage::new(&device, size, input_format, true, context)?,
+            output: SharedImage::new(&device, size, ImageFormat::Rgba32Float, false, context)?,
             vulkan_finished: SharedSemaphore::new(&device)?,
             gl_finished: SharedSemaphore::new(&device)?,
             device,
@@ -708,22 +728,26 @@ impl VulkanParts {
     ///
     /// # Safety
     /// The host's GL context must be current.
-    unsafe fn open_here(size: (u32, u32)) -> Result<Self, InteropError> {
+    unsafe fn open_here(size: (u32, u32), input_format: ImageFormat) -> Result<Self, InteropError> {
         // SAFETY: the caller has the current context.
         let luid = unsafe { gl::shared_memory_luid() }
             .map_err(|e| InteropError::Unsupported(e.to_string()))?;
         let device =
             SharedDevice::open(luid).map_err(|e| InteropError::Unsupported(e.to_string()))?;
-        Self::new(device, size)
+        Self::new(device, size, input_format, Some(gl::current_context()))
     }
 
     /// All of a reopen's work that can leave the render thread. A panic is a failed try.
-    fn open_and_make(luid: [u8; 8], size: (u32, u32)) -> Result<Self, InteropError> {
+    fn open_and_make(
+        luid: [u8; 8],
+        size: (u32, u32),
+        input_format: ImageFormat,
+    ) -> Result<Self, InteropError> {
         catch_unwind(|| {
             let device =
                 SharedDevice::open(luid).map_err(|e| InteropError::Unsupported(e.to_string()))?;
             device.answers()?;
-            Self::new(device, size)
+            Self::new(device, size, input_format, None)
         })
         .unwrap_or_else(|_| Err(InteropError::Failed("opening the device panicked".into())))
     }
@@ -737,12 +761,15 @@ struct SetupOnThread {
 }
 
 impl SetupOnThread {
-    fn start(luid: [u8; 8], size: (u32, u32)) -> Result<Self, InteropError> {
+    fn start(
+        luid: [u8; 8],
+        size: (u32, u32),
+        input_format: ImageFormat,
+    ) -> Result<Self, InteropError> {
         let (send, answer) = channel();
-        std::thread::Builder::new()
-            .name("FFGL GPU open".into())
-            // Nobody may be waiting by the end, which drops what it made.
-            .spawn(move || drop(send.send(VulkanParts::open_and_make(luid, size))))
+        // Nobody may be waiting by the end, which drops what it made.
+        let open = move || drop(send.send(VulkanParts::open_and_make(luid, size, input_format)));
+        background::spawn("FFGL GPU open", open)
             .map_err(|e| InteropError::Failed(format!("no thread to open a device on: {e}")))?;
         Ok(Self {
             size,
@@ -752,7 +779,40 @@ impl SetupOnThread {
     }
 }
 
+/// The frames a CPU effect reads and draws into, each made when first asked for.
+#[derive(Default)]
+struct EffectFrames {
+    /// The effect's copy of the input image, which it samples.
+    input: OnceLock<Frame>,
+    /// Compares the input image with `input` before [`Interop::take_input`] copies it over.
+    input_compare: OnceLock<InputCompare>,
+    /// Whether `input` holds the input of an earlier [`Interop::take_input`].
+    input_taken: AtomicBool,
+    output: OnceLock<Frame>,
+    dropped_at: Option<Instant>,
+}
+
+impl EffectFrames {
+    /// Drops the frames, so the next use makes them again, unless the last drop was less than
+    /// [`FRAME_DROP_INTERVAL`] before `now`.
+    fn drop_all(&mut self, now: Instant) {
+        if (self.dropped_at).is_none_or(|at| now.duration_since(at) >= FRAME_DROP_INTERVAL) {
+            *self = Self {
+                dropped_at: Some(now),
+                ..Self::default()
+            };
+        }
+    }
+}
+
 /// The shared images and semaphores of one plugin instance at one frame size.
+///
+/// One API owns both images at a time, and `device_owns_images` says which. GL owns them
+/// between frames, and only then may it draw into them or delete them.
+/// [`Self::take_input`] hands them to the device and sets the flag. [`Self::present`] and
+/// [`Self::return_images`] hand them back and clear it, and each first reads it to know
+/// whether a handover to the device is still due. A frame that fails in between leaves the
+/// flag set on an interop its slot then stops using.
 pub struct Interop {
     size: (u32, u32),
     /// [`FRAME_GPU_WAIT`], or `VFX_FFGL_GPU_WAIT_MS` when set, which tests the hang path.
@@ -768,8 +828,12 @@ pub struct Interop {
     canvas_to_host: gl::Blit,
     /// Set on an interop a reopen made, until [`Self::present`] has shown a frame the effect drew
     /// on the new device. The log line it leaves is how a test tells that the effect draws on the
-    /// GPU again, and not only that the interop is back.
+    /// GPU again, and not only that the interop is back. The line also says whether that frame
+    /// went in as a texture.
     first_present_after_reopen: AtomicBool,
+    frames: EffectFrames,
+    /// Whether the device owns both images. See the type's doc.
+    device_owns_images: AtomicBool,
     /// Last, to drop after what was made on it.
     device: Arc<SharedDevice>,
 }
@@ -834,6 +898,8 @@ impl Interop {
                 host_to_canvas,
                 canvas_to_host,
                 first_present_after_reopen: AtomicBool::new(false),
+                frames: EffectFrames::default(),
+                device_owns_images: AtomicBool::new(false),
             };
             let handoff = {
                 let _queue = interop.lock_queue();
@@ -866,6 +932,11 @@ impl Interop {
     /// The device both images are on.
     pub fn gpu(&self) -> &Gpu {
         &self.device.gpu
+    }
+
+    /// See [`supports_texture_input`]. Without it, only [`Self::output`] is used.
+    pub fn supports_texture_input(&self) -> bool {
+        self.device.texture_input
     }
 
     fn lock_queue(&self) -> MutexGuard<'_, ()> {
@@ -902,20 +973,123 @@ impl Interop {
         }
     }
 
-    /// Shows `frame`, a CPU effect's output drawn on this device, in the host's framebuffer:
+    /// The frame a CPU effect samples, which [`Self::take_input`] fills. In the input image's
+    /// format, at this interop's size.
+    pub fn input(&self) -> &Frame {
+        self.frames.input.get_or_init(|| {
+            let format = self.input.format.texture_format();
+            Frame::new(&self.device.gpu, self.size.0, self.size.1, format)
+        })
+    }
+
+    /// The frame a CPU effect draws its output into, which [`Self::present`] shows.
+    pub fn output(&self) -> &Frame {
+        self.frames
+            .output
+            .get_or_init(|| Frame::new(&self.device.gpu, self.size.0, self.size.1, FRAME_FORMAT))
+    }
+
+    /// Draws the host's texture into the input image, straight and top down.
+    ///
+    /// # Safety
+    /// The host's context must be current and GL must own both images; `texture` is the host's
+    /// input texture with this interop's image size and allocated size `hardware`.
+    pub unsafe fn fill_input(&self, texture: u32, hardware: (u32, u32), host_fbo: u32) {
+        let max_uv = [
+            self.size.0 as f32 / hardware.0.max(1) as f32,
+            self.size.1 as f32 / hardware.1.max(1) as f32,
+        ];
+        // SAFETY: the caller has the context current and supplies valid host objects.
+        unsafe {
+            gl::clear_errors();
+            self.input_framebuffer.draw_into(host_fbo, || {
+                self.host_to_canvas.draw(texture, gl::TEXTURE_2D, max_uv)
+            });
+        }
+    }
+
+    /// Hands both images to the device and copies the input image into [`Self::input`], after
+    /// [`Self::fill_input`]. The device then owns the images until [`Self::present`] or
+    /// [`Self::return_images`], so GL must not touch them in between.
+    ///
+    /// Returns whether the input differs from the last call's in any texel, or there was no
+    /// last call. It waits for the device to know.
+    ///
+    /// # Safety
+    /// The host's context must be current and GL must own both images.
+    pub unsafe fn take_input(&self) -> Result<bool, InteropError> {
+        let input = self.input();
+        let compare = (self.frames.input_compare).get_or_init(|| {
+            InputCompare::new(&self.device.gpu, &self.input.texture, &input.texture)
+        });
+        let _queue = self.lock_queue();
+        let gpu = &self.device.gpu;
+        // SAFETY: GL owns both images, the queue lock is held, and the context is current.
+        unsafe { self.hand_images_to_vulkan() }?;
+        self.device_owns_images.store(true, Ordering::Relaxed);
+        let compared = self.frames.input_taken.swap(true, Ordering::Relaxed);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        if compared {
+            compare.record(&mut encoder);
+        }
+        encoder.copy_texture_to_texture(
+            self.input.texture.as_image_copy(),
+            input.texture.as_image_copy(),
+            self.extent(),
+        );
+        let submitted = gpu.queue.submit([encoder.finish()]);
+        if !compared {
+            return Ok(true);
+        }
+        compare.map();
+        // Work another thread submits after this, such as a face detection, isn't waited for.
+        let waited = self
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submitted),
+                timeout: Some(self.frame_gpu_wait),
+            })
+            .map(|_| ());
+        let changed = compare.changed();
+        waited?;
+        changed.ok_or_else(|| InteropError::Failed("the input compare wasn't mapped".into()))
+    }
+
+    /// Gives the images back to GL without showing a frame, after a [`Self::take_input`] whose
+    /// render failed. Does nothing while GL owns them.
+    ///
+    /// # Safety
+    /// The host's context must be current.
+    pub unsafe fn return_images(&self) -> Result<(), InteropError> {
+        if !self.device_owns_images.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let _queue = self.lock_queue();
+        // An error the failed render's own GL calls left is not the handover's.
+        // SAFETY: the context is current.
+        unsafe { gl::clear_errors() };
+        // SAFETY: the device owns both images, the queue lock is held, and the context is
+        // current.
+        unsafe { self.hand_images_to_gl() }?;
+        // SAFETY: the context is current.
+        Ok(unsafe { gl::check_error("Vulkan to GL handoff") }?)
+    }
+
+    /// Shows [`Self::output`], which a CPU effect drew on this device, in the host's framebuffer:
     /// copied into the output image, which GL draws premultiplied and flipped, with no trip
     /// through RAM. The effect's draw is ahead of the copy on the same queue.
     ///
     /// # Safety
-    /// The host's context must be current, with its framebuffer bound; `frame` is
-    /// [`FRAME_FORMAT`] at this interop's size, on its device.
-    pub unsafe fn present(&self, frame: &Frame) -> Result<(), InteropError> {
+    /// The host's context must be current, with its framebuffer bound.
+    pub unsafe fn present(&self) -> Result<(), InteropError> {
+        let frame = self.output();
         let _queue = self.lock_queue();
         let gpu = &self.device.gpu;
-        // SAFETY: GL owns both images, the queue lock is held, and the context is current.
-        unsafe {
-            gl::clear_errors();
-            self.hand_images_to_vulkan()?;
+        // SAFETY: the context is current.
+        unsafe { gl::clear_errors() };
+        let input_was_texture = self.device_owns_images.load(Ordering::Relaxed);
+        if !input_was_texture {
+            // SAFETY: GL owns both images, the queue lock is held, and the context is current.
+            unsafe { self.hand_images_to_vulkan() }?;
         }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_texture(
@@ -930,7 +1104,13 @@ impl Interop {
             .first_present_after_reopen
             .swap(false, Ordering::Relaxed)
         {
-            LOG.note("a CPU effect's frame drawn on a new device reached the host");
+            LOG.note(match input_was_texture {
+                true => {
+                    "a CPU effect's frame drawn on a new device reached the host, from a \
+                     texture input"
+                }
+                false => "a CPU effect's frame drawn on a new device reached the host",
+            });
         }
         Ok(())
     }
@@ -953,17 +1133,7 @@ impl Interop {
         // SAFETY: GL owns both images, the caller supplies valid host objects, and the queue lock
         // is held.
         unsafe {
-            gl::clear_errors();
-            self.input_framebuffer.draw_into(host_fbo, || {
-                self.host_to_canvas.draw(
-                    texture,
-                    gl::TEXTURE_2D,
-                    [
-                        w as f32 / hardware.0.max(1) as f32,
-                        h as f32 / hardware.1.max(1) as f32,
-                    ],
-                )
-            });
+            self.fill_input(texture, hardware, host_fbo);
             self.hand_images_to_vulkan()?;
         }
         let spec = Spec {
@@ -973,24 +1143,32 @@ impl Interop {
             height: h,
             has_layer: false,
         };
-        let mut lease = Lease::new(gpu, self.device.raw.handle().as_raw() as usize, &spec);
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_texture(
-            self.input.texture.as_image_copy(),
-            lease.input().texture.as_image_copy(),
-            self.extent(),
-        );
-        gpu.queue.submit([encoder.finish()]);
-        lease.render(gpu);
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_texture(
-            lease.output().texture.as_image_copy(),
-            self.output.texture.as_image_copy(),
-            self.extent(),
-        );
-        gpu.queue.submit([encoder.finish()]);
+        let rendered = pipeline::checked(gpu, || {
+            let mut lease = Lease::new(gpu, self.device.raw.handle().as_raw() as usize, &spec);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(
+                self.input.texture.as_image_copy(),
+                lease.input().texture.as_image_copy(),
+                self.extent(),
+            );
+            gpu.queue.submit([encoder.finish()]);
+            lease.render(gpu);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(
+                lease.output().texture.as_image_copy(),
+                self.output.texture.as_image_copy(),
+                self.extent(),
+            );
+            gpu.queue.submit([encoder.finish()]);
+            lease
+        });
+        // Also after an error, because GL needs both images back.
         // SAFETY: the copies are submitted, and the caller has the context current.
-        unsafe { self.draw_output_to_host() }
+        unsafe { self.draw_output_to_host() }?;
+        rendered
+            .map_err(|e| InteropError::Failed(e.to_string()))?
+            .keep();
+        Ok(())
     }
 
     /// GL releases both images and signals `gl_finished`; the queue waits for that and acquires
@@ -1032,13 +1210,12 @@ impl Interop {
         Ok(())
     }
 
-    /// Vulkan releases both images and finishes; GL takes them and draws the output image into
-    /// the host's bound framebuffer, premultiplied and flipped.
+    /// Vulkan releases both images and finishes, and GL takes them.
     ///
     /// # Safety
     /// The host's context must be current, Vulkan must own both images with its work on them
     /// submitted, and the queue lock must be held.
-    unsafe fn draw_output_to_host(&self) -> Result<(), InteropError> {
+    unsafe fn hand_images_to_gl(&self) -> Result<(), InteropError> {
         let gpu = &self.device.gpu;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         // SAFETY: the caller's copies are ahead of this release, and the caller holds the lock.
@@ -1049,8 +1226,21 @@ impl Interop {
         gpu.queue.submit([encoder.finish()]);
         self.wait_for_gpu(self.frame_gpu_wait)?;
         // SAFETY: Vulkan finished writing and released the images before GL reads them.
+        unsafe { self.gl_wait_for_vulkan() };
+        self.device_owns_images.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Hands the images to GL ([`Self::hand_images_to_gl`]) and draws the output image into the
+    /// host's bound framebuffer, premultiplied and flipped.
+    ///
+    /// # Safety
+    /// As for [`Self::hand_images_to_gl`].
+    unsafe fn draw_output_to_host(&self) -> Result<(), InteropError> {
+        // SAFETY: the caller has the context current, holds the queue lock, and the device
+        // owns both images with its work on them submitted.
         unsafe {
-            self.gl_wait_for_vulkan();
+            self.hand_images_to_gl()?;
             self.canvas_to_host
                 .draw(self.output.gl_texture, gl::TEXTURE_2D, [1.0, 1.0]);
             Ok(gl::check_error("Vulkan to GL handoff")?)
@@ -1206,36 +1396,10 @@ impl Interop {
     }
 }
 
-/// The frame a CPU effect draws its output into, and the device it's on. A frame can't be used on
-/// another device: wgpu looks its ids up in that device's own tables, and a reopen's new device can
-/// come with a setup in the same call that finds the old one gone.
-pub struct OutputFrame {
-    frame: Frame,
-    faults: DeviceFaults,
-}
-
-impl OutputFrame {
-    pub fn frame(&self) -> &Frame {
-        &self.frame
-    }
-
-    /// Keeps `kept` if it is on `gpu` at `size`, and makes a new frame otherwise.
-    pub fn keep_or_make(kept: &mut Option<Self>, gpu: &Gpu, size: (u32, u32)) {
-        let faults = gpu.faults();
-        let usable = kept.as_ref().is_some_and(|output| {
-            (output.frame.width, output.frame.height) == size && output.faults.same_device(&faults)
-        });
-        if !usable {
-            *kept = Some(Self {
-                frame: Frame::new(gpu, size.0, size.1, FRAME_FORMAT),
-                faults,
-            });
-        }
-    }
-}
-
 /// One instance's way to the interop: what it has, and whether and when it may try for one.
 pub struct InteropSlot {
+    /// The format of every interop's input image.
+    input_format: ImageFormat,
     current: Option<Interop>,
     /// An interop the GPU hasn't finished with, deleted once it has.
     hung: Option<Interop>,
@@ -1259,11 +1423,14 @@ pub struct InteropSlot {
     calls_until_forced_loss: Option<u32>,
     /// See [`Self::inject_loss_before_present`].
     presents_until_forced_loss: Option<u32>,
+    /// See [`Self::hang_due`].
+    presents_until_forced_hang: Option<u32>,
 }
 
 impl InteropSlot {
-    pub fn new(disabled: bool) -> Self {
+    pub fn new(disabled: bool, input_format: ImageFormat) -> Self {
         Self {
+            input_format,
             current: None,
             hung: None,
             disabled,
@@ -1275,11 +1442,20 @@ impl InteropSlot {
             set_up_at: None,
             calls_until_forced_loss: None,
             presents_until_forced_loss: None,
+            presents_until_forced_hang: None,
         }
     }
 
     pub fn current(&self) -> Option<&Interop> {
         self.current.as_ref()
+    }
+
+    /// Has the interop make the frames for a CPU effect again, after a render that failed with a GPU
+    /// error. The GPU may have refused one of them, and a refused texture stays unusable.
+    pub fn drop_effect_frames(&mut self) {
+        if let Some(interop) = &mut self.current {
+            interop.frames.drop_all(Instant::now());
+        }
     }
 
     /// The interop at `size`, set up if the instance has none and may try.
@@ -1289,6 +1465,9 @@ impl InteropSlot {
     pub unsafe fn ready(&mut self, size: (u32, u32)) -> Option<&Interop> {
         self.inject_loss();
         self.check_device();
+        if let Some(interop) = &self.current {
+            interop.device.memory.free_abandoned();
+        }
         if let Some(hung) = self.hung.take() {
             if hung.gpu_is_idle() {
                 // SAFETY: the context is current and the GPU has finished.
@@ -1354,9 +1533,10 @@ impl InteropSlot {
             unsafe { self.start_setup_on_thread(size) };
             return;
         }
+        let input_format = self.input_format;
         // A setup that panics on a lost device would otherwise fail every frame from here on.
         // SAFETY: the context is current.
-        match catch_unwind(|| unsafe { VulkanParts::open_here(size) }) {
+        match catch_unwind(|| unsafe { VulkanParts::open_here(size, input_format) }) {
             // SAFETY: the caller has the context current.
             Ok(Ok(parts)) => unsafe { self.finish_setup(parts, None) },
             Ok(Err(e)) => self.record_setup_error(e),
@@ -1370,7 +1550,7 @@ impl InteropSlot {
         // SAFETY: the caller has the context current.
         let started = unsafe { gl::shared_memory_luid() }
             .map_err(|e| InteropError::Unsupported(e.to_string()))
-            .and_then(|luid| SetupOnThread::start(luid, size));
+            .and_then(|luid| SetupOnThread::start(luid, size, self.input_format));
         match started {
             Ok(setup) => self.setup_on_thread = Some(setup),
             Err(e) => self.record_setup_error(e),
@@ -1429,7 +1609,23 @@ impl InteropSlot {
         let count = |name| std::env::var(name).ok()?.parse().ok();
         self.calls_until_forced_loss = count("VFX_FFGL_LOSE_DEVICE_AFTER");
         self.presents_until_forced_loss = count("VFX_FFGL_LOSE_DEVICE_IN_PRESENT");
+        self.presents_until_forced_hang = count("VFX_FFGL_HANG_IN_PRESENT");
         self.current = Some(interop);
+    }
+
+    /// Counts one present down and returns whether it is the one `VFX_FFGL_HANG_IN_PRESENT`,
+    /// read at setup, names. Only tests set that variable. The caller then records
+    /// [`InteropError::Hung`] in place of presenting, as it would if the GPU hadn't finished in
+    /// time, so frames go through RAM while the device stays up.
+    pub fn hang_due(&mut self) -> bool {
+        let Some(presents) = &mut self.presents_until_forced_hang else {
+            return false;
+        };
+        *presents = presents.saturating_sub(1);
+        if *presents == 0 {
+            self.presents_until_forced_hang = None;
+        }
+        self.presents_until_forced_hang.is_none()
     }
 
     /// Destroys the interop's device when `VFX_FFGL_LOSE_DEVICE_AFTER`, read at setup, has counted
@@ -1587,7 +1783,7 @@ mod tests {
 
     /// A slot with an interop on `gpu`. An interop needs a GL context, so this has its record only.
     fn slot_on(gpu: &Gpu) -> InteropSlot {
-        let mut slot = InteropSlot::new(false);
+        let mut slot = InteropSlot::new(false, ImageFormat::Rgba32Float);
         slot.device_faults = Some(gpu.faults());
         slot
     }
@@ -1606,31 +1802,26 @@ mod tests {
         (open(), open())
     }
 
-    /// The path a stale frame takes: an interop on a new device, of the same size, with the frame
-    /// still kept from the old one.
-    #[test]
-    fn keep_or_make_reuses_only_same_device_and_size() {
-        let (a, b) = two_devices();
-        let mut kept = None;
-        OutputFrame::keep_or_make(&mut kept, &a, (64, 32));
-        let on_a = kept.as_ref().unwrap().frame.texture.clone();
-        OutputFrame::keep_or_make(&mut kept, &a, (64, 32));
-        assert!(
-            kept.as_ref().unwrap().frame.texture == on_a,
-            "same device and size made a new frame"
-        );
-        OutputFrame::keep_or_make(&mut kept, &a, (32, 32));
-        assert_eq!(kept.as_ref().unwrap().frame.width, 32);
-        OutputFrame::keep_or_make(&mut kept, &b, (32, 32));
-        assert!(
-            kept.as_ref().unwrap().faults.same_device(&b.faults()),
-            "the frame stayed on the old device"
-        );
-    }
-
     /// Whether the slot is waiting to set up on a new device.
     fn waiting_for_new_device(slot: &InteropSlot) -> bool {
         slot.no_setup_before.is_some() && slot.backoff.is_some() && !slot.disabled
+    }
+
+    /// An error on every render drops the frames once a second, not once a render.
+    #[test]
+    fn effect_frame_drops_pause() {
+        let (gpu, _) = two_devices();
+        let mut frames = EffectFrames::default();
+        let start = Instant::now();
+        let mut dropped_after = |ms| {
+            (frames.output).get_or_init(|| Frame::new(&gpu, 8, 8, FRAME_FORMAT));
+            frames.drop_all(start + Duration::from_millis(ms));
+            frames.output.get().is_none()
+        };
+        assert_eq!(
+            [0, 500, 999, 1000, 1500].map(&mut dropped_after),
+            [true, false, false, true, false]
+        );
     }
 
     /// Effects that share a device: one being lost leaves the other's slot alone, whichever was
@@ -1678,7 +1869,7 @@ mod tests {
         for reopen in [false, true] {
             let (a, _b) = two_devices();
             a.watch_faults();
-            let mut slot = InteropSlot::new(false);
+            let mut slot = InteropSlot::new(false, ImageFormat::Rgba32Float);
             if reopen {
                 slot.retry_on_backoff();
             }
@@ -1788,15 +1979,23 @@ mod tests {
     }
 
     #[test]
+    fn texture_input_requires_nvidia() {
+        use hal::auxil::db::{amd, intel, nvidia};
+        assert!(supports_texture_input(nvidia::VENDOR));
+        assert!(!supports_texture_input(amd::VENDOR));
+        assert!(!supports_texture_input(intel::VENDOR));
+    }
+
+    #[test]
     fn record_setup_error_disables_before_loss() {
-        let mut fresh = InteropSlot::new(false);
+        let mut fresh = InteropSlot::new(false, ImageFormat::Rgba32Float);
         fresh.record_setup_error(InteropError::Unsupported("no adapter".into()));
         assert!(fresh.disabled);
     }
 
     #[test]
     fn record_setup_error_retries_after_loss() {
-        let mut after_loss = InteropSlot::new(false);
+        let mut after_loss = InteropSlot::new(false, ImageFormat::Rgba32Float);
         after_loss.retry_on_backoff();
         let first = after_loss.no_setup_before.expect("a time to try");
         after_loss.record_setup_error(InteropError::Unsupported("no adapter".into()));

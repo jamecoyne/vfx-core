@@ -52,6 +52,20 @@ draws on the GPU (segcam's swarm) draws its output into a texture there
 host's framebuffer like a GPU effect's, with no readback. A render the effect draws on the
 CPU is uploaded into the texture.
 
+A CPU effect whose `frames_held` is 0 also gets the frame as a texture
+(`FrameIn::Texture`), on macOS and on Windows when the host's OpenGL runs on an NVIDIA GPU.
+With any other GPU on Windows the input goes through RAM and the output stays on the GPU.
+For the texture input on Windows, the host's texture is drawn into
+an 8 bit shared image and copied into a frame the effect samples. The frame's pixels are
+read back only when the effect asks for them. A compute pass compares the shared image with
+the last frame's copy texel by texel before the copy, and one flag is read back. So a frame
+that repeats the one before is known exactly.
+
+A repeat of the frame last shown, with the same values, size and output texture, is not
+rendered again. The plugin draws the output it kept. It renders again only while the effect
+reported its last picture incomplete and the host has stopped bringing new frames
+(`vfx_core::hold::RepeatRule`).
+
 If sharing can't be set up (missing extensions, a device mismatch, unsupported export
 formats or a setup error), the plugin reads the texture back through RAM instead.
 A Windows shared render error also disables sharing for that instance and uses RAM;
@@ -70,6 +84,8 @@ the instance goes through RAM and tries the shared path again 60 s later, once t
 finished with the old images; if it never does, they are leaked rather than waited on.
 A CPU effect's shared images are allocated once a device is shared with OpenGL. They are kept
 until the frame size changes.
+NVIDIA's OpenGL driver keeps imported memory after its memory object is deleted. So on NVIDIA the
+memory of a deleted image goes to a pool on the device, and the next image that fits uses it again.
 Headless GPU setup uses Vulkan, Metal or DX12 so wgpu leaves the host's
 OpenGL context alone. On Windows, GL draws convert the row order and alpha before
 readback and after upload; the RAM buffers already match the pipeline's canvas.
@@ -82,6 +98,8 @@ effects' output too.
 median and p95 milliseconds of the readback, the render and the upload, with the parameter
 values, to `vfx-ffgl-timing.log` in the temp directory. For output kept on the GPU the upload
 is the copy into the output image and the handoff to GL, waiting for the effect's GPU work.
+With a texture input the readback is the draw into the shared image, its handover to the
+device and the compare with the last frame.
 It waits for the host's GL work around each frame, so leave it off outside measurements.
 
 ## Testing without Resolume

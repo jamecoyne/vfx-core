@@ -774,8 +774,8 @@ fn notarize(file: &Path, profile: &str) -> Result<()> {
         .args(["--keychain-profile", profile, "--wait"]))
 }
 
-/// A component package that installs `bundle` into `location`, never relocated to a copy
-/// with the same bundle ID elsewhere on disk.
+/// A component package that installs `bundle` into `location`, over any version there and never
+/// relocated to a copy with the same bundle ID elsewhere on disk.
 fn pkgbuild(bundle: &Path, pkg: &Path, id: &str, version: &str, location: &str) -> Result<()> {
     let stage = std::env::temp_dir().join(format!("vfx-pkg-{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
@@ -793,9 +793,13 @@ fn pkgbuild(bundle: &Path, pkg: &Path, id: &str, version: &str, location: &str) 
         .args(["--analyze", "--root"])
         .arg(&stage)
         .arg(&components))?;
-    run(Command::new("plutil")
-        .args(["-replace", "0.BundleIsRelocatable", "-bool", "NO"])
-        .arg(&components))?;
+    // Without the second one, Installer keeps an installed bundle that has a higher version, as
+    // v0.1.1's 1.0.0, and still reports success.
+    for key in ["0.BundleIsRelocatable", "0.BundleIsVersionChecked"] {
+        run(Command::new("plutil")
+            .args(["-replace", key, "-bool", "NO"])
+            .arg(&components))?;
+    }
     let mut cmd = Command::new("pkgbuild");
     cmd.env("COPYFILE_DISABLE", "1")
         .arg("--root")

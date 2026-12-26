@@ -527,14 +527,14 @@ impl Interop {
         let (w, h) = self.size;
         // SAFETY: the caller's context and texture, passed on.
         unsafe { self.fill_input(texture, hardware, host_fbo) };
+        let spec = Spec {
+            values,
+            ctx,
+            width: w,
+            height: h,
+            has_layer: false,
+        };
         vfx_host::pipeline::checked(gpu, || {
-            let spec = Spec {
-                values,
-                ctx,
-                width: w,
-                height: h,
-                has_layer: false,
-            };
             let mut lease = Lease::new(gpu, vfx_host::pool_key(&self.device), &spec);
             let extent = wgpu::Extent3d {
                 width: w,
@@ -556,8 +556,10 @@ impl Interop {
                 extent,
             );
             gpu.queue.submit(Some(encoder.finish()));
+            lease
         })
-        .map_err(InteropError::Gpu)?;
+        .map_err(InteropError::Gpu)?
+        .keep();
         // SAFETY: the caller has the context current.
         unsafe { self.present() }
     }

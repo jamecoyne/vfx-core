@@ -19,6 +19,10 @@ pub struct Context {
     pub scale: [f32; 2],
     /// Whether CPU frames hold premultiplied colour. GPU frames are always straight.
     pub premultiplied: bool,
+    /// Whether transparent pixels of straight CPU frames may hold colour that isn't meant to be
+    /// seen, as footage under an After Effects mask does. An effect that looks at colour weighs
+    /// it by alpha then.
+    pub hidden_color: bool,
     /// Frames a second of the clip or stream, where the host says.
     pub frame_rate: Option<f64>,
 }
@@ -31,6 +35,7 @@ impl Context {
             frame: 0,
             scale: [1.0, 1.0],
             premultiplied: false,
+            hidden_color: false,
             frame_rate: None,
         }
     }
@@ -126,14 +131,23 @@ pub trait CpuEffect: Send {
     }
 
     /// Whether the effect keeps computed state between renders. Hosts that can keep one
-    /// effect per instance then do (OpenFX, FFGL, the preview); After Effects never does. What
-    /// it keeps must not change any frame, even when earlier frames change upstream or a host
+    /// effect per instance then do (OpenFX, FFGL, the preview). After Effects keeps
+    /// one per input layer and [state key](Self::state_key), which any thread may render with.
+    /// What it keeps must not change any frame, even when earlier frames change upstream or a host
     /// can't hand one over, except under a
     /// [fetch budget](crate::cpu::FrameSource::fetch_budget), where a render may
     /// draw what it kept until it has read the rest: `vfx_host::contract::check`
     /// tests an effect for that.
     fn keeps_state(&self) -> bool {
         false
+    }
+
+    /// Names the values that decide what the effect [keeps](Self::keeps_state). After
+    /// Effects renders with the same kept effect while this stays the same, whatever
+    /// the other values do, so changing or animating those doesn't start over. By
+    /// default every value counts.
+    fn state_key(&self, params: &ParamValues) -> String {
+        format!("{params:?}")
     }
 
     /// Forgets everything derived from earlier frames, because the host's frames no longer follow
@@ -202,6 +216,10 @@ pub struct Report {
     pub gpu_fault: Option<String>,
     /// Whether its tile atlas is full, so it leaves out its oldest windows.
     pub atlas_full: bool,
+    /// A sentence on what to change so that the tile atlas needs less room.
+    pub atlas_hint: Option<&'static str>,
+    /// The GPU memory its tile atlas holds. A host that keeps several effects can bound their sum.
+    pub atlas_bytes: u64,
     /// Whether the last render drew less than its time and values ask for, because work it
     /// needs hasn't finished on the GPU or on a thread the effect runs. A render of the same
     /// time and values may then draw a different picture, so a host that skips unchanged

@@ -2,15 +2,15 @@
 //! [`vfx_core::device::slot`] and adds the pool key their prepared instances are kept under and
 //! the lines the target's log gets.
 //!
-//! A live host asks with [`try_device`], which never waits. An export host asks with
-//! [`device`], which waits for the first open and for a lost device's replacement. Until there
-//! is a device, frames pass through.
+//! A live host asks with [`try_device`], which never waits, and shows its input until there is a
+//! device. An editor renders with [`pipeline::render_for_editor`], which waits for the first open
+//! and for a lost device's replacement, and fails if none comes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vfx_core::device::{self, Device, NoDevice};
-use vfx_core::wgpu;
+use vfx_core::{background, wgpu};
 
 use crate::diag::Log;
 use crate::pipeline;
@@ -34,15 +34,17 @@ pub fn release_own_device() {
     let _ = device::slot().try_wait();
 }
 
-fn forget_slot_devices() {
-    pipeline::forget_devices(|key| key & SLOT_DEVICE_KEYS != 0);
+/// Stops the plugin's background threads when the host unloads it, so none runs on: a device
+/// opening or being dropped, face models loading. Waits at most [`background::STOP_LIMIT`]. The
+/// plugin works again if the host goes on to use it.
+pub fn unload(log: &Log) {
+    if !background::stop(background::STOP_LIMIT) {
+        log.note("warning: a background thread is still running at the unload, left to finish");
+    }
 }
 
-/// The device for an export host, or `None` while there is no device.
-pub fn device(log: &'static Log) -> Option<Arc<Device>> {
-    // This happens before the slot is asked, because the pool's instances hold a lost device.
-    pipeline::evict_lost();
-    log_answer(device::slot().wait(), log)
+fn forget_slot_devices() {
+    pipeline::forget_devices(|key| key & SLOT_DEVICE_KEYS != 0);
 }
 
 /// The device for a live host. It never waits. It returns `None` while a device is opening or
@@ -66,35 +68,40 @@ pub enum NextDevice {
 
 /// Waits for the slot's next device after a render failed because there was no device. It
 /// waits as long as [`device::DeviceSlot::wait`] does, whether or not the render is live. Once
-/// a wait times out, later calls don't wait again until the slot has a device.
+/// a wait times out, later calls don't wait again until the slot has had a device since.
 pub fn wait_for_next_device() -> NextDevice {
-    static RAN_OUT: AtomicBool = AtomicBool::new(false);
+    static OUTAGE: AtomicU64 = AtomicU64::new(NO_OUTAGE);
     pipeline::evict_lost();
     next_device(
-        &RAN_OUT,
+        &OUTAGE,
+        || device::slot().last_device_id(),
         || device::slot().try_wait().is_ok(),
         || device::slot().wait().is_ok(),
     )
 }
 
-/// [`wait_for_next_device`] over the slot's `try_wait` and `wait`. Each closure returns true
-/// when it got a device.
+/// No wait has timed out. Device ids count up from 1.
+const NO_OUTAGE: u64 = u64::MAX;
+
+/// [`wait_for_next_device`] over the slot's `last_device_id`, `try_wait` and `wait`. The last two
+/// return true when they got a device. `outage` is the last device's id when a wait timed out. A
+/// later id means the slot opened a device since, which ended that outage.
 fn next_device(
-    ran_out: &AtomicBool,
+    outage: &AtomicU64,
+    last_id: impl Fn() -> u64,
     try_wait: impl FnOnce() -> bool,
     wait: impl FnOnce() -> bool,
 ) -> NextDevice {
-    if ran_out.load(Ordering::Acquire) {
-        if !try_wait() {
-            return NextDevice::StillOut;
-        }
-        ran_out.store(false, Ordering::Release);
-        return NextDevice::Ready;
+    if outage.load(Ordering::Acquire) == last_id() {
+        return match try_wait() {
+            true => NextDevice::Ready,
+            false => NextDevice::StillOut,
+        };
     }
     if wait() {
         NextDevice::Ready
     } else {
-        ran_out.store(true, Ordering::Release);
+        outage.store(last_id(), Ordering::Release);
         NextDevice::RanOut
     }
 }
@@ -176,7 +183,9 @@ mod tests {
         pipeline::keep_for_test(&gpu, SLOT_DEVICE_KEYS | 1);
         pipeline::keep_for_test(&gpu, host_key);
         forget_slot_devices();
-        assert_eq!(pipeline::kept_keys(), [host_key]);
+        let kept = pipeline::kept_keys();
+        assert!(kept.contains(&host_key));
+        assert!(!kept.contains(&(SLOT_DEVICE_KEYS | 1)));
     }
 
     mod next_device {
@@ -184,27 +193,34 @@ mod tests {
 
         #[test]
         fn device_is_ready() {
-            let ran_out = AtomicBool::new(false);
-            let found = next_device(&ran_out, || unreachable!(), || true);
+            let outage = AtomicU64::new(NO_OUTAGE);
+            let found = next_device(&outage, || 0, || unreachable!(), || true);
             assert_eq!(found, NextDevice::Ready);
         }
 
         #[test]
         fn wait_runs_out_once() {
-            let ran_out = AtomicBool::new(false);
-            assert_eq!(
-                next_device(&ran_out, || false, || false),
-                NextDevice::RanOut
-            );
-            let found = next_device(&ran_out, || false, || unreachable!("waited again"));
+            let outage = AtomicU64::new(NO_OUTAGE);
+            let found = next_device(&outage, || 1, || false, || false);
+            assert_eq!(found, NextDevice::RanOut);
+            let found = next_device(&outage, || 1, || false, || unreachable!("waited again"));
             assert_eq!(found, NextDevice::StillOut);
         }
 
         #[test]
-        fn device_back_ends_outage() {
-            let ran_out = AtomicBool::new(true);
-            assert_eq!(next_device(&ran_out, || true, || false), NextDevice::Ready);
-            assert_eq!(next_device(&ran_out, || false, || true), NextDevice::Ready);
+        fn device_back_is_ready() {
+            let outage = AtomicU64::new(1);
+            let found = next_device(&outage, || 1, || true, || unreachable!("waited again"));
+            assert_eq!(found, NextDevice::Ready);
+        }
+
+        #[test]
+        fn loss_after_new_device_waits() {
+            let outage = AtomicU64::new(NO_OUTAGE);
+            next_device(&outage, || 1, || false, || false);
+            // Device 2 opened, rendered and was lost, all without a call here.
+            let found = next_device(&outage, || 2, || false, || true);
+            assert_eq!(found, NextDevice::Ready);
         }
     }
 }

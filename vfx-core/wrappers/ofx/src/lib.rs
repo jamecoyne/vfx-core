@@ -122,6 +122,7 @@ fn dispatch(
             kOfxStatErrMissingHostFeature
         }
     } else if action == kOfxActionUnload {
+        vfx_host::unload(&LOG);
         kOfxStatOK
     } else if action == kOfxActionCreateInstance {
         if cpu {
@@ -436,6 +437,12 @@ fn fetch_image(clip: OfxImageClipHandle, time: OfxTime) -> Result<Option<Fetched
     // SAFETY: a clip handle; a null region asks for the whole image.
     let status =
         unsafe { (required(suites().effect.clipGetImage)?)(clip, time, ptr::null(), &mut props) };
+    if status == kOfxStatErrMemory || status == kOfxStatErrBadHandle {
+        return Err(status);
+    }
+    if status != kOfxStatOK && status != kOfxStatFailed {
+        LOG.note(&format!("warning: no image from the host: status {status}"));
+    }
     if status != kOfxStatOK || props.is_null() {
         return Ok(None);
     }
@@ -508,6 +515,10 @@ fn map_points(values: &mut ParamValues, specs: &[ParamSpec], scale: [f64; 2], ca
 }
 
 fn render_gpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxStatus> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    /// Whether the last failure of a GPU effect showed a message. GPU effects keep nothing per
+    /// instance, so their instances share it.
+    static ERROR_SHOWN: AtomicBool = AtomicBool::new(false);
     let plugin = vfx_host::plugin();
     let time = in_args.get_double(kOfxPropTime, 0)?;
     let window = in_args.get_rect_i(kOfxImageEffectPropRenderWindow)?;
@@ -561,6 +572,7 @@ fn render_gpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
                 frame: time.round() as i64,
                 scale: scale.map(|s| s as f32),
                 premultiplied: false,
+                hidden_color: false,
                 frame_rate: rate,
             },
             width: canvas.width() as u32,
@@ -574,26 +586,21 @@ fn render_gpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
     LOG.note(&format!(
         "render path: GPU effect, frames through RAM, {depth:?}"
     ));
-    let result = match vfx_host::device(&LOG) {
-        Some(device) => match catch_unwind(AssertUnwindSafe(|| {
-            pipeline::run(device.gpu(), vfx_host::pool_key(&device), &job)
-        })) {
-            Ok(Ok(pixels)) => pixels,
-            Ok(Err(error)) => {
-                LOG.note(&format!(
-                    "warning: GPU render failed, passing frames through: {error}"
-                ));
-                input.clone()
-            }
-            Err(_) => {
-                LOG.note("warning: GPU render failed, passing frames through: it panicked");
-                input.clone()
-            }
-        },
-        None => input.clone(),
-    };
+    remove_device_when_due();
+    let pixels = pipeline::render_for_editor(&LOG, &job).map_err(|error| {
+        let failure = match error {
+            pipeline::EditorError::Render(e) => RenderFailure::Effect(e.into()),
+            pipeline::EditorError::StillNoDevice(e) => RenderFailure::StillNoDevice(e.into()),
+        };
+        // Show a message once per run of failures, not for every failed frame.
+        if !ERROR_SHOWN.load(Relaxed) && fail_render(effect, time, &failure) {
+            ERROR_SHOWN.store(true, Relaxed);
+        }
+        failure.status()
+    })?;
+    ERROR_SHOWN.store(false, Relaxed);
     // SAFETY: the window lies inside the output image's bounds and the canvas.
-    unsafe { image::encode(&result, canvas, &output.image, window) };
+    unsafe { image::encode(&pixels, canvas, &output.image, window) };
     Ok(())
 }
 
@@ -621,6 +628,10 @@ struct ClipFrames<'a, C> {
     /// The index of the frame being rendered, which [`timing`] times apart from earlier ones.
     current_index: usize,
     fetch_budget: Option<usize>,
+    may_be_exported: bool,
+    /// Whether to fetch nothing more once another instance has rendered inside a fetch.
+    stops_above_effect: bool,
+    stopped: bool,
     /// `Some` only when timing is enabled.
     times: Option<timing::RenderTimes>,
 }
@@ -633,7 +644,7 @@ impl<C> ClipFrames<'_, C> {
         }
         self.release();
         let time = self.first_frame_time + index as f64;
-        if time < self.clip_start_time {
+        if time < self.clip_start_time || self.stopped {
             return;
         }
         let started = timing::start(&self.times);
@@ -641,6 +652,10 @@ impl<C> ClipFrames<'_, C> {
         if let Some(t) = &mut self.times {
             t.fetches += 1;
             timing::add(&mut t.fetch, started);
+        }
+        if self.stops_above_effect && THREAD_RENDER.get() == ThreadRender::AroundAnother {
+            self.stopped = true;
+            return;
         }
         match fetched {
             Ok(Some(image)) => {
@@ -745,10 +760,14 @@ impl<C: CpuDepth> FrameSource for ClipFrames<'_, C> {
     fn fetch_budget(&self) -> Option<usize> {
         self.fetch_budget
     }
+
+    fn may_be_exported(&self) -> bool {
+        self.may_be_exported
+    }
 }
 
 /// Removes the core slot's device when the render after `VFX_OFX_REMOVE_DEVICE_AFTER` CPU
-/// renders starts, the way a driver reset would. It's for the mini host's device loss test.
+/// or GPU renders starts, the way a driver reset would. It's for the mini hosts' device loss tests.
 /// The variable is read at the first render.
 fn remove_device_when_due() {
     static AFTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -765,6 +784,14 @@ fn remove_device_when_due() {
     }
     let note = match vfx_core::device::slot().try_wait() {
         Err(e) => format!("warning: VFX_OFX_REMOVE_DEVICE_AFTER: no device: {e}"),
+        #[cfg(not(windows))]
+        Ok(device) => {
+            let device = &device.gpu().device;
+            device.destroy();
+            let _ = vfx_core::poll_device(device, vfx_core::wgpu::PollType::wait_indefinitely());
+            format!("removed the GPU device after {after} renders")
+        }
+        #[cfg(windows)]
         Ok(device) => match vfx_host::remove_d3d12_device(&device.gpu().device) {
             Ok(()) => format!("removed the GPU device after {after} renders"),
             Err(e) => format!("warning: VFX_OFX_REMOVE_DEVICE_AFTER: {e}"),
@@ -778,30 +805,112 @@ fn remove_device_when_due() {
 /// Resolve holds every image a render fetches until the render returns.
 const FETCH_BUDGET_BYTES: usize = 1 << 30;
 
-/// [`FETCH_BUDGET_BYTES`], or `VFX_OFX_FETCH_BUDGET_MB` MiB where that is a
-/// whole number, read for each render so the mini host can change it between
-/// renders. Any other value is logged and ignored.
+/// [`FETCH_BUDGET_BYTES`], or `VFX_OFX_FETCH_BUDGET_MB`.
 fn fetch_budget_bytes() -> usize {
-    let Ok(mb) = std::env::var("VFX_OFX_FETCH_BUDGET_MB") else {
-        return FETCH_BUDGET_BYTES;
-    };
+    budget_from_env("VFX_OFX_FETCH_BUDGET_MB").unwrap_or(FETCH_BUDGET_BYTES)
+}
+
+/// The variable `name` in MiB where that is a whole number, read for each render so the mini
+/// host can change it between renders. Any other value is logged and ignored.
+fn budget_from_env(name: &str) -> Option<usize> {
+    let mb = std::env::var(name).ok()?;
     match mb.trim().parse::<usize>() {
-        Ok(mb) => mb.saturating_mul(1 << 20),
+        Ok(mb) => Some(mb.saturating_mul(1 << 20)),
         Err(e) => {
-            LOG.note(&format!(
-                "warning: VFX_OFX_FETCH_BUDGET_MB {mb:?} ignored ({e}), budget {FETCH_BUDGET_BYTES} bytes"
-            ));
-            FETCH_BUDGET_BYTES
+            LOG.note(&format!("warning: {name} {mb:?} ignored ({e})"));
+            None
         }
     }
+}
+
+/// The most bytes of earlier frames a render that may be exported fetches, of the `needed` it
+/// would take to be exact, counted as [`FETCH_BUDGET_BYTES`] is. Resolve keeps every image until
+/// the render returns. Past the limit the first frames of an export that starts mid clip have a
+/// shorter trail.
+///
+/// On macOS a fetched frame takes 75 MB at 1080p in float, 2.3 times its pixels. Frames may take
+/// 60% of the machine's memory if that is enough for all of them: 192 at 1080p in float on
+/// 24 GB, 128 on 16 GB and 64 on 8 GB. The defaults, which look for faces only, read 61; with
+/// motion they read 125. If it isn't enough they take half of that. At 4K, 48 frames had a 24 GB
+/// Mac swap for 3 to 10 seconds a seek, and 24 took 1.2.
+///
+/// On Windows the limit follows the card, see [`card_limit`], and is lower for one of several
+/// `stacked` effects, see [`stacked_limit`].
+///
+/// `VFX_OFX_START_BUDGET_MB` replaces the limit for the mini host's tests.
+fn start_budget_bytes(needed: usize, stacked: bool) -> usize {
+    if let Some(bytes) = budget_from_env("VFX_OFX_START_BUDGET_MB") {
+        return bytes;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(memory) = physical_memory() {
+        return start_limit((memory as f64 * 0.6 / 2.3) as usize, needed);
+    }
+    #[cfg(windows)]
+    let card = {
+        static CARD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let found = || vfx_core::device::busiest_card_memory().inspect(|&card| _ = CARD.set(card));
+        CARD.get().copied().or_else(found)
+    };
+    #[cfg(not(windows))]
+    let card = None;
+    match stacked && cfg!(windows) {
+        true => stacked_limit(card, needed),
+        false => start_limit(card.map_or(2 << 30, card_limit), needed),
+    }
+}
+
+/// The bytes of pixels a render may fetch on a card with `memory` bytes. Resolve itself takes about
+/// 4 GiB of the card at 1080p, 1 GiB stays free, and a fetched frame takes up to 1.5 times its
+/// pixels. Playback's limit is the least.
+fn card_limit(memory: u64) -> usize {
+    card_room(memory).clamp(FETCH_BUDGET_BYTES, 4 << 30)
+}
+
+fn card_room(memory: u64) -> usize {
+    memory.saturating_sub(5 << 30) as usize / 3 * 2
+}
+
+/// The limit of each of several effects on one clip. Resolve holds the images of all of them at the
+/// same time, and ends when the card is full. The room is shared by three.
+fn stacked_limit(card: Option<u64>, needed: usize) -> usize {
+    let share = card.map_or(0, card_room) / 3;
+    start_limit(share.min(4 << 30), needed).max(FETCH_BUDGET_BYTES)
+}
+
+/// `most` where `needed` fits in it, or half.
+fn start_limit(most: usize, needed: usize) -> usize {
+    if needed <= most { most } else { most / 2 }
+}
+
+/// The machine's memory in bytes.
+#[cfg(target_os = "macos")]
+fn physical_memory() -> Option<u64> {
+    let mut bytes = 0_u64;
+    let mut size = size_of::<u64>();
+    // SAFETY: hw.memsize is a 64 bit integer, and `size` says how much room there is.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut bytes).cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && bytes > 0).then_some(bytes)
 }
 
 /// The frames of `canvas` at `depth` that fit in `bytes`, at least 2: a stream
 /// under a budget reads `budget - 1` new frames a render, so 1 would never
 /// catch up. Above 8K in float 2 frames are more than 1 GiB.
 fn frames_within(bytes: usize, canvas: Rect, depth: Depth) -> usize {
-    let frame = canvas.width() * canvas.height() * 4 * depth.bytes_per_channel();
-    (bytes / frame.max(1)).max(2)
+    (bytes / frame_bytes(canvas, depth).max(1)).max(2)
+}
+
+/// The bytes of a frame of `canvas` at `depth`, unpadded.
+fn frame_bytes(canvas: Rect, depth: Depth) -> usize {
+    canvas.width() * canvas.height() * 4 * depth.bytes_per_channel()
 }
 
 /// Whether to declare temporal clip access. Resolve hands over earlier frames without it and
@@ -821,6 +930,77 @@ struct KeptEffect {
     last_render: std::sync::Mutex<Option<LastRender>>,
     /// Whether the error for this run of failed renders has been shown ([`host::show_error`]).
     error_shown: std::sync::atomic::AtomicBool,
+    /// Whether [`retry`] ran out of tries since the last render that succeeded.
+    retries_spent: std::sync::atomic::AtomicBool,
+    /// Whether it has rendered inside another instance's render, see [`enter_render`].
+    feeds_effect: std::sync::atomic::AtomicBool,
+    /// Whether it has rendered inside another instance's render, or around one.
+    stacked: std::sync::atomic::AtomicBool,
+}
+
+/// The innermost render on a thread.
+#[derive(Clone, Copy, PartialEq)]
+enum ThreadRender {
+    None,
+    Alone,
+    /// Another instance has rendered inside it.
+    AroundAnother,
+}
+
+thread_local! {
+    static THREAD_RENDER: std::cell::Cell<ThreadRender> =
+        const { std::cell::Cell::new(ThreadRender::None) };
+}
+
+/// Marks this thread as rendering until the guard drops. The guard holds whether it was already:
+/// where one segcam sits under another, Resolve renders the lower one's earlier frames inside the
+/// upper one's fetches.
+fn enter_render() -> std::mem::DropGuard<bool, impl FnOnce(bool)> {
+    let inside = THREAD_RENDER.replace(ThreadRender::Alone) != ThreadRender::None;
+    std::mem::DropGuard::new(inside, |inside| {
+        THREAD_RENDER.set(match inside {
+            true => ThreadRender::AroundAnother,
+            false => ThreadRender::None,
+        });
+    })
+}
+
+/// Calls `render` with `stream` and whether the instance is `stacked`. The first render around
+/// another instance's may stop, as [`RenderFailure::AboveEffect`]. It then starts over with the
+/// stacked limit, which can't stop. An instance stays stacked.
+fn render_in_stack(
+    stream: &mut StreamPosition,
+    inside: bool,
+    stacked: &std::sync::atomic::AtomicBool,
+    mut render: impl FnMut(StreamPosition, bool) -> Result<(), RenderFailure>,
+) -> Result<(), RenderFailure> {
+    use std::sync::atomic::Ordering::AcqRel;
+    let known = stacked.fetch_or(inside, AcqRel) || inside;
+    let mut rendered = render(*stream, known);
+    if let Err(RenderFailure::AboveEffect) = rendered {
+        LOG.note("another effect renders inside this one: reading fewer frames at once");
+        *stream = StreamPosition::default();
+        rendered = render(*stream, true);
+    }
+    stacked.fetch_or(THREAD_RENDER.get() == ThreadRender::AroundAnother, AcqRel);
+    rendered
+}
+
+/// The position of an instance's render, `inside` another instance's or not. `feeds_effect` stays
+/// set after the first one inside: Resolve renders the lower segcam's frame for the one being
+/// exported before it calls the upper one.
+fn position_beside_effects(
+    stream: StreamPosition,
+    inside: bool,
+    feeds_effect: &std::sync::atomic::AtomicBool,
+) -> StreamPosition {
+    use std::sync::atomic::Ordering::AcqRel;
+    match (inside, feeds_effect.fetch_or(inside, AcqRel)) {
+        // It may have played alone until now and lack frames, so it checks everything.
+        (true, false) => StreamPosition::default(),
+        (_, true) => stream.feeding_effect(),
+        (false, false) => stream,
+    }
 }
 
 /// Why a render action failed.
@@ -829,10 +1009,14 @@ enum RenderFailure {
     Host(OfxStatus),
     /// The effect's render failed.
     Effect(vfx_host::CpuRenderError),
+    /// The effect's render failed, and it lacked a frame that the host didn't hand over.
+    EffectAndRead(vfx_host::CpuRenderError),
     /// The render found no device, and an earlier render in this outage already waited and
     /// timed out. It fails right away without showing a message, because the outage already
     /// showed one.
     StillNoDevice(vfx_host::CpuRenderError),
+    /// Another instance rendered inside a fetch, and this render would have held too much.
+    AboveEffect,
 }
 
 impl From<OfxStatus> for RenderFailure {
@@ -845,9 +1029,83 @@ impl RenderFailure {
     fn status(&self) -> OfxStatus {
         match self {
             Self::Host(status) => *status,
-            Self::Effect(_) | Self::StillNoDevice(_) => kOfxStatFailed,
+            Self::Effect(_)
+            | Self::EffectAndRead(_)
+            | Self::StillNoDevice(_)
+            | Self::AboveEffect => kOfxStatFailed,
         }
     }
+
+    /// Whether the same render may succeed a little later, on the same device. A full card counts
+    /// under any GPU error, because a refused allocation makes the calls that use it fail too, and
+    /// the device keeps only the last error.
+    fn may_pass(&self) -> bool {
+        use vfx_core::RenderError::{Gpu, OutOfMemory, Timeout};
+        use vfx_host::CpuRenderError::Render;
+        match self {
+            Self::Host(status) => *status == kOfxStatErrMemory,
+            Self::Effect(Render(error)) | Self::EffectAndRead(Render(error)) => {
+                matches!(error, OutOfMemory | Timeout | Gpu(_))
+            }
+            Self::Effect(_)
+            | Self::EffectAndRead(_)
+            | Self::StillNoDevice(_)
+            | Self::AboveEffect => false,
+        }
+    }
+
+    /// Whether the effect still has what it kept from earlier frames. Only its draw failed, on a
+    /// device it still has.
+    fn keeps_frames(&self) -> bool {
+        match self {
+            Self::Effect(vfx_host::CpuRenderError::Render(error)) => !error.needs_device(),
+            _ => false,
+        }
+    }
+
+    /// This failure as one of a render that lacked a frame.
+    fn after_failed_read(self) -> Self {
+        match self {
+            Self::Effect(error) => Self::EffectAndRead(error),
+            failure => failure,
+        }
+    }
+}
+
+/// How many milliseconds to wait before each new try of a failed render. A host may write the plain
+/// clip for a render that fails, and doesn't ask for the frame again.
+const RETRY_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 4000];
+
+/// No new try starts this long after the first failure. A try that times out takes that long itself.
+const RETRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Calls `render` again while its failure [may pass](RenderFailure::may_pass), after each of
+/// [`RETRY_DELAYS_MS`]. `wait` sleeps and returns the time since the first failure.
+///
+/// Resolve holds every frame it hands over until this action returns, so a new try goes on at
+/// `stream` and reads little. Once a read has failed, each try reads the whole trail again, and so
+/// does the render after a last failure.
+fn retry(
+    mut failure: RenderFailure,
+    mut stream: StreamPosition,
+    mut render: impl FnMut(StreamPosition) -> Result<(), RenderFailure>,
+    mut wait: impl FnMut(std::time::Duration) -> std::time::Duration,
+) -> Result<(), RenderFailure> {
+    for delay in RETRY_DELAYS_MS.map(std::time::Duration::from_millis) {
+        if !failure.may_pass() || wait(delay) >= RETRY_LIMIT {
+            break;
+        }
+        let keeps_frames = failure.keeps_frames();
+        if !keeps_frames {
+            stream = StreamPosition::default();
+        }
+        match render(stream) {
+            Ok(()) => return Ok(()),
+            Err(next) if keeps_frames => failure = next,
+            Err(next) => failure = next.after_failed_read(),
+        }
+    }
+    Err(failure)
 }
 
 /// Fails the render action and shows an effect's failure on the instance. A host that gets
@@ -856,14 +1114,14 @@ impl RenderFailure {
 fn fail_render(effect: OfxImageEffectHandle, frame: f64, failure: &RenderFailure) -> bool {
     let name = vfx_host::plugin().info.name;
     let error = match failure {
-        RenderFailure::Host(_) => return false,
+        RenderFailure::Host(_) | RenderFailure::AboveEffect => return false,
         RenderFailure::StillNoDevice(error) => {
             LOG.note(&format!(
                 "warning: {name} couldn't render frame {frame}: {error}, shown once per outage"
             ));
             return false;
         }
-        RenderFailure::Effect(error) => error,
+        RenderFailure::Effect(error) | RenderFailure::EffectAndRead(error) => error,
     };
     let text = format!("{name} couldn't render frame {frame}: {error}");
     LOG.note(&format!("warning: {text}"));
@@ -874,6 +1132,20 @@ fn fail_render(effect: OfxImageEffectHandle, frame: f64, failure: &RenderFailure
     shown
 }
 
+/// Logs that windows are missing from a frame the host may write to a file. The render still
+/// succeeds: DaVinci Resolve writes the plain clip for a failed one. This doesn't call
+/// [`host::show_error`], because Resolve's dialog holds playback until it is closed and doesn't
+/// show the text.
+fn note_missing_windows(hint: Option<&str>) {
+    let name = vfx_host::plugin().info.name;
+    let mut text = format!("{name} ran out of graphics memory and left out the oldest windows.");
+    if let Some(hint) = hint {
+        text += " ";
+        text += hint;
+    }
+    LOG.note(&format!("warning: {text}"));
+}
+
 /// A frame rendered, when it finished, and where it stood in its stream.
 #[derive(Clone, Copy)]
 struct LastRender {
@@ -882,27 +1154,73 @@ struct LastRender {
     stream: StreamPosition,
 }
 
+impl LastRender {
+    /// What the next render goes by. Nothing after one with a `failure` that may have checked no
+    /// earlier frame, so that the next one checks them all.
+    fn ended(frame: i64, stream: StreamPosition, failure: Option<&RenderFailure>) -> Option<Self> {
+        let checked = |f: &RenderFailure| f.keeps_frames() && stream.earlier_unchanged();
+        failure.is_none_or(checked).then(|| Self {
+            frame,
+            finished: std::time::Instant::now(),
+            stream,
+        })
+    }
+}
+
 /// Where a render stands among the renders before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct StreamPosition {
+    /// The frame before the last step back.
+    jumped_from: Option<i64>,
     /// It follows the last render: a short step forward, soon after that one finished. How long a
     /// render itself takes says nothing about this.
     follows: bool,
     /// It follows, and so did the last, so earlier frames are taken as unchanged. The render that
-    /// breaks a stream and the next check them: an export can still step back after it.
+    /// breaks a stream and the next check them: an export can still step back after it. The step
+    /// back to a frame [`Self::skipped_after_run`] went over breaks none.
     continues: bool,
     /// How many renders in a row have stepped one frame. Any other step starts the count over, so
-    /// a retimed clip's steps can't add up to look like playback dropping frames. Once frames are
-    /// dropped it keeps its count, which a possible stop needs.
+    /// a retimed clip's steps can't add up to look like playback dropping frames. From the first
+    /// frame skipped after a run it keeps its count, which a possible stop needs.
     single_steps: u32,
-    /// The stream skipped a frame after running in order, which an export doesn't do past its
-    /// first few frames. It stays so until the stream breaks, since later frames build on what
-    /// went missing, and the renders that break it check everything again.
+    /// It skipped one frame after running in order. An export that swaps two frames does so too and
+    /// steps back next, so this one still reads what it skipped.
+    skipped_after_run: bool,
+    /// The stream went on forward after such a skip, which an export doesn't do past its first few
+    /// frames. It stays so until the stream breaks, since later frames build on what went missing,
+    /// and the renders that break it check everything again.
     frames_dropped: bool,
     /// A big step out of a run, forward to where playback stopped or back to
     /// the start of a loop, so this render checks everything, unless renders
     /// carry on straight after it.
     possible_stop: bool,
+    /// Another frame straight after a render that checked the earlier ones, or that did so itself.
+    /// Nobody edits a clip in that time, so earlier frames are taken as unchanged. An export's
+    /// first renders come this way, out of order, and so does the play from a pause.
+    after_check: bool,
+}
+
+impl StreamPosition {
+    /// Whether the kept earlier frames are taken as unchanged. Any other render checks them.
+    fn earlier_unchanged(self) -> bool {
+        self.continues || self.after_check
+    }
+
+    /// Whether an export may write this render. An export looks like a play from a pause, so only
+    /// playback that dropped frames, or that just jumped, surely isn't one.
+    fn may_be_exported(self) -> bool {
+        !(self.frames_dropped || self.possible_stop)
+    }
+
+    /// This position for an effect that feeds another one. That one asks for the frames it lacks,
+    /// in any order, so a gap between them is no sign of playback.
+    fn feeding_effect(self) -> Self {
+        Self {
+            frames_dropped: false,
+            possible_stop: false,
+            ..self
+        }
+    }
 }
 
 /// Steps of one frame before a skipped frame counts as dropped.
@@ -928,19 +1246,39 @@ fn stream_position(
     let Some(last) = last else {
         return StreamPosition::default();
     };
-    let step = frame - last.frame;
+    // Resolve still has the frame it rendered before a trail was read, and doesn't ask for it again.
+    let jumped_from = last.stream.jumped_from;
+    let step = match frame - last.frame {
+        2 if jumped_from == Some(frame - 1) => 1,
+        step => step,
+    };
+    // Back from an effect above this one reading its trail, to a frame a little past the one before
+    // that. The frames between aren't dropped, and this isn't where playback stopped.
+    let after_trail_read = jumped_from
+        .is_some_and(|from| last.frame < from && (1..=MAX_STREAM_STEP).contains(&(frame - from)));
+    // Playback that drops frames also passes the place it was sought back from.
+    if after_trail_read && step != 1 && last.stream.may_be_exported() {
+        return StreamPosition::default();
+    }
     let gap = now.duration_since(last.finished);
     let soon = gap < MAX_STREAM_GAP;
     // Renders carrying on straight after what looked like a stop: playback had
     // a hitch or wrapped to the start of its loop. The check that stop made
     // leaves it where it was, so it goes on without another.
     let resumes = last.stream.possible_stop && gap < MAX_RESUME_GAP && step >= 1;
-    let follows = resumes || soon && (1..=MAX_STREAM_STEP).contains(&step);
+    // The second frame of a swapped pair in an export. The run before it vouches for the earlier
+    // frames, and nobody edits a clip between the two.
+    let fills_skip = soon && step == -1 && last.stream.skipped_after_run;
+    let follows = resumes || fills_skip || soon && (1..=MAX_STREAM_STEP).contains(&step);
     let continues = follows && (resumes || last.stream.follows);
+    let skips = step > 1 && last.stream.single_steps >= RUN_BEFORE_DROPS;
     let frames_dropped = continues
+        && !fills_skip
         && (resumes
             || last.stream.frames_dropped
-            || step > 1 && last.stream.single_steps >= RUN_BEFORE_DROPS);
+            || last.stream.skipped_after_run
+            || skips && step > 2);
+    let skipped_after_run = continues && !frames_dropped && skips;
     // The render that made a possible stop broke the stream, so resuming restores the count.
     let single_steps = if resumes {
         last.stream.single_steps.max(RUN_BEFORE_DROPS)
@@ -948,19 +1286,31 @@ fn stream_position(
         0
     } else if step == 1 {
         last.stream.single_steps + 1
-    } else if frames_dropped {
+    } else if frames_dropped || skipped_after_run {
         last.stream.single_steps
     } else {
         0
     };
     StreamPosition {
+        jumped_from: if step < 0 {
+            Some(last.frame)
+        } else {
+            jumped_from
+        },
         follows,
         continues,
         single_steps,
+        skipped_after_run,
         frames_dropped,
         possible_stop: soon
-            && step.abs() > MAX_STREAM_STEP
+            // A jump back after steps of one frame each may also be an effect above this one that
+            // reads its trail again. Only playback that already fell behind is sure to loop.
+            && (step > MAX_STREAM_STEP || step < -MAX_STREAM_STEP && last.stream.frames_dropped)
             && last.stream.single_steps >= RUN_BEFORE_DROPS,
+        after_check: !last.stream.continues
+            && last.stream.may_be_exported()
+            && gap < MAX_RESUME_GAP
+            && step != 0,
     }
 }
 
@@ -978,6 +1328,9 @@ fn create_instance(effect: OfxImageEffectHandle) -> Result<(), OfxStatus> {
         effect: instance,
         last_render: std::sync::Mutex::new(None),
         error_shown: std::sync::atomic::AtomicBool::new(false),
+        retries_spent: std::sync::atomic::AtomicBool::new(false),
+        feeds_effect: std::sync::atomic::AtomicBool::new(false),
+        stacked: std::sync::atomic::AtomicBool::new(false),
     }));
     // SAFETY: an instance handle; the pointer is freed in destroy-instance.
     check_status(unsafe {
@@ -1042,17 +1395,50 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
     if let Some(kept) = kept_for_instance(effect)? {
         let frame = in_args.get_double(kOfxPropTime, 0)?.round() as i64;
         let last = *kept.last_render.lock().unwrap_or_else(|p| p.into_inner());
-        let stream = stream_position(last, frame, std::time::Instant::now());
-        let host_stream = if host::is_resolve() {
+        let in_render = enter_render();
+        let stream = position_beside_effects(
+            stream_position(last, frame, std::time::Instant::now()),
+            *in_render,
+            &kept.feeds_effect,
+        );
+        let mut host_stream = if host::is_resolve() {
             stream
         } else {
             StreamPosition::default()
         };
-        let rendered = render_cpu_effect(&kept.effect, effect, in_args, host_stream);
+        let render =
+            |stream, stacked| render_cpu_effect(&kept.effect, effect, in_args, stream, stacked);
+        let mut rendered = render_in_stack(&mut host_stream, *in_render, &kept.stacked, render);
+        let stacked = kept.stacked.load(std::sync::atomic::Ordering::Acquire);
+        let spent = &kept.retries_spent;
+        if let Err(failure) = rendered {
+            rendered = if !failure.may_pass()
+                || !host_stream.may_be_exported()
+                || spent.load(std::sync::atomic::Ordering::Acquire)
+            {
+                Err(failure)
+            } else {
+                LOG.note("a render failed: trying the frame again");
+                let failed = std::time::Instant::now();
+                let retried = retry(
+                    failure,
+                    host_stream,
+                    |stream| render(stream, stacked),
+                    |delay| {
+                        std::thread::sleep(delay);
+                        failed.elapsed()
+                    },
+                );
+                spent.store(retried.is_err(), std::sync::atomic::Ordering::Release);
+                retried
+            };
+        }
         let shown = &kept.error_shown;
+        let ended = LastRender::ended(frame, stream, rendered.as_ref().err());
         let rendered = match rendered {
             Ok(()) => {
                 shown.store(false, std::sync::atomic::Ordering::Release);
+                spent.store(false, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
             Err(failure) => {
@@ -1065,6 +1451,12 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
                 Err(failure.status())
             }
         };
+        if rendered.is_ok() && host_stream.may_be_exported() {
+            let report = kept.effect.report();
+            if report.atlas_full {
+                note_missing_windows(report.atlas_hint);
+            }
+        }
         // A report clones what the effect found, so it isn't asked for every frame.
         if last.is_none() || frame.rem_euclid(FRAMES_PER_REPORT) == 0 {
             let report = kept.effect.report();
@@ -1078,15 +1470,11 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
                 LOG.note(&format!("warning: the GPU didn't draw: {fault}"));
             }
         }
-        *kept.last_render.lock().unwrap_or_else(|p| p.into_inner()) = Some(LastRender {
-            frame,
-            finished: std::time::Instant::now(),
-            stream,
-        });
+        *kept.last_render.lock().unwrap_or_else(|p| p.into_inner()) = ended;
         return rendered;
     }
     let fresh = vfx_host::CpuInstance::new(vfx_host::plugin().make, false).ok_or(kOfxStatFailed)?;
-    let rendered = render_cpu_effect(&fresh, effect, in_args, StreamPosition::default());
+    let rendered = render_cpu_effect(&fresh, effect, in_args, StreamPosition::default(), false);
     // A fresh instance can't remember whether this run of failures already showed a message.
     // Showing one for every failed frame would stop the host each time, so it only logs the
     // failure.
@@ -1104,6 +1492,7 @@ fn render_cpu_effect(
     effect: OfxImageEffectHandle,
     in_args: Props,
     stream: StreamPosition,
+    stacked: bool,
 ) -> Result<(), RenderFailure> {
     let time = in_args.get_double(kOfxPropTime, 0)?;
     let output = fetch_image(
@@ -1130,6 +1519,11 @@ fn render_cpu_effect(
         }),
         premultiplied: source_props
             .str_is(kOfxImageEffectPropPreMultiplication, kOfxImagePreMultiplied)?,
+        // The alpha of a clip marked opaque means nothing.
+        hidden_color: source_props.str_is(
+            kOfxImageEffectPropPreMultiplication,
+            kOfxImageUnPreMultiplied,
+        )?,
         frame_rate: rate,
     };
     let window = in_args
@@ -1152,6 +1546,7 @@ fn render_cpu_effect(
         output: &output.image,
         window,
         stream,
+        stacked,
     };
     if output.image.depth == Depth::Byte {
         render.at_depth::<u8>()
@@ -1206,6 +1601,8 @@ struct CpuRender<'a> {
     output: &'a Image,
     window: Rect,
     stream: StreamPosition,
+    /// Several effects on the clip read through each other.
+    stacked: bool,
 }
 
 impl CpuRender<'_> {
@@ -1217,6 +1614,17 @@ impl CpuRender<'_> {
     fn at_depth<C: ScratchBuffers>(&self) -> Result<(), RenderFailure> {
         let canvas = self.canvas;
         C::with_scratch(|decoded_pixels, output_pixels| {
+            let needed = (self.frame_count - 1) * frame_bytes(canvas, self.output.depth);
+            // A fresh effect has nothing kept to draw while it catches up.
+            // Holding fetched images is measured in Resolve only.
+            let budget_bytes = (self.effect.is_kept() && host::is_resolve()).then(|| {
+                match self.stream.may_be_exported() {
+                    true => start_budget_bytes(needed, self.stacked),
+                    false => fetch_budget_bytes(),
+                }
+            });
+            let over_stacked_limit =
+                |bytes: usize| bytes.min(needed) > start_budget_bytes(needed, true);
             let mut frames = ClipFrames::<C> {
                 clip: self.source,
                 clip_start_time: self.clip_start_time,
@@ -1226,13 +1634,14 @@ impl CpuRender<'_> {
                 fetched: None,
                 decoded_pixels,
                 decoded_index: None,
-                earlier_frames_unchanged: self.stream.continues,
+                earlier_frames_unchanged: self.stream.earlier_unchanged(),
                 frames_dropped: self.stream.frames_dropped,
                 current_index: self.frame_count - 1,
-                // A fresh effect has nothing kept to draw while it catches up.
-                // Holding fetched images is measured in Resolve only.
-                fetch_budget: (self.effect.is_kept() && host::is_resolve())
-                    .then(|| frames_within(fetch_budget_bytes(), canvas, self.output.depth)),
+                fetch_budget: budget_bytes
+                    .map(|bytes| frames_within(bytes, canvas, self.output.depth)),
+                may_be_exported: self.stream.may_be_exported(),
+                stops_above_effect: !self.stacked && budget_bytes.is_some_and(over_stacked_limit),
+                stopped: false,
                 times: timing::enabled().then(timing::RenderTimes::default),
             };
             let started = timing::start(&frames.times);
@@ -1247,6 +1656,9 @@ impl CpuRender<'_> {
                 (self.effect).render(frames, count, input, out, self.values, self.ctx)
             };
             let mut rendered = render(&mut frames);
+            if frames.stopped {
+                return Err(RenderFailure::AboveEffect);
+            }
             let mut next_device = None;
             if let Err(vfx_host::CpuRenderError::Render(error)) = &rendered
                 && error.needs_device()
@@ -1266,6 +1678,7 @@ impl CpuRender<'_> {
             frames.release();
             rendered.map_err(|error| match next_device {
                 Some(vfx_host::NextDevice::StillOut) => RenderFailure::StillNoDevice(error),
+                _ if frames.error.is_some() => RenderFailure::EffectAndRead(error),
                 _ => RenderFailure::Effect(error),
             })?;
             let render = started.map(|s| s.elapsed());
@@ -1276,7 +1689,7 @@ impl CpuRender<'_> {
                 let line = timing::RenderLine {
                     frame: self.ctx.frame,
                     frames_asked: self.frame_count,
-                    earlier_unchanged: self.stream.continues,
+                    earlier_unchanged: self.stream.earlier_unchanged(),
                     frames_dropped: self.stream.frames_dropped,
                     render,
                     output: started.elapsed(),
@@ -1293,6 +1706,188 @@ impl CpuRender<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_limit_leaves_room() {
+        // As cards report themselves, a little under their nominal size.
+        let frames = |mib: u64| card_limit(mib << 20) / (1920 * 1080 * 16);
+        assert_eq!(
+            [4095, 6143, 8191, 12281, 24563].map(frames),
+            [32, 32, 64, 129, 129]
+        );
+    }
+
+    #[test]
+    fn enter_render_reports_outer_render() {
+        let outer = enter_render();
+        assert!(!*outer);
+        assert!(*enter_render());
+        assert!(!std::thread::spawn(|| *enter_render()).join().unwrap());
+        drop(outer);
+        assert!(!*enter_render());
+    }
+
+    #[test]
+    fn stacked_limit_shares_card() {
+        // 124 and 40 earlier frames at 1080p in float, on cards of 8, 12, 16 and 24 GB.
+        let cards = [8191, 12281, 16376, 24563].map(|mib| Some(mib << 20));
+        let limits = |frames: usize| {
+            cards.map(|card| stacked_limit(card, frames * 1920 * 1080 * 16) / (1920 * 1080 * 16))
+        };
+        assert_eq!(limits(124), [32, 32, 39, 129]);
+        assert_eq!(limits(40), [32, 50, 79, 129]);
+        assert_eq!(stacked_limit(None, usize::MAX), FETCH_BUDGET_BYTES);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stacked_limit_is_for_windows_only() {
+        let needed = 124 * 1920 * 1080 * 16;
+        assert_eq!(
+            start_budget_bytes(needed, true),
+            start_budget_bytes(needed, false)
+        );
+    }
+
+    mod render_in_stack {
+        use super::*;
+        use std::sync::atomic::AtomicBool;
+
+        /// Renders an instance, with another one inside its render or not, that stops as
+        /// [`CpuRender::at_depth`] does. Returns whether each try was stacked and trusted what the
+        /// instance keeps.
+        fn tries(stacked: &AtomicBool, another: bool) -> Vec<(bool, bool)> {
+            let outer = enter_render();
+            let mut stream = StreamPosition {
+                continues: true,
+                ..StreamPosition::default()
+            };
+            let mut tries = Vec::new();
+            let rendered =
+                super::super::render_in_stack(&mut stream, *outer, stacked, |stream, stacked| {
+                    tries.push((stacked, stream.earlier_unchanged()));
+                    if another {
+                        drop(enter_render());
+                    }
+                    let around = THREAD_RENDER.get() == ThreadRender::AroundAnother;
+                    match around && !stacked {
+                        true => Err(RenderFailure::AboveEffect),
+                        false => Ok(()),
+                    }
+                });
+            assert!(rendered.is_ok());
+            tries
+        }
+
+        #[test]
+        fn lone_effect_renders_once() {
+            let stacked = AtomicBool::new(false);
+            assert_eq!(tries(&stacked, false), [(false, true)]);
+            assert!(!stacked.into_inner());
+        }
+
+        #[test]
+        fn upper_effect_restarts_once() {
+            let stacked = AtomicBool::new(false);
+            assert_eq!(tries(&stacked, true), [(false, true), (true, false)]);
+            assert_eq!(tries(&stacked, true), [(true, true)]);
+        }
+
+        #[test]
+        fn lower_effect_starts_stacked() {
+            let _upper = enter_render();
+            assert_eq!(tries(&AtomicBool::new(false), false), [(true, true)]);
+        }
+
+        /// The middle one of three.
+        #[test]
+        fn middle_effect_renders_once() {
+            let _upper = enter_render();
+            assert_eq!(tries(&AtomicBool::new(false), true), [(true, true)]);
+        }
+    }
+
+    mod position_beside_effects {
+        use super::*;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        /// The positions of renders 30 ms apart, each of a frame, `inside` another's render or not.
+        fn positions(renders: impl IntoIterator<Item = (i64, bool)>) -> Vec<StreamPosition> {
+            positions_with_pause(renders, None)
+        }
+
+        /// As [`positions`], with 1.2 s before the first render of frame `paused`.
+        fn positions_with_pause(
+            renders: impl IntoIterator<Item = (i64, bool)>,
+            mut paused: Option<i64>,
+        ) -> Vec<StreamPosition> {
+            let feeds_effect = AtomicBool::new(false);
+            let mut now = Instant::now();
+            let mut last = None;
+            let render = |(frame, inside)| {
+                let pause = paused.take_if(|paused| *paused == frame).is_some();
+                now += Duration::from_millis(if pause { 1200 } else { 30 });
+                let stream = stream_position(last, frame, now);
+                let stream = super::super::position_beside_effects(stream, inside, &feeds_effect);
+                last = Some(LastRender {
+                    frame,
+                    finished: now,
+                    stream,
+                });
+                stream
+            };
+            renders.into_iter().map(render).collect()
+        }
+
+        /// The upper of two segcams leaves out the frames it kept, or Resolve the one it still has.
+        #[test]
+        fn gaps_are_no_playback() {
+            let kept_frames = (1..=17)
+                .map(|f| (f, true))
+                .chain([(21, false), (22, false)]);
+            let still_held = (636..=759)
+                .map(|f| (f, true))
+                .chain([761, 762, 761, 763].map(|f| (f, false)));
+            let renders = [Vec::from_iter(kept_frames), Vec::from_iter(still_held)];
+            for positions in renders.map(positions) {
+                assert!(positions.iter().all(|p| p.may_be_exported()));
+            }
+        }
+
+        /// Nothing renders inside the upper segcam's renders until it pauses at frame 60 and reads
+        /// its trail.
+        #[test]
+        fn export_from_clip_start_is_no_playback() {
+            for opening in [&[0, 1, 2][..], &[0, 0, 2, 1], &[0, 2, 1]] {
+                let in_order = opening.iter().copied().chain(3..=60).map(|f| (f, false));
+                let trail = (0..=59).map(|f| (f, true));
+                let after = (61..=90).map(|f| (f, false));
+                let renders = in_order.chain(trail).chain(after);
+                let positions = positions_with_pause(renders, Some(60));
+                assert!(positions.iter().all(|p| p.may_be_exported()), "{opening:?}");
+            }
+        }
+
+        /// The lower segcam drops frames in playback before the upper one is switched on.
+        #[test]
+        fn first_render_inside_checks_all() {
+            let alone = (0..=20).chain([23, 26, 29]).map(|f| (f, false));
+            let positions = positions(alone.chain([(30, true), (33, true)]));
+            let [.., alone, first, second] = positions[..] else {
+                unreachable!()
+            };
+            assert!(alone.frames_dropped);
+            assert_eq!(first, StreamPosition::default());
+            assert!(second.may_be_exported());
+        }
+    }
+
+    #[test]
+    fn start_limit_halves_when_short() {
+        assert_eq!(start_limit(100, 100), 100);
+        assert_eq!(start_limit(100, 101), 50);
+    }
 
     #[test]
     fn frames_within_budget_per_canvas() {
@@ -1449,8 +2044,128 @@ mod tests {
             + 1
     }
 
+    mod retry {
+        use super::*;
+        use std::time::Duration;
+        use vfx_core::RenderError;
+
+        fn failed(error: RenderError) -> RenderFailure {
+            RenderFailure::Effect(error.into())
+        }
+
+        /// Retries a render whose tries take `render_time` and fail but for the one numbered
+        /// `succeeds`. Returns whether it succeeded, how many tries it took and the time.
+        fn run(
+            first: RenderFailure,
+            succeeds: usize,
+            render_time: Duration,
+        ) -> (bool, usize, Duration) {
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            let mut tries = 0;
+            let render = |_| {
+                tries += 1;
+                clock.set(clock.get() + render_time);
+                match tries == succeeds {
+                    true => Ok(()),
+                    false => Err(failed(RenderError::OutOfMemory)),
+                }
+            };
+            let wait = |delay| {
+                clock.set(clock.get() + delay);
+                clock.get()
+            };
+            let succeeded =
+                super::super::retry(first, StreamPosition::default(), render, wait).is_ok();
+            (succeeded, tries, clock.get())
+        }
+
+        #[test]
+        fn stops_at_success() {
+            let (succeeded, tries, _) = run(failed(RenderError::OutOfMemory), 3, Duration::ZERO);
+            assert_eq!((succeeded, tries), (true, 3));
+        }
+
+        /// The second try lacks a frame, so no later one trusts what is kept.
+        #[test]
+        fn failed_read_ends_stream() {
+            let run: Vec<i64> = (0..12).collect();
+            let stream = *positions(&run, Duration::ZERO).last().unwrap();
+            let mut trusted = Vec::new();
+            let render = |start: StreamPosition| {
+                trusted.push(start.earlier_unchanged());
+                let failure = failed(RenderError::OutOfMemory);
+                Err(match trusted.len() {
+                    2 => failure.after_failed_read(),
+                    _ => failure,
+                })
+            };
+            let first = failed(RenderError::OutOfMemory);
+            let last = super::super::retry(first, stream, render, |_| Duration::ZERO);
+            assert_eq!(trusted, [true, true, false, false, false]);
+            assert!(LastRender::ended(11, stream, last.err().as_ref()).is_none());
+        }
+
+        #[test]
+        fn starts_no_try_after_limit() {
+            let quick = run(failed(RenderError::OutOfMemory), usize::MAX, Duration::ZERO);
+            assert_eq!(quick, (false, 5, Duration::from_millis(7750)));
+            let (_, tries, _) = run(failed(RenderError::Timeout), usize::MAX, RETRY_LIMIT);
+            assert_eq!(tries, 1);
+        }
+
+        #[test]
+        fn skips_lasting_failures() {
+            let lasting = [
+                RenderFailure::Host(kOfxStatFailed),
+                RenderFailure::Effect(vfx_host::CpuRenderError::Panicked),
+                RenderFailure::StillNoDevice(RenderError::DeviceLost.into()),
+            ];
+            for failure in lasting {
+                assert_eq!(run(failure, 1, Duration::ZERO), (false, 0, Duration::ZERO));
+            }
+            assert!(run(RenderFailure::Host(kOfxStatErrMemory), 1, Duration::ZERO).0);
+        }
+    }
+
     mod stream_position {
         use super::*;
+
+        fn out_of_memory() -> RenderFailure {
+            RenderFailure::Effect(vfx_core::RenderError::OutOfMemory.into())
+        }
+
+        /// The position of a render straight after one that checked everything, or failed.
+        fn straight_after(failure: Option<&RenderFailure>) -> StreamPosition {
+            let last = LastRender::ended(100, StreamPosition::default(), failure);
+            stream_position(last, 101, std::time::Instant::now())
+        }
+
+        /// Frames edited before a failed render are still unchecked after it.
+        #[test]
+        fn failure_checks_all() {
+            assert!(straight_after(None).after_check);
+            assert!(!straight_after(Some(&out_of_memory())).earlier_unchanged());
+        }
+
+        /// In a stream the frames were unchanged before the draw failed.
+        #[test]
+        fn draw_failure_keeps_stream() {
+            let run: Vec<i64> = (0..12).collect();
+            let stream = *positions(&run, std::time::Duration::ZERO).last().unwrap();
+            let after = |failure: RenderFailure| {
+                let last = LastRender::ended(11, stream, Some(&failure));
+                stream_position(last, 12, std::time::Instant::now())
+            };
+            assert!(after(out_of_memory()).continues);
+            let lasting = [
+                RenderFailure::Host(kOfxStatErrMemory),
+                RenderFailure::Effect(vfx_host::CpuRenderError::Panicked),
+                RenderFailure::Effect(vfx_core::RenderError::DeviceLost.into()),
+            ];
+            for failure in lasting {
+                assert_eq!(after(failure), StreamPosition::default());
+            }
+        }
 
         #[test]
         fn only_forward_steps_continue() {
@@ -1487,8 +2202,121 @@ mod tests {
             assert!(!dropped(&export_start).contains(&true));
             let run: Vec<i64> = (0..12).collect();
             let playback = [&run[..], &[13, 14, 15, 2, 3, 4]].concat();
-            let want = (0..playback.len()).map(|i| (12..=14).contains(&i));
+            let want = (0..playback.len()).map(|i| (13..=14).contains(&i));
             assert_eq!(dropped(&playback), want.collect::<Vec<_>>());
+        }
+
+        /// A swapped pair skips one frame, so more are playback's at once.
+        #[test]
+        fn longer_skip_drops_frames_at_once() {
+            let run: Vec<i64> = (0..12).collect();
+            let frames = [&run[..], &[14]].concat();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            assert!(streams[12].frames_dropped);
+        }
+
+        /// Resolve renders some frames of a TIFF export in swapped pairs.
+        #[test]
+        fn swapped_pair_drops_no_frames() {
+            let run: Vec<i64> = (0..12).collect();
+            let frames = [&run[..], &[13, 12, 14, 15, 16]].concat();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            assert!(streams.iter().all(|p| p.may_be_exported()), "{streams:?}");
+        }
+
+        /// The run before a swapped pair checked its frames, so the step back and the frame after
+        /// it don't, which past the memory limit would cost them their trail.
+        #[test]
+        fn swapped_pair_trusts_run() {
+            let run: Vec<i64> = (0..12).collect();
+            let frames = [&run[..], &[13, 12, 14, 15]].concat();
+            let gap = std::time::Duration::from_millis(500);
+            let streams = positions_with_gaps(&frames, std::time::Duration::ZERO, |_| gap);
+            let after = &streams[13..];
+            let unchecked = |p: &StreamPosition| p.earlier_unchanged() && p.may_be_exported();
+            assert!(after.iter().all(unchecked), "{after:?}");
+        }
+
+        /// An export from mid clip with a segcam above this one, which reads its trail twice as
+        /// Resolve asks for the first frame twice.
+        #[test]
+        fn trail_reads_drop_no_frames() {
+            let frames: Vec<i64> = (540..=600).chain(540..=620).collect();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            assert!(streams.iter().all(|p| p.may_be_exported()), "{streams:?}");
+            assert!(!streams[61].earlier_unchanged(), "the jump back checks");
+        }
+
+        /// What the lower of two segcams rendered in an export from frame 688 in Resolve 21. Before each
+        /// of its first frames the upper one reads its trail, and Resolve has the last frame it asked
+        /// for already.
+        #[test]
+        fn frames_resolve_has_are_not_dropped() {
+            let frames: Vec<i64> = [688]
+                .into_iter()
+                .chain(564..=687)
+                .chain([689])
+                .chain(566..=688)
+                .chain(690..=707)
+                .collect();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            assert!(streams.iter().all(|p| p.may_be_exported()), "{streams:?}");
+        }
+
+        /// What the lower of two segcams renders where the upper one reads its trail in parts, or
+        /// Resolve opens an export with a swapped pair.
+        #[test]
+        fn trail_read_end_checks_all() {
+            let swapped_pair = [760]
+                .into_iter()
+                .chain(636..=759)
+                .chain([762])
+                .chain(638..=761)
+                .chain(763..=800);
+            let both_read = [760]
+                .into_iter()
+                .chain(636..=759)
+                .chain([762, 761])
+                .chain(637..=760)
+                .chain([763, 762])
+                .chain(764..=800);
+            let in_parts = [1000]
+                .into_iter()
+                .chain(984..=999)
+                .chain([1001])
+                .chain(941..=956)
+                .chain([1002])
+                .chain(957..=972)
+                .chain([1003])
+                .chain(973..=983)
+                .chain(1004..=1040);
+            let orders: [Vec<i64>; 3] = [
+                swapped_pair.collect(),
+                both_read.collect(),
+                in_parts.collect(),
+            ];
+            for frames in orders {
+                let gap = std::time::Duration::from_millis(30);
+                let streams = positions_with_gaps(&frames, std::time::Duration::ZERO, |_| gap);
+                let live = frames
+                    .iter()
+                    .zip(&streams)
+                    .filter(|(_, p)| !p.may_be_exported());
+                assert_eq!(live.map(|(f, _)| f).collect::<Vec<_>>(), Vec::<&i64>::new());
+            }
+        }
+
+        /// Playback drops frames where it passes the frame it was sought back from.
+        #[test]
+        fn seek_back_keeps_frames_dropped() {
+            let frames: Vec<i64> = (0..=40).chain(5..=20).chain((23..=50).step_by(3)).collect();
+            let streams = positions(&frames, std::time::Duration::ZERO);
+            let dropping = streams.iter().zip(&frames).filter(|(_, f)| **f > 40);
+            assert!(
+                dropping
+                    .map(|(p, _)| p)
+                    .all(|p| p.continues && p.frames_dropped)
+            );
         }
 
         /// The jump to where the playhead stopped is checked, since that frame stays on screen.
@@ -1615,10 +2443,15 @@ mod tests {
                 let renders = parse_log(log);
                 let wrap = wrap_index(&renders);
                 let streams = replay(&renders);
+                // The logs are from when the first skip already counted as dropped.
+                let first_skip = renders.iter().position(|r| r.frames_dropped);
                 for (i, (render, stream)) in renders[..wrap].iter().zip(streams).enumerate() {
                     assert_eq!(
                         (stream.continues, stream.frames_dropped),
-                        (render.continues, render.frames_dropped),
+                        (
+                            render.continues,
+                            render.frames_dropped && Some(i) != first_skip
+                        ),
                         "{system}: render {i} of frame {}",
                         render.frame
                     );
@@ -1651,7 +2484,7 @@ mod tests {
         #[test]
         fn wrap_past_start_keeps_frames_dropped() {
             let run: Vec<i64> = (0..=40).collect();
-            let frames = [&run[..], &[42, 6, 15, 24]].concat();
+            let frames = [&run[..], &[42, 44, 6, 15, 24]].concat();
             let streams = positions(&frames, std::time::Duration::ZERO);
             let [wrapped, resumed, next] = streams[streams.len() - 3..] else {
                 unreachable!()

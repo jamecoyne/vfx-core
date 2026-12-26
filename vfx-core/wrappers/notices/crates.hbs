@@ -1,0 +1,9 @@
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}}, for:
+{{#each used_by}}{{#if crate.source}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}{{/if}}{{/each}}
+
+{{{text}}}
+
+{{/each}}

@@ -10,11 +10,15 @@ use crate::effects::Effects;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::effects::{self, Output};
 use crate::modulation::{self, Expressions, VariableValues};
-#[cfg(windows)]
-use crate::spout;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::recording::Recording;
 use crate::stats;
+#[cfg(target_os = "macos")]
+use crate::syphon as sharing;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{audio, face, script, video};
+#[cfg(windows)]
+use crate::{d3d11::AdapterId, spout as sharing};
 #[cfg(target_arch = "wasm32")]
 use crate::{web_media, web_record};
 use vfx_core::Gpu;
@@ -93,6 +97,12 @@ struct Preview {
     /// The output being recorded, while Record is on.
     #[cfg(not(target_arch = "wasm32"))]
     recording: Option<Recording>,
+    /// Recordings that ended by themselves, each on a thread that finishes its file and gives what
+    /// the panel then says.
+    #[cfg(not(target_arch = "wasm32"))]
+    finishing: Vec<std::thread::JoinHandle<String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    recording_count: u32,
     /// `--lose-gpu`'s losses still to come, the soonest last, and when they count from.
     #[cfg(not(target_arch = "wasm32"))]
     forced_losses: Vec<script::ForcedLoss>,
@@ -127,13 +137,14 @@ struct Preview {
     /// Cameras found at startup.
     #[cfg(not(target_arch = "wasm32"))]
     cameras: Vec<String>,
-    /// A Spout sender as the source, in place of `media`.
-    #[cfg(windows)]
-    spout: Option<spout::Receiver>,
-    /// The Spout senders running, listed again every [`SENDER_LIST_INTERVAL`].
-    #[cfg(windows)]
+    /// Another app's Spout or Syphon output as the source, in place of `media`.
+    #[cfg(gpu_input)]
+    receiver: Option<sharing::Receiver>,
+    /// The Spout senders or Syphon servers running, listed again every
+    /// [`SENDER_LIST_INTERVAL`].
+    #[cfg(gpu_input)]
     senders: Vec<String>,
-    #[cfg(windows)]
+    #[cfg(gpu_input)]
     senders_listed: Instant,
     /// A video file or the webcam, in the browser.
     #[cfg(target_arch = "wasm32")]
@@ -141,6 +152,9 @@ struct Preview {
     /// A file pick, dropped file or camera request the browser hasn't answered yet.
     #[cfg(target_arch = "wasm32")]
     web_pending: web_media::Pending,
+    /// When the page first showed the effect's output.
+    #[cfg(target_arch = "wasm32")]
+    first_picture: Option<Instant>,
     /// Samples the bottom bar's numbers.
     stats: stats::Sampler,
     counts: stats::Counts,
@@ -160,9 +174,9 @@ struct Preview {
     message: Option<String>,
 }
 
-/// How often the panel's list of Spout senders is read again. Reading it costs a shared memory
-/// lookup, so a sender that starts shows up without a refresh.
-#[cfg(windows)]
+/// How often the panel's list of senders is read again, so a new one shows up
+/// without a refresh.
+#[cfg(gpu_input)]
 const SENDER_LIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Why a GPU device could not be opened.
@@ -384,9 +398,14 @@ async fn device_on(adapter: &wgpu::Adapter) -> Result<Gpu, wgpu::RequestDeviceEr
     let interop = adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32;
     #[cfg(not(windows))]
     let interop = wgpu::Features::empty();
+    // Decoded video comes in as planar or 16 bit textures.
+    let planar = adapter.features()
+        & (wgpu::Features::TEXTURE_FORMAT_NV12
+            | wgpu::Features::TEXTURE_FORMAT_P010
+            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
     // Effects blend in 32-bit float targets where the adapter can.
     let float_blend = adapter.features() & wgpu::Features::FLOAT32_BLENDABLE;
-    let required_features = interop | float_blend;
+    let required_features = interop | planar | float_blend;
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             required_features,
@@ -496,13 +515,13 @@ impl Media {
         Ok(())
     }
 
-    /// The picture looped without a seek. The sound is restarted with it, not looped by ffplay,
+    /// The picture jumped without a seek. The sound is restarted with it, not looped by ffplay,
     /// which would drift from the picture over a show.
-    fn restart_sound_after_loop(&mut self, sound_on: bool) {
-        if self.video.take_looped() {
+    fn restart_sound_after_jump(&mut self, sound_on: bool) {
+        if self.video.take_jumped() {
             self.sound = None;
             if sound_on {
-                self.sound = video::SoundPlayer::play(&self.video.info, 0.0);
+                self.sound = video::SoundPlayer::play(&self.video.info, self.video.position());
             }
         }
     }
@@ -616,6 +635,10 @@ impl Preview {
             #[cfg(not(target_arch = "wasm32"))]
             recording: None,
             #[cfg(not(target_arch = "wasm32"))]
+            finishing: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            recording_count: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             forced_losses: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             started: Instant::now(),
@@ -641,16 +664,18 @@ impl Preview {
             effect_report: vfx_core::Report::default(),
             #[cfg(not(target_arch = "wasm32"))]
             cameras: video::cameras(),
-            #[cfg(windows)]
-            spout: None,
-            #[cfg(windows)]
-            senders: spout::senders(),
-            #[cfg(windows)]
+            #[cfg(gpu_input)]
+            receiver: None,
+            #[cfg(gpu_input)]
+            senders: sharing::senders(),
+            #[cfg(gpu_input)]
             senders_listed: Instant::now(),
             #[cfg(target_arch = "wasm32")]
             web_video: None,
             #[cfg(target_arch = "wasm32")]
             web_pending,
+            #[cfg(target_arch = "wasm32")]
+            first_picture: None,
             stats: stats::Sampler::new(),
             counts: stats::Counts::default(),
             picture_awaiting_present: false,
@@ -693,9 +718,9 @@ impl Preview {
             return;
         }
         self.media = None;
-        #[cfg(windows)]
+        #[cfg(gpu_input)]
         {
-            self.spout = None;
+            self.receiver = None;
         }
         let loaded = match size {
             None => self.effects.load_image(&self.gpu, path),
@@ -721,14 +746,14 @@ impl Preview {
     fn open_input(&mut self, input: video::Input, size: Option<(u32, u32)>) {
         // Stops the old video and its sound first.
         self.media = None;
-        #[cfg(windows)]
+        #[cfg(gpu_input)]
         {
-            self.spout = None;
+            self.receiver = None;
         }
         let name = input.name();
         let opened = match size {
-            None => video::Video::open(input, effects::MAX_IMAGE_SIDE),
-            Some(size) => video::Video::open_fitted(input, size),
+            None => video::Video::open(input, effects::MAX_IMAGE_SIDE, Some(&self.gpu)),
+            Some(size) => video::Video::open_fitted(input, size, Some(&self.gpu)),
         };
         self.message = match opened {
             Ok(video) => {
@@ -752,28 +777,37 @@ impl Preview {
         self.refresh_display_texture();
     }
 
-    /// Reads the Spout sender `name` as the source; it need not be running yet. Black until its
-    /// first frame, at the size it publishes, so a recording started now goes on.
-    #[cfg(windows)]
-    fn open_spout(&mut self, name: String) {
+    /// Reads the sender `name` as the source; it need not run yet. Black until
+    /// its first frame, at the size a Spout sender publishes or else the
+    /// pattern's.
+    #[cfg(gpu_input)]
+    fn open_sender(&mut self, name: String) {
         self.media = None;
-        let size = spout::sender_size(&name, effects::MAX_IMAGE_SIDE);
-        let adapter = spout::AdapterId::of(&self.gpu.device.adapter_info());
-        let receiver = spout::Receiver::start(name, adapter, effects::MAX_IMAGE_SIDE);
-        let size = size.unwrap_or(effects::PATTERN_SIZE);
+        #[cfg(windows)]
+        let (size, receiver) = {
+            let size = sharing::sender_size(&name, effects::MAX_IMAGE_SIDE);
+            let adapter = AdapterId::of(&self.gpu.device.adapter_info());
+            let receiver = sharing::Receiver::start(name, adapter, effects::MAX_IMAGE_SIDE);
+            (size.unwrap_or(effects::PATTERN_SIZE), receiver)
+        };
+        #[cfg(target_os = "macos")]
+        let (size, receiver) = (
+            effects::PATTERN_SIZE,
+            sharing::Receiver::start(name, effects::MAX_IMAGE_SIDE),
+        );
         self.effects
             .start_stream(&self.gpu, receiver.source_name(), size, None);
-        self.spout = Some(receiver);
+        self.receiver = Some(receiver);
         self.controls.mirror_for_source(false);
         self.message = None;
         self.refresh_display_texture();
     }
 
-    /// Draws the Spout sender's newest frame into the source, if a new one came in, and returns
-    /// the time that names the frame the effect sees.
-    #[cfg(windows)]
-    fn feed_spout(&mut self) -> Option<f64> {
-        let receiver = self.spout.as_mut()?;
+    /// Draws the sender's newest frame into the source, if a new one came in,
+    /// and returns the time that names the frame the effect sees.
+    #[cfg(gpu_input)]
+    fn feed_sender(&mut self) -> Option<f64> {
+        let receiver = self.receiver.as_mut()?;
         if let Some(size) = receiver.next_frame(&self.gpu) {
             let name = receiver.source_name();
             if self.effects.source_name() != Some(name.as_str()) || self.effects.size() != size {
@@ -797,7 +831,7 @@ impl Preview {
     /// that names the frame the effect sees.
     #[cfg(target_arch = "wasm32")]
     fn feed_web_video(&mut self) -> f64 {
-        if let Some(opened) = self.web_pending.borrow_mut().take() {
+        if let Some(opened) = web_media::take_opened(&self.web_pending) {
             match opened {
                 Ok(video) => {
                     self.controls.mirror_for_source(video.is_camera());
@@ -807,12 +841,16 @@ impl Preview {
                 Err(e) => self.message = Some(format!("Couldn't open it: {e}")),
             }
         }
+        if let Some(broken) = self.web_video.take_if(|video| video.failed()) {
+            self.message = Some(format!("This browser stopped playing {}", broken.name));
+            self.effects.use_pattern_source(&self.gpu);
+            self.refresh_display_texture();
+        }
         let Some(video) = &mut self.web_video else {
             self.variables =
                 modulation::variable_values(self.time, None, [0.0; 5], modulation::FACE_NONE);
             return self.time;
         };
-        // Until the browser knows its size the previous source stays up.
         if let Some(size) = video.size() {
             let current = self.effects.source_name() == Some(video.name.as_str())
                 && self.effects.size() == size;
@@ -837,6 +875,24 @@ impl Preview {
             modulation::FACE_NONE,
         );
         video.frame_time()
+    }
+
+    /// Loads the face models ahead of anyone switching faces on, once segcam has drawn, and not
+    /// while a video loads. A browser that saves data loads them when segcam looks for a face
+    /// in a video.
+    #[cfg(target_arch = "wasm32")]
+    fn load_face_models(&self) {
+        if web_media::saves_data() {
+            segcam_motion::faces::hold_load(self.web_video.is_none());
+            return;
+        }
+        let second = std::time::Duration::from_secs(1);
+        let drawn = (self.first_picture).is_some_and(|shown| shown.elapsed() >= second);
+        let held = !drawn || web_media::is_loading(&self.web_pending);
+        segcam_motion::faces::hold_load(held);
+        if !held && self.effects.slug() == "segcam" {
+            segcam_motion::faces::start();
+        }
     }
 
     /// Starts recording, or stops and saves when the browser has finished the file.
@@ -884,9 +940,9 @@ impl Preview {
             self.web_recording = None;
         } else if recorder.size != self.effects.size() {
             if let Some(recorder) = self.web_recording.take() {
-                recorder.discard();
+                self.record_result = Some("Finishing the file".into());
+                recorder.stop_early("the frame size changed");
             }
-            self.record_result = Some("Recording stopped: the frame size changed".into());
         } else if self.effects.last_outcome().new_picture || recorder.still_picture_due() {
             recorder.draw(&self.gpu, self.effects.output_frame());
         }
@@ -925,6 +981,8 @@ impl Preview {
         let mut frame_time = self.time;
         #[cfg(target_arch = "wasm32")]
         let frame_time = self.feed_web_video();
+        #[cfg(target_arch = "wasm32")]
+        self.load_face_models();
         #[cfg(target_arch = "wasm32")]
         {
             self.effect_report = self.effects.report();
@@ -967,12 +1025,13 @@ impl Preview {
             }
 
             self.counts.arrived += media.video.take_arrived_count();
-            if let Some(pixels) = self.effects.take_video_frame(&media.video)
-                && let Some(tracker) = self.tracker.as_ref().filter(|_| tracker_needed)
-            {
+            let tracker = self.tracker.as_ref().filter(|_| tracker_needed);
+            let pixels =
+                (self.effects).take_video_frame(&self.gpu, &mut media.video, tracker.is_some());
+            if let (Some(pixels), Some(tracker)) = (pixels, tracker) {
                 tracker.submit(pixels, media.video.info.size);
             }
-            media.restart_sound_after_loop(self.sound_on);
+            media.restart_sound_after_jump(self.sound_on);
             let position = media.video.position();
             frame_time = position;
             self.variables = modulation::variable_values(
@@ -989,10 +1048,11 @@ impl Preview {
             let face = self.face_values;
             #[cfg(target_arch = "wasm32")]
             let face = modulation::FACE_NONE;
-            // A Spout sender plays like a camera: no end, and its frames name their own time.
-            #[cfg(windows)]
-            let position = self.feed_spout().inspect(|&time| frame_time = time);
-            #[cfg(not(windows))]
+            // A sender plays like a camera: no end, and its frames name their
+            // own time.
+            #[cfg(gpu_input)]
+            let position = self.feed_sender().inspect(|&time| frame_time = time);
+            #[cfg(not(gpu_input))]
             let position = None;
             self.variables = modulation::variable_values(
                 self.time,
@@ -1013,11 +1073,11 @@ impl Preview {
         self.record_web_frame();
     }
 
-    /// Whether a video, camera or Spout sender is the source.
+    /// Whether a video, camera or sender is the source.
     fn has_video(&self) -> bool {
-        #[cfg(windows)]
-        return self.media.is_some() || self.spout.is_some();
-        #[cfg(all(not(target_arch = "wasm32"), not(windows)))]
+        #[cfg(gpu_input)]
+        return self.media.is_some() || self.receiver.is_some();
+        #[cfg(not(any(windows, target_os = "macos", target_arch = "wasm32")))]
         return self.media.is_some();
         #[cfg(target_arch = "wasm32")]
         return self.web_video.is_some();
@@ -1031,33 +1091,44 @@ impl Preview {
     }
 
     /// Writes one recorded frame. A frame of another size, or a failed write, stops the
-    /// recording and removes its partial file.
+    /// recording and keeps what it has.
     #[cfg(not(target_arch = "wasm32"))]
     fn record_frame(&mut self) {
+        for finished in self.finishing.extract_if(.., |thread| thread.is_finished()) {
+            self.record_result = finished.join().ok();
+        }
+        #[cfg(target_os = "macos")]
+        if (self.receiver.as_ref()).is_some_and(|receiver| !receiver.has_frame()) {
+            return;
+        }
         let Some(recording) = self.recording.as_mut() else {
             return;
         };
         let result = if self.effects.size() != recording.size {
+            // A Syphon server's size isn't known before its first frame.
+            if !recording.written {
+                let recording = self.recording.take().expect("matched above");
+                self.use_recording(recording.restart(self.effects.size()));
+                return;
+            }
             Err(video::VideoError::FrameSizeChanged)
         } else {
             match self.effects.output(&self.gpu) {
-                Output::Cpu(pixels) if pixels.is_empty() => Ok(()), // no picture yet
+                Output::Cpu(pixels) if pixels.is_empty() => return, // no picture yet
                 Output::Cpu(pixels) => recording.encoder.write(&pixels),
                 Output::Gpu(pixels) => recording.encoder.write_float(&pixels),
             }
         };
-        if let Err(e) = result {
-            self.stop_recording_early(&e.to_string());
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn stop_recording_early(&mut self, why: &str) {
-        if let Some(Recording { encoder, path, .. }) = self.recording.take() {
-            // Dropping the encoder stops ffmpeg, so the file is free to remove.
-            drop(encoder);
-            let _ = std::fs::remove_file(&path);
-            self.record_result = Some(format!("Recording stopped: {why}"));
+        match result {
+            Ok(()) => recording.written = true,
+            Err(e) => {
+                if let Some(recording) = self.recording.take() {
+                    // On a thread: ffmpeg may take a while, and the picture goes on.
+                    self.record_result =
+                        Some(format!("Recording stopped: {e}. Finishing the file"));
+                    (self.finishing).push(std::thread::spawn(move || recording.keep(Some(e))));
+                }
+            }
         }
     }
 
@@ -1065,68 +1136,66 @@ impl Preview {
     #[cfg(not(target_arch = "wasm32"))]
     fn toggle_record(&mut self) {
         match self.recording.take() {
-            // Per process, so two windows don't share a file.
-            None => self.start_recording(
-                std::env::temp_dir()
-                    .join(format!("vfx-preview-recording-{}.mp4", std::process::id())),
-                false,
-            ),
-            Some(recording) => self.finish_recording(recording),
+            None => {
+                // Per process, so two windows don't share a file, and per recording, since the last
+                // one may still be finishing.
+                self.recording_count += 1;
+                let name = format!(
+                    "vfx-preview-recording-{}-{}.mp4",
+                    std::process::id(),
+                    self.recording_count
+                );
+                let path = std::env::temp_dir().join(name);
+                self.use_recording(Recording::start(self.effects.size(), path, false));
+            }
+            Some(recording) => self.finish_recording(recording, false),
         }
     }
 
-    /// Starts recording into `path`, which is the file itself with `final_path`, or a temporary one
-    /// until the save prompt.
     #[cfg(not(target_arch = "wasm32"))]
-    fn start_recording(&mut self, path: std::path::PathBuf, final_path: bool) {
-        let size = self.effects.size();
-        match video::Encoder::record(size, &path) {
-            Ok(encoder) => {
-                self.recording = Some(Recording {
-                    encoder,
-                    path,
-                    size,
-                    final_path,
-                    started: Instant::now(),
-                });
+    fn use_recording(&mut self, started: Result<Recording, video::VideoError>) {
+        match started {
+            Ok(recording) => {
+                self.recording = Some(recording);
                 self.record_result = None;
             }
             Err(e) => self.message = Some(format!("Couldn't start recording: {e}")),
         }
     }
 
-    /// Finishes the file, then asks where to keep it. Cancelling the save discards it.
+    /// Finishes a recording the user ended, then asks where to keep it. Cancelling the save discards
+    /// it, but not when `quitting`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish_recording(&mut self, recording: Recording) {
-        // Measured here, since the save dialog can stay open for any time.
-        let length = controls::final_recording_length(recording.started.elapsed());
-        if let Err(e) = recording.encoder.finish() {
-            let _ = std::fs::remove_file(&recording.path);
-            self.record_result = Some(format!("Recording failed: {e}"));
+    fn finish_recording(&mut self, recording: Recording, quitting: bool) {
+        if recording.has_final_path() {
+            self.record_result = Some(recording.keep(None));
             return;
         }
-        if recording.final_path {
-            return;
-        }
-        let Some(out) = rfd::FileDialog::new()
-            .set_title("Save the recording")
-            .set_file_name("recording.mp4")
-            .add_filter("MP4 video", &["mp4"])
-            .save_file()
-        else {
-            let _ = std::fs::remove_file(&recording.path);
-            self.record_result = Some("Recording discarded".into());
-            return;
+        let saved = match recording.finish(None) {
+            Ok(finished) => {
+                let chosen = rfd::FileDialog::new()
+                    .set_title(format!("{}Save the recording", finished.stopped()))
+                    .set_file_name("recording.mp4")
+                    .add_filter("MP4 video", &["mp4"])
+                    .save_file();
+                (finished.save(chosen.as_deref(), quitting)).map_err(|e| e.to_string())
+            }
+            Err(e) => Err(format!("Recording failed: {e}")),
         };
-        // Copy, then remove: the temporary folder may be on another drive.
-        self.record_result = Some(
-            match std::fs::copy(&recording.path, &out)
-                .and_then(|_| std::fs::remove_file(&recording.path))
-            {
-                Ok(()) => format!("Saved {}, {length} long", out.display()),
-                Err(e) => format!("Couldn't save {}: {e}", out.display()),
-            },
-        );
+        if quitting {
+            // The panel closes before anybody reads it.
+            let (Ok(text) | Err(text)) = &saved;
+            eprintln!("preview: {text}");
+            if saved.is_err() {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("VFX Preview")
+                    .set_description(text)
+                    .show();
+            }
+        }
+        let (Ok(text) | Err(text)) = saved;
+        self.record_result = Some(text);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1147,15 +1216,15 @@ impl Preview {
         if actions.refresh_cameras {
             self.cameras = video::cameras();
         }
-        #[cfg(windows)]
+        #[cfg(gpu_input)]
         if let Some(sender) = actions.start_sender
             && let Some(name) = self.senders.get(sender).cloned()
         {
-            self.open_spout(name);
+            self.open_sender(name);
         }
-        #[cfg(windows)]
+        #[cfg(gpu_input)]
         if actions.refresh_cameras || self.senders_listed.elapsed() >= SENDER_LIST_INTERVAL {
-            self.senders = spout::senders();
+            self.senders = sharing::senders();
             self.senders_listed = Instant::now();
         }
         if actions.import_layer
@@ -1421,7 +1490,7 @@ impl Preview {
             recording: self.web_recording.as_ref().map(|r| r.elapsed()),
             record_result: self.record_result.as_deref(),
             cameras,
-            #[cfg(windows)]
+            #[cfg(gpu_input)]
             senders: &self.senders,
             #[cfg(not(target_arch = "wasm32"))]
             face_tracking: self.tracker.is_some(),
@@ -1459,9 +1528,9 @@ impl Preview {
             {
                 self.media = None;
             }
-            #[cfg(windows)]
+            #[cfg(gpu_input)]
             {
-                self.spout = None;
+                self.receiver = None;
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -1544,6 +1613,10 @@ impl Preview {
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.counts.screen += u64::from(self.picture_awaiting_present);
+        #[cfg(target_arch = "wasm32")]
+        if self.picture_awaiting_present {
+            self.first_picture.get_or_insert_with(Instant::now);
+        }
         self.picture_awaiting_present = false;
     }
 }
@@ -1828,6 +1901,10 @@ impl ApplicationHandler<GpuSetup> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(preview) = self.preview.as_mut() else {
+            // The window is up before its device is open.
+            if matches!(event, WindowEvent::CloseRequested) {
+                event_loop.exit();
+            }
             return;
         };
         #[cfg(windows)]
@@ -1856,6 +1933,7 @@ impl ApplicationHandler<GpuSetup> for App {
             WindowEvent::KeyboardInput { event, .. }
                 if !consumed
                     && event.state == ElementState::Pressed
+                    && !event.repeat
                     && event.logical_key == Key::Named(NamedKey::Escape) =>
             {
                 preview.finish_recording_on_quit();
@@ -1901,6 +1979,19 @@ impl ApplicationHandler<GpuSetup> for App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(preview) = &mut self.preview {
+            // A Mac's Quit command closes no window, so nothing has asked where to save.
+            if let Some(recording) = preview.recording.take() {
+                recording.keep(None);
+            }
+            for thread in preview.finishing.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
+
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(preview) = self.preview.as_mut() else {
@@ -1923,7 +2014,8 @@ impl ApplicationHandler<GpuSetup> for App {
     }
 }
 
-/// Opens the preview on `entries`: a window on the desktop, the page's canvas on the web.
+/// Opens the preview on `entries`: a window on the desktop, the page's canvas on the web. Ends the
+/// process when the window closes, and returns only without having opened one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(entries: Vec<catalog::Entry>) -> Result<(), Box<dyn std::error::Error>> {
     catalog::set(entries);
@@ -1945,20 +2037,24 @@ pub fn run(entries: Vec<catalog::Entry>) -> Result<(), Box<dyn std::error::Error
     video::kill_children_on_exit();
     let event_loop = EventLoop::with_user_event().build()?;
     let mut app = App::new(event_loop.create_proxy(), start);
-    event_loop.run_app(&mut app)?;
-    if let Some(e) = app.failed.take() {
-        // Dropped first, so its ffmpeg children stop.
-        drop(app);
+    let ran = event_loop.run_app(&mut app);
+    let failed = app.failed.take();
+    // Dropped first, so its ffmpeg children stop.
+    drop(app);
+    if let Some(e) = failed {
         fail(&e);
     }
-    Ok(())
+    if let Err(e) = ran {
+        fail(&e.to_string());
+    }
+    vfx_core::background::exit(0)
 }
 
 /// Ends a scripted run that can't go on, with its reason and exit code 2.
 #[cfg(not(target_arch = "wasm32"))]
 fn fail(why: &str) -> ! {
     eprintln!("vfx-preview: {why}");
-    std::process::exit(2)
+    vfx_core::background::exit(2)
 }
 
 /// Opens the preview on `entries` in the page's canvas; called from the web entry point.
@@ -1976,24 +2072,12 @@ pub fn run(entries: Vec<catalog::Entry>) {
     event_loop.spawn_app(app);
 }
 
-/// A recording in progress: the output so far, in a temporary file until it's saved.
-#[cfg(not(target_arch = "wasm32"))]
-struct Recording {
-    encoder: video::Encoder,
-    path: std::path::PathBuf,
-    /// The frame size it was started at; ffmpeg needs every frame to be this size.
-    size: (u32, u32),
-    /// `--record`: `path` is where it stays, with no save prompt.
-    final_path: bool,
-    started: Instant,
-}
-
 /// A second input for effects that read a layer: a video or webcam fitted to the frame, or
 /// a still image. Its frames go into the effect's layer, which the frame size decides.
 #[cfg(not(target_arch = "wasm32"))]
 enum Layer {
     Off,
-    Video(video::Video),
+    Video(Box<video::Video>),
     Still {
         image: image::RgbaImage,
         /// The size the still was last written at, so it's refitted when the frame changes.
@@ -2034,16 +2118,15 @@ enum StartError {
         name: String,
         source: vfx_core::ParamError,
     },
-    #[cfg(not(windows))]
-    #[error("Spout input is Windows only")]
-    SpoutUnsupported,
+    #[error("Spout is Windows only, and Syphon macOS only")]
+    SharingUnsupported,
     #[error(transparent)]
     Script(#[from] script::ScriptError),
     #[error(transparent)]
     Tracker(#[from] face::TrackerError),
     #[cfg(windows)]
     #[error(transparent)]
-    Spout(#[from] spout::SenderNotFound),
+    Sender(#[from] sharing::SenderNotFound),
 }
 
 /// Why a layer source did not open.
@@ -2092,17 +2175,22 @@ impl Preview {
             #[cfg(windows)]
             Some(script::Source::Spout(name)) => {
                 // A sender named in full may start after the preview.
-                let sender = spout::sender_name(&self.senders, name).or_else(|e| {
+                let sender = sharing::sender_name(&self.senders, name).or_else(|e| {
                     if name.is_empty() {
                         Err(e)
                     } else {
                         Ok(name.clone())
                     }
                 })?;
-                self.open_spout(sender);
+                self.open_sender(sender);
             }
+            // The servers haven't answered yet, so the receiver looks for it.
+            #[cfg(target_os = "macos")]
+            Some(script::Source::Syphon(name)) => self.open_sender(name.clone()),
             #[cfg(not(windows))]
-            Some(script::Source::Spout(_)) => return Err(StartError::SpoutUnsupported),
+            Some(script::Source::Spout(_)) => return Err(StartError::SharingUnsupported),
+            #[cfg(not(target_os = "macos"))]
+            Some(script::Source::Syphon(_)) => return Err(StartError::SharingUnsupported),
         }
         if scripted && let Some(message) = self.message.take() {
             return Err(StartError::Status(message));
@@ -2128,7 +2216,7 @@ impl Preview {
             self.meter = Some(script::Meter::new(start.stats, start.stop));
         }
         if let Some(path) = &start.record {
-            self.start_recording(path.clone(), true);
+            self.use_recording(Recording::start(self.effects.size(), path.clone(), true));
             if let Some(message) = self.message.take() {
                 return Err(StartError::Status(message));
             }
@@ -2178,9 +2266,13 @@ impl Preview {
                 })
                 .map_err(LayerError::from)
         } else {
-            video::Video::open_fitted(video::Input::File(path.to_path_buf()), self.effects.size())
-                .map(Layer::Video)
-                .map_err(LayerError::from)
+            video::Video::open_fitted(
+                video::Input::File(path.to_path_buf()),
+                self.effects.size(),
+                None,
+            )
+            .map(|video| Layer::Video(Box::new(video)))
+            .map_err(LayerError::from)
         };
         self.set_layer(layer, name);
     }
@@ -2188,8 +2280,8 @@ impl Preview {
     /// Feeds the layer from a webcam.
     fn open_layer_camera(&mut self, camera: String) {
         let input = video::Input::Camera(camera.clone(), None);
-        let layer = video::Video::open_fitted(input, self.effects.size())
-            .map(Layer::Video)
+        let layer = video::Video::open_fitted(input, self.effects.size(), None)
+            .map(|video| Layer::Video(Box::new(video)))
             .map_err(LayerError::from);
         self.set_layer(layer, format!("Webcam: {camera}"));
     }
@@ -2214,12 +2306,14 @@ impl Preview {
     fn feed_layer(&mut self) {
         let size = self.effects.size();
         let refit = match &self.layer {
-            Layer::Video(video) if video.info.size != size => Some(video.info.input.clone()),
+            Layer::Video(video) if video.info.size != size => Some(video.info.clone()),
             _ => None,
         };
-        if let Some(input) = refit {
-            match video::Video::open_fitted(input, size) {
-                Ok(video) => self.layer = Layer::Video(video),
+        if let Some(info) = refit {
+            // Closed first: a camera may not open twice.
+            self.layer = Layer::Off;
+            match video::Video::start_fitted(info, size) {
+                Ok(video) => self.layer = Layer::Video(Box::new(video)),
                 Err(e) => {
                     self.message = Some(e.to_string());
                     self.clear_layer();
@@ -2403,9 +2497,13 @@ impl Preview {
         // While the lost device is still shared, so an effect can tell which it was.
         self.effects.device_lost();
         Gpu::unshare();
-        #[cfg(windows)]
-        if let Some(receiver) = &mut self.spout {
+        #[cfg(gpu_input)]
+        if let Some(receiver) = &mut self.receiver {
             receiver.release_device();
+        }
+        #[cfg(gpu_input)]
+        if let Some(media) = &mut self.media {
+            media.video.release_device();
         }
         let (released, effects_on_device) = self.effects.take().release();
         // On the window's thread, since macOS wants the surface's layer there.
@@ -2434,7 +2532,7 @@ impl Preview {
             {
                 released.take_video_frame(&media.video);
             }
-            media.restart_sound_after_loop(self.sound_on);
+            media.restart_sound_after_jump(self.sound_on);
         }
         if let Layer::Video(video) = &mut self.layer {
             if video.ended()
@@ -2570,9 +2668,16 @@ impl Preview {
         let info = adapter.get_info();
         let mut outage = self.reopening.outage.take();
         self.gpu = DeviceBound::new(gpu);
-        #[cfg(windows)]
-        if let Some(receiver) = &mut self.spout {
-            receiver.use_device(spout::AdapterId::of(&info));
+        #[cfg(gpu_input)]
+        if let Some(receiver) = &mut self.receiver {
+            #[cfg(windows)]
+            receiver.use_device(AdapterId::of(&info));
+            #[cfg(target_os = "macos")]
+            receiver.use_device();
+        }
+        #[cfg(gpu_input)]
+        if let Some(media) = &mut self.media {
+            media.video.use_device(&self.gpu);
         }
         // Later readers, as a CPU effect that looks for its next device, find this one.
         self.gpu.share();
@@ -2632,23 +2737,18 @@ impl Preview {
         }
     }
 
-    /// Finishes the file where quitting would otherwise cut it off with no index: a `--record` file,
-    /// which records until the run ends, and any recording while the device is out, when the panel
-    /// that stops Record is gone. Asks where to keep the latter as Stop does.
+    /// Finishes a running recording, which quitting would otherwise cut off with no index, and asks
+    /// where to keep it.
     fn finish_recording_on_quit(&mut self) {
-        let finish = self.reopening.outage.is_some()
-            || self.recording.as_ref().is_some_and(|r| r.final_path);
-        if finish && let Some(recording) = self.recording.take() {
-            self.finish_recording(recording);
+        if let Some(recording) = self.recording.take() {
+            self.finish_recording(recording, true);
         }
     }
 
     /// Ends a scripted run: finishes its `--record` file, and makes it an error if it lost a device
     /// nobody asked it to.
     fn finish_scripted_run(&mut self) {
-        if let Some(recording) = self.recording.take() {
-            self.finish_recording(recording);
-        }
+        self.finish_recording_on_quit();
         let unasked = self
             .reopening
             .losses

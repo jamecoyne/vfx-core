@@ -20,6 +20,6 @@ an announcement. Requirements and their status are in [SPEC.md](SPEC.md).
 - The web, with NicoWasHere's SYNUS as a test case; #62 lists what a WebGL2 host needs.
 - A live only build option for effects that keep feedback, so they skip the After Effects and
   OpenFX builds (NicoWasHere's idea).
-- Keeping work between renders in After Effects.
-- Frames staying on the host's GPU, which also moves Overlay to the GPU.
+- Keeping work between renders in After Effects on adjustment layers.
+- Frames staying on the host's GPU.
 - Windows code signing.

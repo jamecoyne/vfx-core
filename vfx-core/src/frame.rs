@@ -94,7 +94,9 @@ impl Frame {
         let row_bytes = self.width * self.bytes_per_pixel();
         assert!(row_stride >= row_bytes, "row stride smaller than a row");
         let mut out = vec![0u8; (row_stride * self.height) as usize];
-        Readback::new(gpu, self).read_into(gpu, self, &mut out, row_stride);
+        Readback::new(gpu, self)
+            .read_within(gpu, self, &mut out, row_stride, READBACK_TIMEOUT)
+            .expect("GPU readback");
         out
     }
 
@@ -305,6 +307,16 @@ impl RenderError {
     }
 }
 
+impl From<ReadbackError> for RenderError {
+    fn from(error: ReadbackError) -> Self {
+        match error {
+            ReadbackError::DeviceLost => Self::DeviceLost,
+            ReadbackError::Timeout => Self::Timeout,
+            error => Self::Internal(Box::new(error)),
+        }
+    }
+}
+
 impl From<Arc<wgpu::Error>> for RenderError {
     fn from(error: Arc<wgpu::Error>) -> Self {
         match *error {
@@ -349,25 +361,15 @@ impl Readback {
         }
     }
 
-    /// Reads RGBA32F straight into float storage. Blocks until the GPU finishes, and panics if it
-    /// doesn't within [`READBACK_TIMEOUT`]: hosts catch that and pass the input through, which an
-    /// export must not mistake for a rendered frame.
-    pub fn read_f32(&mut self, gpu: &Gpu, frame: &Frame) -> Vec<f32> {
+    /// Reads RGBA32F straight into float storage. Blocks until the GPU finishes, and fails if it
+    /// doesn't within [`READBACK_TIMEOUT`].
+    pub fn read_f32(&mut self, gpu: &Gpu, frame: &Frame) -> Result<Vec<f32>, ReadbackError> {
         assert_eq!(frame.format, wgpu::TextureFormat::Rgba32Float);
         let mut out = vec![0.0f32; (frame.width * frame.height * 4) as usize];
-        self.read_into(
-            gpu,
-            frame,
-            bytemuck::cast_slice_mut(&mut out),
-            frame.width * frame.bytes_per_pixel(),
-        );
-        out
-    }
-
-    fn read_into(&mut self, gpu: &Gpu, frame: &Frame, out: &mut [u8], row_stride: u32) {
-        if let Err(err) = self.read_within(gpu, frame, out, row_stride, READBACK_TIMEOUT) {
-            panic!("GPU readback failed: {err}");
-        }
+        let row_stride = frame.width * frame.bytes_per_pixel();
+        let bytes = bytemuck::cast_slice_mut(&mut out);
+        self.read_within(gpu, frame, bytes, row_stride, READBACK_TIMEOUT)?;
+        Ok(out)
     }
 
     fn read_within(
@@ -464,6 +466,6 @@ mod tests {
         let mut out = vec![0u8; (row_stride * frame.height) as usize];
         // Whether a zero wait finishes first is the driver's; neither result may break the next.
         let _ = readback.read_within(&gpu, &frame, &mut out, row_stride, Duration::ZERO);
-        assert_eq!(readback.read_f32(&gpu, &frame), input);
+        assert_eq!(readback.read_f32(&gpu, &frame).unwrap(), input);
     }
 }

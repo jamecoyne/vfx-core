@@ -3,9 +3,11 @@
 import argparse
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+from batch import Batch
 
 
 def sequence(width, height, count):
@@ -25,13 +27,20 @@ def sequence(width, height, count):
     return bytes(frames)
 
 
+#: Where the host's frame reaches segcam as a texture unless VFX_FFGL_PATH=ram is set. On Windows
+#: that needs OpenGL on an NVIDIA GPU.
+TEXTURE_INPUT = sys.platform in ("darwin", "win32")
+#: Where a render without the grid wait always shows the frame before's analysis. On Windows
+#: it shows this frame's, the frame before's or an older one, differently in every run.
+STEADY_LAG = sys.platform == "darwin"
 #: The RAM path, which takes the input's pixels.
 RAM = dict(os.environ, VFX_FFGL_PATH="ram")
 #: The texture path waiting up to a second for each frame's grid, so a slow runner still
-#: draws every frame with its own analysis.
-WAITED = dict(os.environ, SEGCAM_GRID_WAIT="1000")
+#: draws every frame with its own analysis. On Windows the mini host fails unless the
+#: plugin's log says every frame went in as a texture.
+WAITED = dict(os.environ, SEGCAM_GRID_WAIT="1000", FFGL_MINIHOST_REQUIRE_TEXTURE_INPUT="1")
 #: The texture path without the wait, drawing the newest analysis that is back.
-UNWAITED = dict(os.environ, SEGCAM_GRID_WAIT="off")
+UNWAITED = dict(os.environ, SEGCAM_GRID_WAIT="off", FFGL_MINIHOST_REQUIRE_TEXTURE_INPUT="1")
 
 
 def premultiply(argb):
@@ -45,7 +54,38 @@ def premultiply(argb):
     return bytes(result)
 
 
-def lagged_swarm(command, segments, size):
+class Renderers:
+    """The CLI and the mini host, one process each and one more for each way frames go in, so a
+    comparison opens a GPU device for each and not for every sequence."""
+
+    def __init__(self, args, directory):
+        self.args = args
+        self.directory = directory
+        self.cli_process = Batch([args.cli.resolve(), "--cases"])
+        self.hosts = {}
+
+    def cli(self, options, raw):
+        """The CLI's frames for `raw`. `options` start with the width and height."""
+        source, output = self.directory / "cli-input.argb", self.directory / "cli-output.argb"
+        source.write_bytes(raw)
+        self.cli_process.run(f"the CLI, {' '.join(options)}", source, output, *options)
+        return output.read_bytes()
+
+    def host(self, path, env, name, *fields):
+        """The plugin's frames for `fields`: width, height, mode, input, padding, variant."""
+        if path not in self.hosts:
+            self.hosts[path] = Batch([self.args.host.resolve(), self.args.plugin.resolve(), "segcam-streams"], env)
+        *before, padding, variant = fields
+        output = self.directory / "plugin.argb"
+        self.hosts[path].run(f"{name}/{path}", *before, output, padding, variant)
+        return output.read_bytes()
+
+    def close(self):
+        for process in (self.cli_process, *self.hosts.values()):
+            process.close()
+
+
+def lagged_swarm(renderers, command, segments, size):
     """What a live swarm from a texture input shows without the grid wait: the analysis of
     the frame before, so frame n is the CLI's n - 1, and its trail counts from frame n, one
     analysed frame fewer. The first frame of a run has none before it and shows its own. A
@@ -58,7 +98,7 @@ def lagged_swarm(command, segments, size):
         command += ["--trail", "59"]
     frames = b""
     for segment in segments:
-        drawn = subprocess.run(command, input=segment, capture_output=True, check=True).stdout
+        drawn = renderers.cli(command, segment)
         frames += drawn[:size] + drawn[:-size]
     return frames
 
@@ -80,8 +120,9 @@ def main():
         directory = Path(directory)
         source = directory / "input.argb"
         source.write_bytes(raw)
+        renderers = Renderers(args, directory)
         for mode, name in enumerate(("overlay", "matte", "boxmatte", "swarm")):
-            base = [str(args.cli.resolve()), str(width), str(height), "--mode", name, "--straight-alpha"]
+            base = [str(width), str(height), "--mode", name, "--straight-alpha"]
             # The "twice" variants hand each picture over twice; the mini host checks the
             # repeats and writes the first calls.
             variants = ["default"] if args.quick else ["default", "custom", "rewind", "resize", "twice",
@@ -97,44 +138,37 @@ def main():
                                 "--min-size", "0.125", "--max-segments", "8", "--grid", "96",
                                 "--mirror", "--no-labels", "--trail", "5", "--max-tiles", "12"]
                 segments = (raw[:24 * size], raw[24 * size:]) if "rewind" in variant else (raw,)
-                reference = b"".join(subprocess.run(command, input=segment, capture_output=True, check=True).stdout
-                                     for segment in segments)
+                reference = b"".join(renderers.cli(command, segment) for segment in segments)
                 assert len(reference) == len(raw), "CLI returned the wrong number of frames"
                 expected = premultiply(reference)
                 # The RAM path takes pixels and matches the CLI frame for frame. So does
                 # the texture path while each render waits for its own frame's grid.
                 paths = [("ram", expected, RAM)]
-                if sys.platform == "darwin":
+                if TEXTURE_INPUT:
                     paths.append(("texture", expected, WAITED))
-                    # Unwaited renders are incomplete, so a repeat after a hitch renders again
-                    # with newer analysis. Ram and texture check the twice variants' repeats.
-                    if name == "swarm" and variant != "source" and not variant.startswith("twice"):
-                        lagged = premultiply(lagged_swarm(command, segments, size))
-                        paths.append(("no-wait", lagged, UNWAITED))
-                # Windows' default path shares the output on Vulkan and still takes the input's
-                # pixels, so it matches the CLI too.
-                if sys.platform == "win32":
-                    paths.append(("default", expected, dict(os.environ)))
+                # Unwaited renders are incomplete, so a repeat after a hitch renders again with
+                # newer analysis. Ram and texture check the twice variants' repeats.
+                if STEADY_LAG and name == "swarm" and variant != "source" and not variant.startswith("twice"):
+                    lagged = premultiply(lagged_swarm(renderers, command, segments, size))
+                    paths.append(("no-wait", lagged, UNWAITED))
                 # Both padded and exact allocations exercise the default settings.
                 for padding in ((0, 1) if variant == "default" else (1,)):
                     for path, want, env in paths:
-                        output = directory / "plugin.argb"
-                        subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
-                                        str(width), str(height), str(mode), str(source), str(output),
-                                        str(padding), variant], check=True, env=env)
-                        actual = output.read_bytes()
+                        actual = renderers.host(path, env, f"{name}/{variant}/pad={padding}",
+                                                width, height, mode, source, padding, variant)
                         if actual != want:
                             first = next((i for i, (a, b) in enumerate(zip(actual, want)) if a != b), min(len(actual), len(want)))
                             raise AssertionError(f"{name}/{variant}/pad={padding}/{path}: mismatch at byte {first}, "
                                                  f"frame {first // size}, got {actual[first:first+4]!r}, expected {want[first:first+4]!r}")
                         cases += 1
                         print(f"IDENTICAL {name:8} {variant:7} padded={padding} {path:7}: {count} frames", flush=True)
-        cases += unwaited_marks(args, directory, source, raw, width, height, size)
-        cases += held_swarm(args, directory, raw, width, height, size)
+        cases += unwaited_marks(renderers, source, raw, width, height, size)
+        cases += held_swarm(renderers, directory, raw, width, height, size)
+        renderers.close()
     print(f"{cases} sequences, {cases * count} frames: identical 8-bit premultiplied ARGB")
 
 
-def unwaited_marks(args, directory, source, raw, width, height, size):
+def unwaited_marks(renderers, source, raw, width, height, size):
     """Overlay and the mattes from a texture input without the grid wait draw the newest
     analysis that is back over the current frame, which no CLI frame shows. Checked here:
 
@@ -144,19 +178,14 @@ def unwaited_marks(args, directory, source, raw, width, height, size):
     - it differs from the RAM path's, so the texture path was taken.
 
     Returns the number of sequences checked."""
-    if sys.platform != "darwin":
+    if not STEADY_LAG:
         return 0
     checked = 0
     for mode, name in enumerate(("overlay", "matte", "boxmatte")):
-        command = [str(args.cli.resolve()), str(width), str(height), "--mode", name, "--straight-alpha"]
-        first = premultiply(subprocess.run(command, input=raw[:size], capture_output=True, check=True).stdout)
+        first = premultiply(renderers.cli([str(width), str(height), "--mode", name, "--straight-alpha"], raw[:size]))
         runs = []
-        for env in (UNWAITED, UNWAITED, RAM):
-            output = directory / "plugin.argb"
-            subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
-                            str(width), str(height), str(mode), str(source), str(output), "1", "default"],
-                           check=True, env=env)
-            runs.append(output.read_bytes())
+        for path, env in (("no-wait", UNWAITED), ("no-wait", UNWAITED), ("ram", RAM)):
+            runs.append(renderers.host(path, env, f"{name}/marks", width, height, mode, source, 1, "default"))
         assert runs[0][:size] == first, f"{name}/texture: the first frame isn't the CLI's"
         # A matte is only the marks. The subject is somewhere else in every frame after the
         # first, so from frame 2 on, when the newest analysis that is back is a later one, no
@@ -172,7 +201,7 @@ def unwaited_marks(args, directory, source, raw, width, height, size):
     return checked
 
 
-def held_swarm(args, directory, raw, width, height, size):
+def held_swarm(renderers, directory, raw, width, height, size):
     """A clip paused halfway: its last frame comes again and again. A repeat isn't a new frame,
     so the swarm's windows stay, on the texture path as on the RAM path. Returns the number of
     sequences checked."""
@@ -183,15 +212,13 @@ def held_swarm(args, directory, raw, width, height, size):
     # Without the wait, frame 23 draws with frame 22's analysis and is incomplete. From it on, the
     # picture changes once at most, and the last frame is the waited run's still.
     paths = [("ram", RAM)]
-    if sys.platform == "darwin":
-        paths += [("texture", WAITED), ("no-wait", UNWAITED)]
+    if TEXTURE_INPUT:
+        paths.append(("texture", WAITED))
+    if STEADY_LAG:
+        paths.append(("no-wait", UNWAITED))
     stills = {}
     for path, env in paths:
-        output = directory / "plugin.argb"
-        subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
-                        str(width), str(height), "3", str(source), str(output), "1", "default"],
-                       check=True, env=env)
-        frames = output.read_bytes()
+        frames = renderers.host(path, env, "held", width, height, 3, source, 1, "default")
         held_frames = [frames[n * size:(n + 1) * size] for n in range(23, 48)]
         if path == "no-wait":
             changes = sum(a != b for a, b in zip(held_frames, held_frames[1:]))
@@ -206,18 +233,15 @@ def held_swarm(args, directory, raw, width, height, size):
             assert frame == still, f"held/{path}: frame {n} changed while held"
         stills[path] = still
         print(f"IDENTICAL swarm    held    padded=1 {path:7}: frames 23 to 47 stay", flush=True)
-    if sys.platform != "darwin":
+    if not TEXTURE_INPUT:
         return len(paths)
     # Time runs back at frame 24 onto the held picture: the history starts over with it, so the
     # texture path draws what the RAM path draws. Overlay shows the frame itself, which a
     # history left empty would not.
     runs = {}
     for path, env in (("ram", RAM), ("texture", WAITED)):
-        output = directory / "plugin.argb"
-        subprocess.run([str(args.host.resolve()), str(args.plugin.resolve()), "segcam-stream",
-                        str(width), str(height), "0", str(source), str(output), "1", "rewind"],
-                       check=True, env=env)
-        runs[path] = output.read_bytes()[24 * size:]
+        frames = renderers.host(path, env, "rewound held", width, height, 0, source, 1, "rewind")
+        runs[path] = frames[24 * size:]
     assert any(runs["ram"][i] for i in range(0, size, 4)), "rewound held: an empty picture on the RAM path"
     assert runs["texture"] == runs["ram"], "rewound held: the texture path differs from the RAM path"
     print("IDENTICAL overlay  rewound held padded=1 texture: frames 24 to 47 as on the RAM path", flush=True)

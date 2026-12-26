@@ -7,6 +7,8 @@ use vfx_core::Readback;
 #[cfg(not(target_arch = "wasm32"))]
 use vfx_core::cpu::{Argb, Channel};
 use vfx_core::effects::PixelConvert;
+#[cfg(gpu_input)]
+use vfx_core::readback::ReadbackRing;
 use vfx_core::{EffectChain, Frame, Gpu, ParamValues, Processor};
 
 use crate::catalog;
@@ -222,6 +224,24 @@ struct VideoFrame {
     pixels: Vec<Argb<u8>>,
     time: f64,
     on_gpu: bool,
+    /// The newest frame, when the GPU decoded it, in place of `pixels`.
+    drawn: Option<DrawnFrame>,
+}
+
+/// A frame decoded on the GPU.
+#[cfg(not(target_arch = "wasm32"))]
+struct DrawnFrame {
+    rgba: Frame,
+    /// A frame was drawn into `rgba`.
+    has_picture: bool,
+    /// Copies it into a float frame.
+    to_float: Option<FullscreenPass>,
+    /// Brings it to RAM for the face tracker.
+    #[cfg(gpu_input)]
+    readback: ReadbackRing<()>,
+    /// The newest frame that got there.
+    #[cfg(gpu_input)]
+    pixels: Vec<Argb<u8>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -264,6 +284,95 @@ impl SizedFrames {
             output: Frame::new(gpu, size.0, size.1, FRAME_FORMAT),
             display_view,
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DrawnFrame {
+    fn copy_to_float(&mut self, gpu: &Gpu, target: &Frame) {
+        let pass = self.to_float.get_or_insert_with(|| {
+            FullscreenPass::new(
+                &gpu.device,
+                cpu_stage::EIGHT_BIT_WGSL,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                target.format,
+            )
+        });
+        cpu_stage::draw_input(gpu, pass, &self.rgba, target);
+    }
+}
+
+#[cfg(gpu_input)]
+impl VideoFrame {
+    /// Draws the next frame the GPU decoded. With `read`, returns the newest one read back.
+    fn draw_next(
+        &mut self,
+        gpu: &Gpu,
+        video: &mut Video,
+        size: (u32, u32),
+        read: bool,
+    ) -> Option<&[Argb<u8>]> {
+        let drawn = self.drawn.get_or_insert_with(|| DrawnFrame {
+            rgba: Frame::new(gpu, size.0, size.1, wgpu::TextureFormat::Rgba8Unorm),
+            has_picture: false,
+            to_float: None,
+            readback: ReadbackRing::new(gpu.device.clone()),
+            pixels: Vec::new(),
+        });
+        let time = video.draw_oldest(gpu, &drawn.rgba);
+        if let Some(time) = time {
+            self.time = time;
+            self.on_gpu = false;
+            drawn.has_picture = true;
+        }
+        (read && drawn.read_back(gpu, time.is_some())).then_some(&drawn.pixels)
+    }
+}
+
+#[cfg(gpu_input)]
+impl DrawnFrame {
+    /// Starts reading the frame back if it is `new`; returns whether an earlier one reached
+    /// `pixels`. Never waits.
+    fn read_back(&mut self, gpu: &Gpu, new: bool) -> bool {
+        let (width, height) = (self.rgba.width, self.rgba.height);
+        let pitch = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let texture = &self.rgba.texture;
+        if new {
+            let _ = (self.readback).submit(&gpu.queue, u64::from(pitch * height), |_, buffer| {
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                encoder.copy_texture_to_buffer(
+                    texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(pitch),
+                            rows_per_image: None,
+                        },
+                    },
+                    texture.size(),
+                );
+                ((), encoder.finish())
+            });
+        }
+        let pixels = &mut self.pixels;
+        let read = self.readback.newest_finished(|(), bytes| {
+            pixels.clear();
+            for row in bytes.chunks(pitch as usize) {
+                let texels = row[..width as usize * 4].as_chunks::<4>().0;
+                pixels.extend(texels.iter().map(|&[red, green, blue, alpha]| Argb {
+                    alpha,
+                    red,
+                    green,
+                    blue,
+                }));
+            }
+        });
+        matches!(read, Ok(Some(_)))
     }
 }
 
@@ -427,6 +536,7 @@ impl Released {
 /// where the host drops that device.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct OnDevice {
+    _drawn: Option<DrawnFrame>,
     _frames: SizedFrames,
     _source: Option<Frame>,
     _readback: Option<Readback>,
@@ -512,7 +622,7 @@ impl Effects {
             last_outcome: _,
             frames,
             loaded_source,
-            video,
+            mut video,
             still_pixels,
             still_time: _,
             layer_pixels,
@@ -525,6 +635,7 @@ impl Effects {
             stage,
             pattern_size,
         } = self;
+        let drawn = video.as_mut().and_then(|video| video.drawn.take());
         let size = frames.size;
         let (source_name, source) = loaded_source.unzip();
         let EffectStage { effect, run, .. } = stage;
@@ -558,6 +669,7 @@ impl Effects {
             pattern_size,
         };
         let on_device = OnDevice {
+            _drawn: drawn,
             _frames: frames,
             _source: source,
             _readback: readback,
@@ -755,6 +867,7 @@ impl Effects {
         let rgba = img.to_rgba32f();
         let size = rgba.dimensions();
         self.set_size(gpu, size);
+        self.clear_history(gpu);
         self.frame_rate = None;
         let frame = Frame::new(gpu, size.0, size.1, FRAME_FORMAT);
         frame.write(gpu, bytemuck::cast_slice(rgba.as_raw()));
@@ -800,14 +913,28 @@ impl Effects {
             pixels: Vec::new(),
             time: 0.0,
             on_gpu: false,
+            drawn: None,
         });
     }
 
+    /// Takes the video's next frame. Returns its pixels, or with `read_drawn`, when the GPU decodes
+    /// the video, those of the newest frame that reached RAM.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn take_video_frame(&mut self, video: &Video) -> Option<&[Argb<u8>]> {
+    #[cfg_attr(not(gpu_input), allow(unused_variables))]
+    pub fn take_video_frame(
+        &mut self,
+        gpu: &Gpu,
+        video: &mut Video,
+        read_drawn: bool,
+    ) -> Option<&[Argb<u8>]> {
         let frame = self.video.as_mut()?;
+        #[cfg(gpu_input)]
+        if video.on_gpu() {
+            return frame.draw_next(gpu, video, self.frames.size, read_drawn);
+        }
         frame.time = video.take_oldest(&mut frame.pixels)?;
         frame.on_gpu = false;
+        frame.drawn = None;
         Some(&frame.pixels)
     }
 
@@ -822,8 +949,8 @@ impl Effects {
     }
 
     /// The source made by [`Effects::start_stream`], for frames copied in on the GPU: the
-    /// browser's video, a Spout sender's.
-    #[cfg(any(target_arch = "wasm32", windows))]
+    /// browser's video, a Spout sender's, a Syphon server's.
+    #[cfg(any(target_arch = "wasm32", target_os = "macos", windows))]
     pub fn source_frame(&self) -> Option<&Frame> {
         self.loaded_source.as_ref().map(|(_, frame)| frame)
     }
@@ -843,6 +970,7 @@ impl Effects {
         }
         if self.loaded_source.take().is_some() {
             self.set_size(gpu, self.pattern_size);
+            self.clear_history(gpu);
         }
     }
 
@@ -930,6 +1058,13 @@ impl Effects {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(video) = &mut self.video
                     && !video.on_gpu
+                    && let Some(drawn) = &mut video.drawn
+                    && drawn.has_picture
+                {
+                    video.on_gpu = true;
+                    drawn.copy_to_float(gpu, source);
+                } else if let Some(video) = &mut self.video
+                    && !video.on_gpu
                     && !video.pixels.is_empty()
                 {
                     video.on_gpu = true;
@@ -958,6 +1093,9 @@ impl Effects {
             EffectRun::Cpu(stage) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 let input = match &self.video {
+                    Some(VideoFrame {
+                        drawn: Some(drawn), ..
+                    }) if drawn.has_picture => cpu_stage::Input::Gpu(&drawn.rgba),
                     Some(video) => cpu_stage::Input::Ram(&video.pixels),
                     None => cpu_stage::Input::Gpu(source),
                 };
@@ -1001,7 +1139,8 @@ impl Effects {
                 let pixels = self
                     .readback
                     .get_or_insert_with(|| Readback::new(gpu, result))
-                    .read_f32(gpu, result);
+                    .read_f32(gpu, result)
+                    .expect("GPU readback");
                 Output::Gpu(pixels)
             }
             EffectRun::Cpu(stage) => Output::Cpu(stage.read_output(gpu)),
@@ -1165,6 +1304,38 @@ mod tests {
         assert!(effects.last_outcome().finished);
         // segcam's first render shows its input.
         assert!(first.iter().all(|v| (v - 0.75).abs() < 0.01));
+    }
+
+    #[test]
+    fn image_starts_without_history() {
+        let (_turn, gpu) = crate::test_gpu();
+        segcam_motion::gpu::status().expect("an adapter for segcam");
+        let name = format!("vfx-preview-image-{}.png", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let grey = image::Rgba([191, 191, 191, 255]);
+        image::RgbaImage::from_pixel(64, 64, grey)
+            .save(&path)
+            .unwrap();
+        let mut effects = Effects::new(&gpu);
+        let (controls, values) = segcam_overlay();
+        effects.start_stream(&gpu, "clip".into(), (64, 64), None);
+        for (f, shade) in [0.25, 0.75, 0.25].into_iter().enumerate() {
+            effects.write_source(&gpu, &vec![shade; 64 * 64 * 4]);
+            render_to_float(&mut effects, &gpu, &controls, &values, f as f64);
+        }
+        effects.load_image(&gpu, &path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let first = render_to_float(&mut effects, &gpu, &controls, &values, 3.0);
+        assert!(effects.last_outcome().finished);
+        // segcam's first render shows its input.
+        let shade = 191.0 / 255.0;
+        assert!(
+            first
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| (p[0] - shade).abs() < 0.01)
+        );
     }
 
     /// A CPU effect goes on after a loss with its source and its history.

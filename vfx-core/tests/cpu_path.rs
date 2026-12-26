@@ -134,7 +134,7 @@ fn float_readback_reuse_returns_each_write() {
     for offset in [0.0, 2.0, -0.5] {
         let input: Vec<f32> = (0..60).map(|i| i as f32 * 0.25 + offset).collect();
         frame.write(gpu, bytemuck::cast_slice(&input));
-        assert_eq!(readback.read_f32(gpu, &frame), input);
+        assert_eq!(readback.read_f32(gpu, &frame).unwrap(), input);
         assert_eq!(frame.read(gpu), bytemuck::cast_slice::<f32, u8>(&input));
     }
 }
@@ -146,7 +146,7 @@ fn readback_rejects_mismatched_size() {
     let other = Frame::new(gpu, 3, 5, wgpu::TextureFormat::Rgba32Float);
     let mut readback = Readback::new(gpu, &frame);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        readback.read_f32(gpu, &other);
+        let _ = readback.read_f32(gpu, &other);
     }));
     assert!(result.is_err(), "readback must match the frame's layout");
 }

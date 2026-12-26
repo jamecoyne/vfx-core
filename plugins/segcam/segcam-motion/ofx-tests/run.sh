@@ -70,5 +70,9 @@ EOF
       echo "the playback run's removal frame wasn't live" >&2
       exit 1
     }
+    # A host that unloads the plugin while the face models load: as its own exit handlers run, and
+    # to load it again.
+    timeout 120 "$host" "$plugin" quit load 40 atexit 2
+    timeout 120 "$host" "$plugin" quit load 40 again 2
     ;;
 esac

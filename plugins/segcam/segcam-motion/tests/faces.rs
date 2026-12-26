@@ -335,6 +335,67 @@ fn boxes_every(
     out
 }
 
+/// A face under an After Effects mask isn't found, though its colour is still in the frame.
+#[test]
+#[ignore = "needs SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
+fn masked_face_is_not_found() {
+    let visible = frame(&portrait(), 160, 90, None);
+    let mut masked = visible.clone();
+    masked.iter_mut().for_each(|p| p.alpha = 0);
+    let cells = 192 * 108;
+    let parts = FaceParts {
+        face: true,
+        body: true,
+        ..FaceParts::default()
+    };
+    let find = |pixels: &[Argb<u8>]| {
+        let view = View::from_pixels(pixels, W, H);
+        segcam_motion::faces::find(&view, parts, cells, true, || false).expect("an answer")
+    };
+    assert!(!find(&visible).is_empty(), "the portrait has no face");
+    assert!(find(&masked).is_empty());
+}
+
+/// An odd frame draws its reused faces itself only on a trail of one frame.
+#[test]
+#[ignore = "needs SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
+fn trail_of_one_shows_reused_faces() {
+    let p = portrait();
+    let clip = drifting(&p);
+    let settings = |trail_frames| RenderSettings {
+        mode: OutputMode::Swarm,
+        detection_mode: DetectionMode::FacesOnly,
+        faces: FaceParts {
+            face: true,
+            ..FaceParts::default()
+        },
+        trail_frames,
+        ..RenderSettings::default()
+    };
+    let render = |state: &mut segcam_motion::IncrementalRenderer, trail_frames| {
+        let frames: Vec<_> = clip.frames[..6]
+            .iter()
+            .map(|f| Some(f.as_slice()))
+            .collect();
+        let mut out = vec![Argb::<u8>::default(); (W * H) as usize];
+        let view = &mut ViewMut::from_pixels(&mut out, W, H);
+        let s = settings(trail_frames);
+        (state.render_frame(&s, &mut Frames(frames), 6, 5, view)).expect("the render draws");
+        out
+    };
+    segcam_motion::gpu::status().expect("an adapter");
+    let mut kept = segcam_motion::IncrementalRenderer::default();
+    render(&mut kept, 60);
+    for trail_frames in [1, 60] {
+        let fresh = render(&mut Default::default(), trail_frames);
+        assert!(fresh.iter().any(|p| p.alpha > 0), "no windows");
+        assert!(
+            render(&mut kept, trail_frames) == fresh,
+            "trail {trail_frames}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs SEGCAM_FACE_PORTRAIT, a P6 PPM of a face"]
 fn odd_frames_reuse_previous_faces() {

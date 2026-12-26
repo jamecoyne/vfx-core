@@ -13,6 +13,8 @@ pub mod picodet;
 pub mod runtime;
 #[cfg(target_os = "macos")]
 pub mod vision;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 pub mod yunet;
 
 use std::time::{Duration, Instant};
@@ -23,6 +25,7 @@ pub use yunet::Face;
 /// Every caller that makes or drops a D3D12 device takes this lock. This crate takes the
 /// lock around each DirectML session. Do not hold it while calling into this crate: it is
 /// not reentrant.
+#[cfg(not(target_arch = "wasm32"))]
 pub use vfx_core::d3d12_device_lock;
 
 /// Forgets the device the ONNX Runtime models were picked for, as
@@ -33,6 +36,13 @@ pub fn forget_cpu_pick() -> bool {
     return runtime::forget_cpu_pick();
     #[cfg(not(feature = "onnx"))]
     false
+}
+
+/// Cancels a model load under way, as [`runtime::cancel_load`] does. A build without ONNX Runtime
+/// has none.
+pub fn cancel_load() {
+    #[cfg(feature = "onnx")]
+    runtime::cancel_load();
 }
 
 /// The bundled YuNet model, `face_detection_yunet_2023mar.onnx`.
@@ -292,6 +302,19 @@ impl Segmenter {
         }
     }
 
+    /// Whether a model's run failed in the last [`Segmenter::find`], which can then lack
+    /// segments. Vision doesn't report a failed request.
+    pub fn failed(&self) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Vision(_) => false,
+            #[cfg(feature = "onnx")]
+            Self::Ort(segmenter, _) => segmenter.failed,
+            #[cfg(not(any(target_os = "macos", feature = "onnx")))]
+            _ => false,
+        }
+    }
+
     /// How long finding bodies took in the last [`Segmenter::find`] that looked for them. The body
     /// detector runs beside the faces. None before the first such find, and from Vision, which
     /// finds everything in one request.
@@ -330,6 +353,11 @@ impl Segmenter {
 pub trait Detector {
     fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Face>;
 
+    /// Whether the model's run failed in the last [`Detector::detect`].
+    fn failed(&self) -> bool {
+        false
+    }
+
     /// Whether its last few runs all failed.
     fn failing(&self) -> bool {
         false
@@ -339,11 +367,21 @@ pub trait Detector {
 /// Face landmarks normalized to the frame, indexed as MediaPipe Face Mesh's.
 pub trait Landmarker {
     fn landmarks(&mut self, frame: &dyn ModelInputs, face: &Face) -> Option<Vec<(f64, f64)>>;
+
+    /// Whether the model's run failed in the last [`Landmarker::landmarks`].
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 /// Finds people in a frame, best first.
 pub trait BodyDetector: Send {
     fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Body>;
+
+    /// Whether the model's run failed in the last [`BodyDetector::detect`].
+    fn failed(&self) -> bool {
+        false
+    }
 
     /// Whether its last few runs all failed.
     fn failing(&self) -> bool {
@@ -359,6 +397,8 @@ pub struct FaceSegmenter<D, M, B> {
     segments: Vec<Segment>,
     /// How long the body detector took in the last find that ran it.
     pub body_time: Option<Duration>,
+    /// Whether a model's run failed in the last find, which can then lack segments.
+    pub failed: bool,
 }
 
 /// Face boxes are square, as tall as YuNet's box and moved down by this fraction of its height.
@@ -399,6 +439,7 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
             bodies,
             segments: Vec::new(),
             body_time: None,
+            failed: false,
         }
     }
 
@@ -408,10 +449,20 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
         let mut bodies = self.bodies.take();
         let mut found = Vec::new();
         let mut body_time = None;
+        let (mut faces_failed, mut bodies_failed) = (false, false);
         let mut find_faces = || {
             if parts.face || parts.eyes || parts.mouth {
-                for face in &self.detector.detect(frame) {
-                    self.push_face(frame, face, parts);
+                let faces = self.detector.detect(frame);
+                faces_failed = self.detector.failed();
+                for face in &faces {
+                    let mesh = self.mesh.as_mut().filter(|_| parts.eyes || parts.mouth);
+                    let outline = mesh.and_then(|mesh| {
+                        let outline = mesh.landmarks(frame, face);
+                        faces_failed |= mesh.failed();
+                        outline
+                    });
+                    let size = frame.frame_size();
+                    push_face(&mut self.segments, size, face, parts, outline.as_deref());
                 }
             }
         };
@@ -424,6 +475,7 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
                         let started = Instant::now();
                         let detect = std::panic::AssertUnwindSafe(|| bodies.detect(frame));
                         found = std::panic::catch_unwind(detect).unwrap_or_default();
+                        bodies_failed = bodies.failed();
                         body_time = Some(started.elapsed());
                     };
                     match &*BODY_WORKER {
@@ -443,83 +495,85 @@ impl<D: Detector, M: Landmarker, B: BodyDetector> FaceSegmenter<D, M, B> {
         // The body detector goes back before a face detector's panic carries on to the caller,
         // which would otherwise lose it for the rest of the process.
         self.bodies = bodies;
+        self.failed = faces_failed || bodies_failed;
         if body_time.is_some() {
             self.body_time = body_time;
         }
         if let Err(panic) = finding {
             std::panic::resume_unwind(panic);
         }
-        for body in found {
-            self.push(Kind::Body, body.rect);
-        }
+        self.segments
+            .extend(found.iter().map(|body| Segment::new(Kind::Body, body.rect)));
         &self.segments
     }
+}
 
-    fn push_face(&mut self, frame: &dyn ModelInputs, face: &Face, parts: Parts) {
-        let r = face.rect;
-        if parts.face {
-            let (width, height) = frame.frame_size();
-            let w = r.h * height as f64 / width.max(1) as f64;
-            let square = Rect {
-                x: r.x + (r.w - w) / 2.0,
-                y: r.y + r.h * FACE_OFFSET_Y,
-                w,
-                h: r.h,
-            };
-            self.push(Kind::Face, square.clamped());
-            if let Some(pushed) = self.segments.last_mut() {
-                pushed.detected = Some(r);
-                pushed.landmarks = Some(face.landmarks);
-            }
-        }
-        let outline = if parts.eyes || parts.mouth {
-            self.mesh.as_mut().and_then(|m| m.landmarks(frame, face))
-        } else {
-            None
-        };
-        if let Some(points) = outline {
-            let bound = |indices: &[usize], scale: f64| {
-                scaled_bounding_box(indices.iter().map(|&i| points[i]), scale)
-            };
-            if parts.eyes {
-                let left = bound(&mesh::LEFT_EYE, EYE_OUTLINE_SCALE);
-                let right = bound(&mesh::RIGHT_EYE, EYE_OUTLINE_SCALE);
-                self.push(Kind::EyeLeft, left);
-                self.push(Kind::EyeRight, right);
-            }
-            if parts.mouth {
-                let mouth = bound(&mesh::OUTER_LIPS, LIP_OUTLINE_SCALE);
-                self.push(Kind::Mouth, mouth);
-            }
-            return;
-        }
-
-        let [left_eye, right_eye, _nose, mouth_left, mouth_right] = face.landmarks;
-        if parts.eyes {
-            let (w, h) = (r.w * EYE_WIDTH, r.h * EYE_HEIGHT);
-            self.push(Kind::EyeLeft, box_around(left_eye, w, h));
-            self.push(Kind::EyeRight, box_around(right_eye, w, h));
-        }
-        if parts.mouth {
-            let (w, h) = (
-                (mouth_right.0 - mouth_left.0).abs() * MOUTH_WIDTH,
-                r.h * MOUTH_HEIGHT,
-            );
-            let centre = (
-                (mouth_left.0 + mouth_right.0) / 2.0,
-                (mouth_left.1 + mouth_right.1) / 2.0 + h * MOUTH_OFFSET_Y,
-            );
-            self.push(Kind::Mouth, box_around(centre, w, h));
-        }
-    }
-
-    fn push(&mut self, kind: Kind, rect: Rect) {
-        self.segments.push(Segment {
+impl Segment {
+    fn new(kind: Kind, rect: Rect) -> Self {
+        Self {
             kind,
             rect,
             detected: None,
             landmarks: None,
+        }
+    }
+}
+
+/// Adds the `parts` of `face`, found in a frame of `width` by `height`. The eyes and mouth
+/// come from `outline`, the mesh's landmarks, or without one from the detector's points.
+fn push_face(
+    segments: &mut Vec<Segment>,
+    (width, height): (usize, usize),
+    face: &Face,
+    parts: Parts,
+    outline: Option<&[(f64, f64)]>,
+) {
+    let r = face.rect;
+    if parts.face {
+        let w = r.h * height as f64 / width.max(1) as f64;
+        let square = Rect {
+            x: r.x + (r.w - w) / 2.0,
+            y: r.y + r.h * FACE_OFFSET_Y,
+            w,
+            h: r.h,
+        };
+        segments.push(Segment {
+            detected: Some(r),
+            landmarks: Some(face.landmarks),
+            ..Segment::new(Kind::Face, square.clamped())
         });
+    }
+    let mut push = |kind, rect| segments.push(Segment::new(kind, rect));
+    if let Some(points) = outline {
+        let bound = |indices: &[usize], scale: f64| {
+            scaled_bounding_box(indices.iter().map(|&i| points[i]), scale)
+        };
+        if parts.eyes {
+            push(Kind::EyeLeft, bound(&mesh::LEFT_EYE, EYE_OUTLINE_SCALE));
+            push(Kind::EyeRight, bound(&mesh::RIGHT_EYE, EYE_OUTLINE_SCALE));
+        }
+        if parts.mouth {
+            push(Kind::Mouth, bound(&mesh::OUTER_LIPS, LIP_OUTLINE_SCALE));
+        }
+        return;
+    }
+
+    let [left_eye, right_eye, _nose, mouth_left, mouth_right] = face.landmarks;
+    if parts.eyes {
+        let (w, h) = (r.w * EYE_WIDTH, r.h * EYE_HEIGHT);
+        push(Kind::EyeLeft, box_around(left_eye, w, h));
+        push(Kind::EyeRight, box_around(right_eye, w, h));
+    }
+    if parts.mouth {
+        let (w, h) = (
+            (mouth_right.0 - mouth_left.0).abs() * MOUTH_WIDTH,
+            r.h * MOUTH_HEIGHT,
+        );
+        let centre = (
+            (mouth_left.0 + mouth_right.0) / 2.0,
+            (mouth_left.1 + mouth_right.1) / 2.0 + h * MOUTH_OFFSET_Y,
+        );
+        push(Kind::Mouth, box_around(centre, w, h));
     }
 }
 
@@ -642,6 +696,46 @@ mod tests {
         assert_eq!(kinds(segmenter.find(&image, all)), [Kind::Face]);
         assert!(segmenter.bodies.is_some());
         assert_eq!(kinds(segmenter.find(&image, all)), [Kind::Face, Kind::Body]);
+    }
+
+    /// Finds nothing on its first run, which fails, and one face after.
+    #[derive(Default)]
+    struct FailsOnce {
+        runs: u32,
+    }
+    impl Detector for FailsOnce {
+        fn detect(&mut self, frame: &dyn ModelInputs) -> Vec<Face> {
+            self.runs += 1;
+            match self.runs {
+                1 => Vec::new(),
+                _ => OneFace.detect(frame),
+            }
+        }
+
+        fn failed(&self) -> bool {
+            self.runs == 1
+        }
+    }
+
+    #[test]
+    fn failed_holds_for_one_find() {
+        let pixels = [0u8; 4 * 4 * 4];
+        let image = Image {
+            pixels: Pixels::Argb8(&pixels),
+            width: 4,
+            height: 4,
+            stride: 4,
+        };
+        let face = Parts {
+            face: true,
+            ..Parts::default()
+        };
+        let mut segmenter =
+            FaceSegmenter::new(FailsOnce::default(), None::<NoMesh>, None::<PanicsOnce>);
+        assert!(segmenter.find(&image, face).is_empty());
+        assert!(segmenter.failed, "a failed run counts as no face");
+        assert_eq!(segmenter.find(&image, face).len(), 1);
+        assert!(!segmenter.failed);
     }
 
     /// Panics on every run.
