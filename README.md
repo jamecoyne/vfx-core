@@ -10,7 +10,7 @@
 Segcam finds what moves in a shot, and faces and bodies. It draws them as labelled boxes, as mattes
 that cut out the moving parts, or as Swarm. Swarm is a collage of frozen tiles, drawn as macOS
 style windows that trail the subject. segcam started as a macOS app. Downloads for
-[v0.1.2](https://github.com/jamecoyne/vfx-core/releases/tag/v0.1.2):
+[v0.2.0](https://github.com/jamecoyne/vfx-core/releases/tag/v0.2.0):
 
 | Host | Plugin | macOS (signed and notarized) | Windows |
 |---|---|---|---|
@@ -18,14 +18,14 @@ style windows that trail the subject. segcam started as a macOS app. Downloads f
 | DaVinci Resolve | OpenFX | [installer][mac-pkg] or [zip][mac-ofx] | [installer][win-setup] or [zip][win-ofx] |
 | Resolume Avenue and Arena | FFGL | [installer][mac-pkg] or [zip][mac-ffgl] | [installer][win-setup] or [zip][win-ffgl] |
 
-[mac-pkg]: https://github.com/jamecoyne/vfx-core/releases/download/v0.1.2/segcam-0.1.2-macOS.pkg
-[mac-ae]: https://github.com/jamecoyne/vfx-core/releases/download/v0.1.2/segcam-0.1.2-macOS-AfterEffects.zip
-[mac-ofx]: https://github.com/jamecoyne/vfx-core/releases/download/v0.1.2/segcam-0.1.2-macOS-OpenFX.zip
-[mac-ffgl]: https://github.com/jamecoyne/vfx-core/releases/download/v0.1.2/segcam-0.1.2-macOS-Resolume.zip
-[win-setup]: https://github.com/jamecoyne/vfx-core/releases/download/v0.1.2/segcam-0.1.2-Windows-Setup.exe
-[win-ae]: https://github.com/jamecoyne/vfx-core/releases/download/v0.1.2/segcam-0.1.2-Windows-AfterEffects.zip
-[win-ofx]: https://github.com/jamecoyne/vfx-core/releases/download/v0.1.2/segcam-0.1.2-Windows-OpenFX.zip
-[win-ffgl]: https://github.com/jamecoyne/vfx-core/releases/download/v0.1.2/segcam-0.1.2-Windows-Resolume.zip
+[mac-pkg]: https://github.com/jamecoyne/vfx-core/releases/download/v0.2.0/segcam-0.2.0-macOS.pkg
+[mac-ae]: https://github.com/jamecoyne/vfx-core/releases/download/v0.2.0/segcam-0.2.0-macOS-AfterEffects.zip
+[mac-ofx]: https://github.com/jamecoyne/vfx-core/releases/download/v0.2.0/segcam-0.2.0-macOS-OpenFX.zip
+[mac-ffgl]: https://github.com/jamecoyne/vfx-core/releases/download/v0.2.0/segcam-0.2.0-macOS-Resolume.zip
+[win-setup]: https://github.com/jamecoyne/vfx-core/releases/download/v0.2.0/segcam-0.2.0-Windows-Setup.exe
+[win-ae]: https://github.com/jamecoyne/vfx-core/releases/download/v0.2.0/segcam-0.2.0-Windows-AfterEffects.zip
+[win-ofx]: https://github.com/jamecoyne/vfx-core/releases/download/v0.2.0/segcam-0.2.0-Windows-OpenFX.zip
+[win-ffgl]: https://github.com/jamecoyne/vfx-core/releases/download/v0.2.0/segcam-0.2.0-Windows-Resolume.zip
 
 Start with the installer for your platform. It covers Resolve, Resolume and After Effects, and
 checks the ones it finds. Each zip holds one app's files and a `README.txt` naming the folder to
