@@ -629,6 +629,9 @@ struct ClipFrames<'a, C> {
     current_index: usize,
     fetch_budget: Option<usize>,
     may_be_exported: bool,
+    /// Whether to fetch nothing more once another instance has rendered inside a fetch.
+    stops_above_effect: bool,
+    stopped: bool,
     /// `Some` only when timing is enabled.
     times: Option<timing::RenderTimes>,
 }
@@ -641,7 +644,7 @@ impl<C> ClipFrames<'_, C> {
         }
         self.release();
         let time = self.first_frame_time + index as f64;
-        if time < self.clip_start_time {
+        if time < self.clip_start_time || self.stopped {
             return;
         }
         let started = timing::start(&self.times);
@@ -649,6 +652,10 @@ impl<C> ClipFrames<'_, C> {
         if let Some(t) = &mut self.times {
             t.fetches += 1;
             timing::add(&mut t.fetch, started);
+        }
+        if self.stops_above_effect && THREAD_RENDER.get() == ThreadRender::AroundAnother {
+            self.stopped = true;
+            return;
         }
         match fetched {
             Ok(Some(image)) => {
@@ -827,10 +834,11 @@ fn budget_from_env(name: &str) -> Option<usize> {
 /// motion they read 125. If it isn't enough they take half of that. At 4K, 48 frames had a 24 GB
 /// Mac swap for 3 to 10 seconds a seek, and 24 took 1.2.
 ///
-/// On Windows the limit follows the card, see [`card_limit`].
+/// On Windows the limit follows the card, see [`card_limit`], and is lower for one of several
+/// `stacked` effects, see [`stacked_limit`].
 ///
 /// `VFX_OFX_START_BUDGET_MB` replaces the limit for the mini host's tests.
-fn start_budget_bytes(needed: usize) -> usize {
+fn start_budget_bytes(needed: usize, stacked: bool) -> usize {
     if let Some(bytes) = budget_from_env("VFX_OFX_START_BUDGET_MB") {
         return bytes;
     }
@@ -846,15 +854,28 @@ fn start_budget_bytes(needed: usize) -> usize {
     };
     #[cfg(not(windows))]
     let card = None;
-    start_limit(card.map_or(2 << 30, card_limit), needed)
+    match stacked && cfg!(windows) {
+        true => stacked_limit(card, needed),
+        false => start_limit(card.map_or(2 << 30, card_limit), needed),
+    }
 }
 
 /// The bytes of pixels a render may fetch on a card with `memory` bytes. Resolve itself takes about
 /// 4 GiB of the card at 1080p, 1 GiB stays free, and a fetched frame takes up to 1.5 times its
 /// pixels. Playback's limit is the least.
 fn card_limit(memory: u64) -> usize {
-    let frames = memory.saturating_sub(5 << 30) as usize / 3 * 2;
-    frames.clamp(FETCH_BUDGET_BYTES, 4 << 30)
+    card_room(memory).clamp(FETCH_BUDGET_BYTES, 4 << 30)
+}
+
+fn card_room(memory: u64) -> usize {
+    memory.saturating_sub(5 << 30) as usize / 3 * 2
+}
+
+/// The limit of each of several effects on one clip. Resolve holds the images of all of them at the
+/// same time, and ends when the card is full. The room is shared by three.
+fn stacked_limit(card: Option<u64>, needed: usize) -> usize {
+    let share = card.map_or(0, card_room) / 3;
+    start_limit(share.min(4 << 30), needed).max(FETCH_BUDGET_BYTES)
 }
 
 /// `most` where `needed` fits in it, or half.
@@ -913,17 +934,56 @@ struct KeptEffect {
     retries_spent: std::sync::atomic::AtomicBool,
     /// Whether it has rendered inside another instance's render, see [`enter_render`].
     feeds_effect: std::sync::atomic::AtomicBool,
+    /// Whether it has rendered inside another instance's render, or around one.
+    stacked: std::sync::atomic::AtomicBool,
+}
+
+/// The innermost render on a thread.
+#[derive(Clone, Copy, PartialEq)]
+enum ThreadRender {
+    None,
+    Alone,
+    /// Another instance has rendered inside it.
+    AroundAnother,
 }
 
 thread_local! {
-    static IN_RENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static THREAD_RENDER: std::cell::Cell<ThreadRender> =
+        const { std::cell::Cell::new(ThreadRender::None) };
 }
 
 /// Marks this thread as rendering until the guard drops. The guard holds whether it was already:
 /// where one segcam sits under another, Resolve renders the lower one's earlier frames inside the
 /// upper one's fetches.
 fn enter_render() -> std::mem::DropGuard<bool, impl FnOnce(bool)> {
-    std::mem::DropGuard::new(IN_RENDER.replace(true), |outer| IN_RENDER.set(outer))
+    let inside = THREAD_RENDER.replace(ThreadRender::Alone) != ThreadRender::None;
+    std::mem::DropGuard::new(inside, |inside| {
+        THREAD_RENDER.set(match inside {
+            true => ThreadRender::AroundAnother,
+            false => ThreadRender::None,
+        });
+    })
+}
+
+/// Calls `render` with `stream` and whether the instance is `stacked`. The first render around
+/// another instance's may stop, as [`RenderFailure::AboveEffect`]. It then starts over with the
+/// stacked limit, which can't stop. An instance stays stacked.
+fn render_in_stack(
+    stream: &mut StreamPosition,
+    inside: bool,
+    stacked: &std::sync::atomic::AtomicBool,
+    mut render: impl FnMut(StreamPosition, bool) -> Result<(), RenderFailure>,
+) -> Result<(), RenderFailure> {
+    use std::sync::atomic::Ordering::AcqRel;
+    let known = stacked.fetch_or(inside, AcqRel) || inside;
+    let mut rendered = render(*stream, known);
+    if let Err(RenderFailure::AboveEffect) = rendered {
+        LOG.note("another effect renders inside this one: reading fewer frames at once");
+        *stream = StreamPosition::default();
+        rendered = render(*stream, true);
+    }
+    stacked.fetch_or(THREAD_RENDER.get() == ThreadRender::AroundAnother, AcqRel);
+    rendered
 }
 
 /// The position of an instance's render, `inside` another instance's or not. `feeds_effect` stays
@@ -955,6 +1015,8 @@ enum RenderFailure {
     /// timed out. It fails right away without showing a message, because the outage already
     /// showed one.
     StillNoDevice(vfx_host::CpuRenderError),
+    /// Another instance rendered inside a fetch, and this render would have held too much.
+    AboveEffect,
 }
 
 impl From<OfxStatus> for RenderFailure {
@@ -967,7 +1029,10 @@ impl RenderFailure {
     fn status(&self) -> OfxStatus {
         match self {
             Self::Host(status) => *status,
-            Self::Effect(_) | Self::EffectAndRead(_) | Self::StillNoDevice(_) => kOfxStatFailed,
+            Self::Effect(_)
+            | Self::EffectAndRead(_)
+            | Self::StillNoDevice(_)
+            | Self::AboveEffect => kOfxStatFailed,
         }
     }
 
@@ -982,7 +1047,10 @@ impl RenderFailure {
             Self::Effect(Render(error)) | Self::EffectAndRead(Render(error)) => {
                 matches!(error, OutOfMemory | Timeout | Gpu(_))
             }
-            Self::Effect(_) | Self::EffectAndRead(_) | Self::StillNoDevice(_) => false,
+            Self::Effect(_)
+            | Self::EffectAndRead(_)
+            | Self::StillNoDevice(_)
+            | Self::AboveEffect => false,
         }
     }
 
@@ -1046,7 +1114,7 @@ fn retry(
 fn fail_render(effect: OfxImageEffectHandle, frame: f64, failure: &RenderFailure) -> bool {
     let name = vfx_host::plugin().info.name;
     let error = match failure {
-        RenderFailure::Host(_) => return false,
+        RenderFailure::Host(_) | RenderFailure::AboveEffect => return false,
         RenderFailure::StillNoDevice(error) => {
             LOG.note(&format!(
                 "warning: {name} couldn't render frame {frame}: {error}, shown once per outage"
@@ -1262,6 +1330,7 @@ fn create_instance(effect: OfxImageEffectHandle) -> Result<(), OfxStatus> {
         error_shown: std::sync::atomic::AtomicBool::new(false),
         retries_spent: std::sync::atomic::AtomicBool::new(false),
         feeds_effect: std::sync::atomic::AtomicBool::new(false),
+        stacked: std::sync::atomic::AtomicBool::new(false),
     }));
     // SAFETY: an instance handle; the pointer is freed in destroy-instance.
     check_status(unsafe {
@@ -1332,12 +1401,15 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
             *in_render,
             &kept.feeds_effect,
         );
-        let host_stream = if host::is_resolve() {
+        let mut host_stream = if host::is_resolve() {
             stream
         } else {
             StreamPosition::default()
         };
-        let mut rendered = render_cpu_effect(&kept.effect, effect, in_args, host_stream);
+        let render =
+            |stream, stacked| render_cpu_effect(&kept.effect, effect, in_args, stream, stacked);
+        let mut rendered = render_in_stack(&mut host_stream, *in_render, &kept.stacked, render);
+        let stacked = kept.stacked.load(std::sync::atomic::Ordering::Acquire);
         let spent = &kept.retries_spent;
         if let Err(failure) = rendered {
             rendered = if !failure.may_pass()
@@ -1351,7 +1423,7 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
                 let retried = retry(
                     failure,
                     host_stream,
-                    |stream| render_cpu_effect(&kept.effect, effect, in_args, stream),
+                    |stream| render(stream, stacked),
                     |delay| {
                         std::thread::sleep(delay);
                         failed.elapsed()
@@ -1402,7 +1474,7 @@ fn render_cpu(effect: OfxImageEffectHandle, in_args: Props) -> Result<(), OfxSta
         return rendered;
     }
     let fresh = vfx_host::CpuInstance::new(vfx_host::plugin().make, false).ok_or(kOfxStatFailed)?;
-    let rendered = render_cpu_effect(&fresh, effect, in_args, StreamPosition::default());
+    let rendered = render_cpu_effect(&fresh, effect, in_args, StreamPosition::default(), false);
     // A fresh instance can't remember whether this run of failures already showed a message.
     // Showing one for every failed frame would stop the host each time, so it only logs the
     // failure.
@@ -1420,6 +1492,7 @@ fn render_cpu_effect(
     effect: OfxImageEffectHandle,
     in_args: Props,
     stream: StreamPosition,
+    stacked: bool,
 ) -> Result<(), RenderFailure> {
     let time = in_args.get_double(kOfxPropTime, 0)?;
     let output = fetch_image(
@@ -1473,6 +1546,7 @@ fn render_cpu_effect(
         output: &output.image,
         window,
         stream,
+        stacked,
     };
     if output.image.depth == Depth::Byte {
         render.at_depth::<u8>()
@@ -1527,6 +1601,8 @@ struct CpuRender<'a> {
     output: &'a Image,
     window: Rect,
     stream: StreamPosition,
+    /// Several effects on the clip read through each other.
+    stacked: bool,
 }
 
 impl CpuRender<'_> {
@@ -1538,6 +1614,17 @@ impl CpuRender<'_> {
     fn at_depth<C: ScratchBuffers>(&self) -> Result<(), RenderFailure> {
         let canvas = self.canvas;
         C::with_scratch(|decoded_pixels, output_pixels| {
+            let needed = (self.frame_count - 1) * frame_bytes(canvas, self.output.depth);
+            // A fresh effect has nothing kept to draw while it catches up.
+            // Holding fetched images is measured in Resolve only.
+            let budget_bytes = (self.effect.is_kept() && host::is_resolve()).then(|| {
+                match self.stream.may_be_exported() {
+                    true => start_budget_bytes(needed, self.stacked),
+                    false => fetch_budget_bytes(),
+                }
+            });
+            let over_stacked_limit =
+                |bytes: usize| bytes.min(needed) > start_budget_bytes(needed, true);
             let mut frames = ClipFrames::<C> {
                 clip: self.source,
                 clip_start_time: self.clip_start_time,
@@ -1550,18 +1637,11 @@ impl CpuRender<'_> {
                 earlier_frames_unchanged: self.stream.earlier_unchanged(),
                 frames_dropped: self.stream.frames_dropped,
                 current_index: self.frame_count - 1,
-                // A fresh effect has nothing kept to draw while it catches up.
-                // Holding fetched images is measured in Resolve only.
-                fetch_budget: (self.effect.is_kept() && host::is_resolve())
-                    .then(|| match self.stream.may_be_exported() {
-                        true => {
-                            let earlier = self.frame_count - 1;
-                            start_budget_bytes(earlier * frame_bytes(canvas, self.output.depth))
-                        }
-                        false => fetch_budget_bytes(),
-                    })
+                fetch_budget: budget_bytes
                     .map(|bytes| frames_within(bytes, canvas, self.output.depth)),
                 may_be_exported: self.stream.may_be_exported(),
+                stops_above_effect: !self.stacked && budget_bytes.is_some_and(over_stacked_limit),
+                stopped: false,
                 times: timing::enabled().then(timing::RenderTimes::default),
             };
             let started = timing::start(&frames.times);
@@ -1576,6 +1656,9 @@ impl CpuRender<'_> {
                 (self.effect).render(frames, count, input, out, self.values, self.ctx)
             };
             let mut rendered = render(&mut frames);
+            if frames.stopped {
+                return Err(RenderFailure::AboveEffect);
+            }
             let mut next_device = None;
             if let Err(vfx_host::CpuRenderError::Render(error)) = &rendered
                 && error.needs_device()
@@ -1642,6 +1725,86 @@ mod tests {
         assert!(!std::thread::spawn(|| *enter_render()).join().unwrap());
         drop(outer);
         assert!(!*enter_render());
+    }
+
+    #[test]
+    fn stacked_limit_shares_card() {
+        // 124 and 40 earlier frames at 1080p in float, on cards of 8, 12, 16 and 24 GB.
+        let cards = [8191, 12281, 16376, 24563].map(|mib| Some(mib << 20));
+        let limits = |frames: usize| {
+            cards.map(|card| stacked_limit(card, frames * 1920 * 1080 * 16) / (1920 * 1080 * 16))
+        };
+        assert_eq!(limits(124), [32, 32, 39, 129]);
+        assert_eq!(limits(40), [32, 50, 79, 129]);
+        assert_eq!(stacked_limit(None, usize::MAX), FETCH_BUDGET_BYTES);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stacked_limit_is_for_windows_only() {
+        let needed = 124 * 1920 * 1080 * 16;
+        assert_eq!(
+            start_budget_bytes(needed, true),
+            start_budget_bytes(needed, false)
+        );
+    }
+
+    mod render_in_stack {
+        use super::*;
+        use std::sync::atomic::AtomicBool;
+
+        /// Renders an instance, with another one inside its render or not, that stops as
+        /// [`CpuRender::at_depth`] does. Returns whether each try was stacked and trusted what the
+        /// instance keeps.
+        fn tries(stacked: &AtomicBool, another: bool) -> Vec<(bool, bool)> {
+            let outer = enter_render();
+            let mut stream = StreamPosition {
+                continues: true,
+                ..StreamPosition::default()
+            };
+            let mut tries = Vec::new();
+            let rendered =
+                super::super::render_in_stack(&mut stream, *outer, stacked, |stream, stacked| {
+                    tries.push((stacked, stream.earlier_unchanged()));
+                    if another {
+                        drop(enter_render());
+                    }
+                    let around = THREAD_RENDER.get() == ThreadRender::AroundAnother;
+                    match around && !stacked {
+                        true => Err(RenderFailure::AboveEffect),
+                        false => Ok(()),
+                    }
+                });
+            assert!(rendered.is_ok());
+            tries
+        }
+
+        #[test]
+        fn lone_effect_renders_once() {
+            let stacked = AtomicBool::new(false);
+            assert_eq!(tries(&stacked, false), [(false, true)]);
+            assert!(!stacked.into_inner());
+        }
+
+        #[test]
+        fn upper_effect_restarts_once() {
+            let stacked = AtomicBool::new(false);
+            assert_eq!(tries(&stacked, true), [(false, true), (true, false)]);
+            assert_eq!(tries(&stacked, true), [(true, true)]);
+        }
+
+        #[test]
+        fn lower_effect_starts_stacked() {
+            let _upper = enter_render();
+            assert_eq!(tries(&AtomicBool::new(false), false), [(true, true)]);
+        }
+
+        /// The middle one of three.
+        #[test]
+        fn middle_effect_renders_once() {
+            let _upper = enter_render();
+            assert_eq!(tries(&AtomicBool::new(false), true), [(true, true)]);
+        }
     }
 
     mod position_beside_effects {
